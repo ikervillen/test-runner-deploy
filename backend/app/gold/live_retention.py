@@ -585,11 +585,20 @@ def _load_scores(root, manifest, result_ids=None, hours=None) -> list[dict]:
     ref = next((item for item in manifest["tables"] if item["name"] == "quality_scores"), None)
     if ref is None:
         return []
-    table = DeltaTable(str(within(root, ref["uri"])), version=ref["delta_version"])
-    expression = ds.field("fin") > pa.scalar(_floor(), type=pa.timestamp("us"))
+    snapshot = Snapshot.open(root, publication_id=manifest["publication_id"], scoped=True)
+    floor = _floor()
+    expression = ds.field("fin") > pa.scalar(floor, type=pa.timestamp("us"))
+    pruning: list[tuple[str, str, Any]] = [("fin", ">", floor)]
     if result_ids:
-        expression = expression & ds.field("id_resultado").isin(sorted(result_ids))
-    rows = table.to_pyarrow_dataset().to_table(filter=expression).to_pylist()
+        values = sorted(result_ids)
+        expression = expression & ds.field("id_resultado").cast("string").isin(values)
+        pruning.append(("id_resultado", "in", values))
+    rows = snapshot.rows(
+        "quality_scores",
+        expression=expression,
+        file_pruning_predicate=pruning,
+        pushdown=not result_ids,
+    )
     if hours:
         stamps = {_plant(start) for _, start in hours}
         rows = [row for row in rows if _plant(row["inicio"]) in stamps]
@@ -608,6 +617,7 @@ def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
     productions = sorted({row["id_produccion"] for row in scores})
     references = sorted({row["reference_id"] for row in scores if row.get("reference_id")})
     tables: dict[str, list[dict]] = {"quality_scores": scores}
+    snapshot = Snapshot.open(root, publication_id=manifest["publication_id"], scoped=True)
     for ref in manifest["tables"]:
         name = ref["name"]
         if name not in NEEDED or name in {"quality_scores", "zc_window_bases"}:
@@ -616,10 +626,7 @@ def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
         if not values:
             tables[name] = []
             continue
-        table = DeltaTable(str(within(root, ref["uri"])), version=ref["delta_version"])
-        tables[name] = (
-            table.to_pyarrow_dataset().to_table(filter=ds.field(column).isin(values)).to_pylist()
-        )
+        tables[name] = _rows_for(snapshot, name, column, values)
     zc = next((item for item in manifest["tables"] if item["name"] == "zc_window_bases"), None)
     bases = sorted(
         {
@@ -629,13 +636,17 @@ def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
         }
     )
     if zc is not None and bases:
-        table = DeltaTable(str(within(root, zc["uri"])), version=zc["delta_version"])
-        tables["zc_window_bases"] = (
-            table.to_pyarrow_dataset()
-            .to_table(filter=ds.field("id_base_zc").isin(bases))
-            .to_pylist()
-        )
+        tables["zc_window_bases"] = _rows_for(snapshot, "zc_window_bases", "id_base_zc", bases)
     return tables
+
+
+def _rows_for(snapshot, name, column, values):
+    return snapshot.rows(
+        name,
+        expression=ds.field(column).cast("string").isin(values),
+        file_pruning_predicate=[(column, "in", values)],
+        pushdown=False,
+    )
 
 
 def _filter_for(name, ids, productions, references):
