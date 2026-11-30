@@ -367,27 +367,29 @@ export function ArchivePosition({
               )}
             </tbody>
           </table>
-          {result && archive && (
-            <div className="mt-2 text-sm">
-              <p>
-                {result.row.production} · {line} / máquina {machine}
-              </p>
-              <button type="button" onClick={() => setResult(null)}>
-                Cerrar detalle
-              </button>
-              <HourlyDetails
-                key={result.hour + result.row.production}
-                row={currentResult ?? result.row}
-                publication={archive.publication}
-                kind="archive"
-                unavailable={
-                  currentResult?.result_id
-                    ? undefined
-                    : "Este resultado archivado ha sido retirado o está pendiente de acreditación en Gold."
-                }
-              />
-            </div>
-          )}
+        </div>
+      )}
+      {!compact && result && archive && (
+        <div className="mt-2 text-sm">
+          <p>
+            {result.row.production} · {line} / máquina {machine}
+          </p>
+          <button type="button" onClick={() => setResult(null)}>
+            Cerrar detalle
+          </button>
+          <HourlyDetails
+            key={result.hour + result.row.production}
+            row={currentResult ?? result.row}
+            publication={archive.publication}
+            kind="archive"
+            unavailable={
+              !current
+                ? "El turno seleccionado ya no está en esta página del Histórico."
+                : currentResult?.result_id
+                  ? undefined
+                  : "Este resultado archivado ha sido retirado o está pendiente de acreditación en Gold."
+            }
+          />
         </div>
       )}
     </div>

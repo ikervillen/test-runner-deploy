@@ -243,6 +243,7 @@ it("shows the selected handover close without presenting partial components as a
 });
 
 it("shows the archived shift and opens the original score on its Gold publication", async () => {
+  vi.useFakeTimers();
   const result: LiveResult = {
     production: "fenix:series",
     line: "AV21",
@@ -253,12 +254,13 @@ it("shows the archived shift and opens the original score on its Gold publicatio
     state: "complete",
     reason: null,
     result_id: "archived-result",
+    detail_revision: "archived-revision",
     total_penalty: 5,
     normalized_score: 1,
     classification: "good",
     contributions: { MIA: 5 },
   };
-  vi.spyOn(api, "getLiveArchive").mockResolvedValue({
+  const page = {
     t0: result.start,
     eligible_until: "2026-11-24T14:00:00",
     publication: "archived-publication",
@@ -280,12 +282,15 @@ it("shows the archived shift and opens the original score on its Gold publicatio
         ],
       },
     ],
-  });
+  };
+  const archive = vi.spyOn(api, "getLiveArchive").mockResolvedValue(page);
   const detail = vi
     .spyOn(api, "getArchiveDetail")
     .mockResolvedValue({ configuration: { version: "official" } });
-  render(<LiveView historyOnly />);
-  const graph = await screen.findAllByRole("img", {
+  await act(async () => {
+    render(<LiveView historyOnly />);
+  });
+  const graph = screen.getAllByRole("img", {
     name: "Tendencia provisional por turno",
   });
   expect(graph).toHaveLength(7);
@@ -295,15 +300,39 @@ it("shows the archived shift and opens the original score on its Gold publicatio
   const table = screen.getByRole("table", {
     name: "Scores horarios oficiales del turno",
   });
-  fireEvent.click(within(table).getByRole("button", { name: "5" }));
-  expect(
-    await screen.findByText("Información técnica avanzada"),
-  ).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(within(table).getByRole("button", { name: "5" }));
+  });
+  const advanced = screen
+    .getByText("Información técnica avanzada")
+    .closest("details")!;
+  advanced.open = true;
   expect(screen.getByText(/"version": "official"/)).toBeInTheDocument();
   expect(detail).toHaveBeenCalledWith(
     "archived-publication",
     "archived-result",
   );
+  archive.mockResolvedValue({ ...page, publication: "new-archive" });
+  const poll = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(300_000);
+    });
+  await poll();
+  expect(detail).toHaveBeenCalledTimes(1);
+  expect(
+    screen.getByText("Información técnica avanzada").closest("details"),
+  ).toBe(advanced);
+  expect(advanced.open).toBe(true);
+  archive.mockResolvedValue({
+    ...page,
+    publication: "rolled-archive",
+    shifts: [],
+  });
+  await poll();
+  expect(screen.getByText(/turno seleccionado ya no está/)).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Cerrar detalle" }),
+  ).toBeInTheDocument();
 });
 
 it("keeps the selected detail and disclosure while polling, ignores obsolete replies and marks a withdrawal", async () => {
