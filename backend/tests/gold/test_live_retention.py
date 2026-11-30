@@ -8,7 +8,7 @@ import pyarrow as pa
 import pytest
 from deltalake import CommitProperties, DeltaTable, write_deltalake
 
-from app.gold.common import IntegrityError, atomic_json, read_json
+from app.gold.common import IntegrityError, atomic_json, digest, read_json
 from app.gold.live_retention import (
     LEASE,
     T0,
@@ -26,6 +26,7 @@ from app.gold.live_retention import (
     migrate,
     note_capture,
     read_official,
+    reader_ready,
 )
 from app.gold.publications import Snapshot, promote, reference
 from app.gold.schemas import SCHEMAS
@@ -431,6 +432,37 @@ def test_pending_jobs_resume_after_migration_and_history_stays_compact(tmp_path,
     served = compact_detail(root, "hour-1", T0, datetime(2026, 11, 25, 12))
     assert served["source"] == "compact"
     assert served["score"]["total_penalty"] == 9.0
+
+
+def test_reader_ready_is_read_only(tmp_path, monkeypatch):
+    root = tmp_path / "gold"
+    archive = root / "live-archive" / "days" / "2026-11-24"
+    archive.mkdir(parents=True)
+    (archive / "fragment.parquet").write_bytes(b"parquet")
+    relative = "days/2026-11-24/fragment.parquet"
+    proof = {
+        "equal": True,
+        "fragments": [relative],
+        "archive_root": digest(sorted([relative])),
+        "publication_id": "pub-1",
+        "source": "archive",
+    }
+    atomic_json(root / "live-archive" / "accreditation.json", proof)
+    atomic_json(root / "live-archive" / "reader.json", proof)
+    before = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+
+    def refuse_mkdir(*_args, **_kwargs):
+        raise AssertionError("reader_ready created a directory")
+
+    def refuse_lock(*_args, **_kwargs):
+        raise AssertionError("reader_ready acquired a write lock")
+
+    monkeypatch.setattr(Path, "mkdir", refuse_mkdir)
+    monkeypatch.setattr("app.gold.live_retention.portalocker.Lock", refuse_lock)
+    assert reader_ready(root) is True
+    assert reader_ready(tmp_path / "missing") is False
+    after = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
+    assert after == before
 
 
 def inventory_with_lease(root, publication_id):

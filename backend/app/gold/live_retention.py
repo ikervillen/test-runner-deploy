@@ -836,12 +836,24 @@ def _canon(value):
 
 
 def reader_ready(root: Path) -> bool:
-    """Adopted archive stays readable after later publications."""
-    with portalocker.Lock(root / "writer.lock", timeout=60):
-        marker = root / "live-archive" / "reader.json"
-        if not marker.is_file() or read_json(marker).get("source") != "archive":
-            return False
-        return _proof(root) is not None
+    """Read-only check. The backend must not lock or create files on the Gold volume."""
+    archive = root / "live-archive"
+    marker = archive / "reader.json"
+    proof_path = archive / "accreditation.json"
+    if not marker.is_file() or not proof_path.is_file():
+        return False
+    if read_json(marker).get("source") != "archive":
+        return False
+    proof = read_json(proof_path)
+    fragments = proof.get("fragments")
+    if proof.get("equal") is not True or not fragments:
+        return False
+    if digest(sorted(fragments)) != proof.get("archive_root"):
+        return False
+    for relative in fragments:
+        if not within(archive, relative).is_file():
+            raise IntegrityError("Accredited archive fragment is missing")
+    return True
 
 
 def _adoption_block(root: Path) -> str | None:
