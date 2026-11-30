@@ -2,15 +2,21 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
 from deltalake import CommitProperties, DeltaTable, write_deltalake
 
-from app.gold.common import IntegrityError, atomic_json
+from app.gold.common import IntegrityError, atomic_json, read_json
 from app.gold.live_retention import (
     LEASE,
     T0,
+    _commit_batch,
+    _eligible,
+    _manifest,
+    _records,
+    _tables_for,
     accredit,
     adopt_reader,
     audit_revision,
@@ -174,10 +180,13 @@ def test_migration_is_resumable_and_matches_without_recalculation(tmp_path):
         row["score"]["id_resultado"]: row["score"]["total_penalty"] for row in read_official(root)
     }
     assert official == {"hour-1": 9.0, "hour-2": 3.0}
-    stored = sorted(path.stem for path in (root / "live-archive" / "days").rglob("*.parquet"))
-    official_revisions = {row["revision"] for row in read_official(root)}
-    retired = [revision for revision in stored if revision not in official_revisions]
-    assert len(stored) == 3
+    files = list((root / "live-archive" / "days").rglob("*.parquet"))
+    indexed = []
+    for path in (root / "live-archive" / "days").glob("*/index.json"):
+        indexed.extend(read_json(path)["revisions"])
+    retired = [row["revision"] for row in indexed if not row["official"]]
+    fragments = {path.relative_to(root / "live-archive").as_posix() for path in files}
+    assert {row["fragment"] for row in indexed} <= fragments
     assert len(retired) == 1
     assert audit_revision(root, retired[0])["semantic"]["score"]["total_penalty"] == 2.0
     with pytest.raises(IntegrityError, match="accreditation"):
@@ -206,9 +215,15 @@ def test_inventory_measures_unreachable_files_and_blocks_recovery(tmp_path):
     ack = root / "evidence" / "index" / "ack"
     ack.mkdir(parents=True)
     (ack / "old.json").write_text("{}")
+    denied = inventory(root)
+    assert denied["reason"] == "NOT_ACCREDITED"
+    assert denied["releasable"] == []
+    assert migrate(root, budget=10)["status"] == "COMPLETE"
+    accredit(root)
     measured = inventory(root)
     assert measured["status"] == "MEASURED"
     assert measured["retention_days"] is None
+    assert measured["archive_bytes"] > 0
     assert measured["releasable_bytes"] > 0
     assert {item["kind"] for item in measured["releasable"]} >= {"delta-data", "index-ack"}
     leased = inventory_with_lease(root, "pub-1")
@@ -219,19 +234,17 @@ def test_inventory_measures_unreachable_files_and_blocks_recovery(tmp_path):
     _publish(open_root, "pub-1", [score], [component], 1, alerts=[_alert(False)])
     (open_root / "evidence" / "index" / "ack").mkdir(parents=True)
     (open_root / "evidence" / "index" / "ack" / "old.json").write_text("{}")
+    assert migrate(open_root, budget=10)["status"] == "COMPLETE"
+    accredit(open_root)
     opened = inventory(open_root)
     assert "index-ack" not in {item["kind"] for item in opened["releasable"]}
     pending = root / "operations"
     pending.mkdir()
     atomic_json(pending / "pending.json", {"state": "PREPARED"})
     blocked = inventory(root)
-    assert blocked == {
-        "status": "BLOCKED",
-        "reason": "INCOMPLETE_JOURNAL",
-        "releasable": [],
-        "releasable_bytes": 0,
-        "retention_days": None,
-    }
+    assert blocked["reason"] == "INCOMPLETE_JOURNAL"
+    assert blocked["releasable"] == []
+    assert blocked["releasable_bytes"] == 0
     (pending / "pending.json").unlink()
     log = next((root / "tables").rglob("00000000000000000000.json"))
     log.unlink()
@@ -246,6 +259,76 @@ def _publication_files(root, publication_id):
         for uri in table.file_uris():
             found.add(Path(uri).resolve().relative_to(root.resolve()).as_posix())
     return found
+
+
+def test_archive_failure_stays_outside_publication(monkeypatch):
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("archive disk")
+
+    monkeypatch.setattr("app.gold.live_retention.capture_operation", broken)
+    from app.gold.publications import _capture_live_archive
+
+    _capture_live_archive(Path("."), ("hour-1",), None)
+
+
+def test_concurrent_publication_does_not_become_official(tmp_path):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
+    tables = _tables_for(root, _manifest(root), {})
+    records = _records(root, tables, _eligible(tables))
+    deferred = _commit_batch(root, records, "other-publication")
+    assert deferred["status"] == "DEFERRED"
+    assert list((root / "live-archive").rglob("*.parquet")) == []
+
+
+def test_history_api_uses_compact_reader_only_after_accreditation(tmp_path, monkeypatch):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 4.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 4.0)], 1)
+    monkeypatch.setattr("app.gold.live_archive.live_epoch", lambda: BEFORE)
+    from app.gold.live_archive import archive
+
+    settings = SimpleNamespace(resolved_gold_root=root, gold_live_timezone="Europe/Madrid")
+    assert migrate(root, budget=10)["status"] == "COMPLETE"
+    accredit(root)
+    adopt_reader(root)
+    page = archive(settings, None, moment=datetime(2026, 11, 25, 12, 0))
+    assert page["source"] == "compact"
+    found = [
+        result["result_id"]
+        for shift in page["shifts"]
+        for hour in shift["hours"]
+        for result in hour["results"]
+    ]
+    assert found == ["hour-1"]
+
+
+def test_thousands_of_publications_share_one_fragment(tmp_path):
+    root = tmp_path / "gold"
+    later = AFTER + timedelta(hours=1)
+    _publish(
+        root,
+        "pub-1",
+        [_score("hour-1", AFTER, 1.0, AFTER), _score("hour-2", later, 2.0, later)],
+        [_component("hour-1", 1.0), _component("hour-2", 2.0)],
+        1,
+    )
+    manifest = read_json(root / "publications" / "pub-1.json")
+    folder = root / "publications"
+    for number in range(2000):
+        copy = dict(manifest)
+        copy["publication_id"] = f"extra-{number}"
+        copy["created_at"] = f"2026-11-25T00:{number // 60:02d}:{number % 60:02d}"
+        atomic_json(folder / f"extra-{number}.json", copy)
+    result = migrate(root, budget=500)
+    files = list((root / "live-archive" / "days").rglob("*.parquet"))
+    assert result["status"] == "PARTIAL"
+    assert result["exported"] == 500
+    assert result["archive_bytes"] > 0
+    assert result["elapsed_seconds"] < 60
+    assert len(files) == 1
+    assert inventory(root)["reason"] == "NOT_ACCREDITED"
 
 
 def inventory_with_lease(root, publication_id):

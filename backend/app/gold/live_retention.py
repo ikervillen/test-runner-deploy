@@ -11,8 +11,10 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import datetime
+from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -41,71 +43,75 @@ DETAILS = (
 )
 BUDGET = 32
 MARGIN_BYTES = 64 * 1024 * 1024
+NEEDED = frozenset(
+    {
+        "quality_scores",
+        "productions",
+        "publication_scope_status",
+        "zc_window_bases",
+        "mia_reference_sets",
+        "mia_reference_members",
+        "mia_reference_values",
+        *DETAILS,
+    }
+)
 
 
 def capture_operation(root: Path, *, result_ids=None, hours=None, budget: int = BUDGET) -> dict:
-    """Archive the closures this publication already identified. No full-table walk."""
+    """Archive the closures this publication already identified. One read, one fragment."""
     root = Path(root)
     if not (root / "current.json").is_file():
         return {"status": "SKIPPED", "exported": 0}
-    snap = Snapshot.open(root)
-    if "quality_scores" not in {ref["name"] for ref in snap.manifest["tables"]}:
-        return {"status": "SKIPPED", "exported": 0}
+    manifest = _manifest(root)
+    tables = _tables_for(root, manifest, {})
+    scores = _eligible(tables)
     wanted = set(result_ids or ())
-    selected = []
     if wanted:
-        rows = snap.rows(
-            "quality_scores",
-            expression=ds.field("id_resultado").isin(sorted(wanted)),
-            max_rows=max(budget, len(wanted)),
-        )
-        selected = [row for row in rows if row["id_resultado"] in wanted]
+        scores = [row for row in scores if row["id_resultado"] in wanted]
     elif hours:
         stamps = {_plant(start) for _, start in hours}
-        for row in snap.rows("quality_scores", max_rows=max(budget, len(stamps)) * 8):
-            if _plant(row["inicio"]) in stamps:
-                selected.append(row)
+        scores = [row for row in scores if _plant(row["inicio"]) in stamps]
     else:
         return {"status": "SKIPPED", "exported": 0}
-    exported = 0
-    for score in sorted(selected, key=lambda row: row["id_resultado"]):
-        if exported >= budget:
-            break
-        if score.get("tipo_ventana") != "HOUR" or _plant(score["inicio"]) < T0:
-            continue
-        _store_score(root, snap, score)
-        exported += 1
-    return {"status": "CAPTURED", "exported": exported}
+    chosen = scores[:budget]
+    if not chosen:
+        return {"status": "SKIPPED", "exported": 0}
+    records = _records(root, tables, chosen)
+    return _commit_batch(root, records, manifest["publication_id"])
 
 
 def migrate(root: Path, *, budget: int = BUDGET) -> dict:
-    """Copy hour closures since T0, oldest publication first, and resume the cursor."""
+    """Copy hour closures since T0, one publication and one fragment group at a time."""
     root = Path(root)
+    started = perf_counter()
     if budget < 1:
         raise IntegrityError("Archive budget must be positive")
     publications = _publications(root)
     state = _root_state(root)
     cursor = state["cursor"]
     if cursor.get("complete"):
-        return {"status": "COMPLETE", "exported": 0, "cursor": cursor}
+        return _measured(root, "COMPLETE", 0, cursor, started, len(publications))
     exported = 0
     index = int(cursor.get("index", 0))
     offset = int(cursor.get("offset", 0))
+    loaded: dict[tuple[str, int], list[dict]] = {}
     while index < len(publications):
-        publication = publications[index]
-        snap = Snapshot.open(root, publication_id=publication)
-        scores = _eligible(snap)
+        manifest = _manifest(root, publications[index])
+        tables = _tables_for(root, manifest, loaded)
+        scores = _eligible(tables)
         while offset < len(scores):
-            if exported >= budget:
+            room = budget - exported
+            if room <= 0:
                 _save_cursor(root, state, index, offset, complete=False)
-                return {"status": "PARTIAL", "exported": exported, "cursor": state["cursor"]}
-            _store_score(root, snap, scores[offset])
-            exported += 1
-            offset += 1
+                return _measured(root, "PARTIAL", exported, state["cursor"], started, index + 1)
+            batch = scores[offset : offset + room]
+            _commit_batch(root, _records(root, tables, batch), None)
+            exported += len(batch)
+            offset += len(batch)
         index += 1
         offset = 0
     _save_cursor(root, state, index, 0, complete=True)
-    return {"status": "COMPLETE", "exported": exported, "cursor": state["cursor"]}
+    return _measured(root, "COMPLETE", exported, state["cursor"], started, len(publications))
 
 
 def accredit(root: Path) -> dict:
@@ -114,7 +120,7 @@ def accredit(root: Path) -> dict:
     state = _root_state(root)
     if not state["cursor"].get("complete"):
         raise IntegrityError("Archive migration is not complete")
-    current = sorted(_snapshot_view(root))
+    current = sorted(_current_view(root))
     archived = sorted(_archive_view(root))
     if current != archived:
         raise IntegrityError("Archive differs from the current official history")
@@ -177,13 +183,15 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
         portalocker.Lock(root / "pipeline.lock", timeout=0),
         portalocker.Lock(root / "writer.lock", timeout=0),
     ):
-        blocked = _blocked(root)
+        generated = _archive_bytes(root)
+        blocked = _blocked(root) or _accreditation_block(root)
         if blocked:
             return {
                 "status": "BLOCKED",
                 "reason": blocked,
                 "releasable": [],
                 "releasable_bytes": 0,
+                "archive_bytes": generated,
                 "retention_days": None,
             }
         protected = _protected_files(root, moment)
@@ -203,39 +211,71 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
             "status": "MEASURED",
             "releasable": releasable,
             "releasable_bytes": sum(item["bytes"] for item in releasable),
+            "archive_bytes": generated,
             "retention_days": None,
         }
 
 
-def _store_score(root: Path, snap: Snapshot, score: dict) -> None:
-    record = _record(root, snap, score)
+def _records(root: Path, tables: dict[str, list[dict]], scores: list[dict]) -> list[dict]:
+    prepared = _prepare(tables)
+    return [_record(root, tables, prepared, score) for score in scores]
+
+
+def _commit_batch(root: Path, records: list[dict], source_publication: str | None) -> dict:
+    """Write one fragment per day. A moved pointer does not become official."""
+    if not records:
+        return {"status": "UNCHANGED", "exported": 0, "archive_bytes": _archive_bytes(root)}
     with portalocker.Lock(root / "writer.lock", timeout=60):
-        previous = _official_revision(root, score["id_resultado"])
-        if previous == record["revision"]:
-            return
-        if previous:
-            _withdrawal(root, score["id_resultado"], previous, "SUPERSEDED")
-        _fragment(root, record)
-        _publish_revision(root, record, previous)
+        if (
+            source_publication is not None
+            and _manifest(root)["publication_id"] != source_publication
+        ):
+            return {"status": "DEFERRED", "exported": 0, "archive_bytes": _archive_bytes(root)}
+        grouped: dict[str, list[dict]] = defaultdict(list)
+        for record in records:
+            previous = _official_revision(root, record["id_resultado"])
+            if previous == record["revision"]:
+                continue
+            record["previous"] = previous
+            grouped[record["hour"][:10]].append(record)
+        written = 0
+        for day, batch in grouped.items():
+            for record in batch:
+                if record["previous"]:
+                    _withdrawal(root, record["id_resultado"], record["previous"], "SUPERSEDED")
+            fragment = _write_group(root, day, batch)
+            _publish_group(root, day, batch, fragment)
+            written += len(batch)
+        return {"status": "CAPTURED", "exported": written, "archive_bytes": _archive_bytes(root)}
 
 
-def _record(root: Path, snap: Snapshot, score: dict) -> dict:
+def _record(root: Path, tables: dict[str, list[dict]], prepared: dict, score: dict) -> dict:
     identity = score["id_resultado"]
     details = {
         name: sorted(
-            (_plain(row) for row in _by_result(snap, name, identity)),
+            (_plain(row) for row in prepared["details"][name].get(identity, [])),
             key=lambda row: canonical_key(row),
         )
         for name in DETAILS
-        if name in _names(snap)
+        if name in tables
     }
-    reference = _reference(snap, score.get("reference_id"))
-    production = _one(snap, "productions", "id_produccion", score["id_produccion"])
-    counters = _counters(snap, details.get("zc_score_details", []))
+    reference_id = score.get("reference_id")
+    reference = {
+        name: [_plain(row) for row in prepared["references"][name].get(reference_id, [])]
+        for name in ("mia_reference_sets", "mia_reference_members", "mia_reference_values")
+        if name in tables
+    }
+    production_row = prepared["productions"].get(score["id_produccion"])
+    production = _plain(production_row) if production_row else None
+    counters = [
+        _plain(prepared["counters"][row.get("basis_reference")])
+        for row in details.get("zc_score_details", [])
+        if row.get("basis_reference") in prepared["counters"]
+    ]
     coverage = [
         _plain(row)
-        for row in _rows(snap, "publication_scope_status")
-        if row.get("id_produccion") in {None, score["id_produccion"]}
+        for row in prepared["coverage"].get(score["id_produccion"], [])
+        + prepared["coverage"].get(None, [])
     ]
     evidence = sorted(
         {
@@ -277,20 +317,21 @@ def _record(root: Path, snap: Snapshot, score: dict) -> dict:
     }
 
 
-def _fragment(root: Path, record: dict) -> None:
-    day = record["hour"][:10]
+def _write_group(root: Path, day: str, records: list[dict]) -> str:
     directory = _archive(root) / "days" / day
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"{record['revision']}.parquet"
+    identity = digest(sorted(record["revision"] for record in records))
+    relative = f"days/{day}/{identity}.parquet"
+    target = directory / f"{identity}.parquet"
     if target.is_file():
-        return
+        return relative
     _require_margin(directory)
     table = pa.table(
         {
-            "id_resultado": [record["id_resultado"]],
-            "revision": [record["revision"]],
-            "hour": [record["hour"]],
-            "payload": [json.dumps(record, sort_keys=True)],
+            "id_resultado": [record["id_resultado"] for record in records],
+            "revision": [record["revision"] for record in records],
+            "hour": [record["hour"] for record in records],
+            "payload": [json.dumps(record, sort_keys=True) for record in records],
         }
     )
     fd, temporary = tempfile.mkstemp(prefix=".fragment-", suffix=".parquet", dir=directory)
@@ -302,39 +343,42 @@ def _fragment(root: Path, record: dict) -> None:
     except BaseException:
         temporary_path.unlink(missing_ok=True)
         raise
+    return relative
 
 
-def _publish_revision(root: Path, record: dict, previous: str | None) -> None:
-    """Make the new revision official only after its withdrawal and fragment exist."""
-    day = record["hour"][:10]
+def _publish_group(root: Path, day: str, records: list[dict], fragment: str) -> None:
     path = _archive(root) / "days" / day / "index.json"
     index: dict[str, Any]
     if path.is_file():
         index = read_json(path)
     else:
         index = {"schema_id": "gold-live-day-v1", "revisions": []}
-    identity = record["id_resultado"]
-    revisions: list[dict[str, Any]] = []
-    for row in index["revisions"]:
-        item: dict[str, Any] = row
-        if previous and item["id_resultado"] == identity and item["revision"] == previous:
-            item["official"] = False
-        if item["revision"] != record["revision"]:
-            revisions.append(item)
-    revisions.append(
-        {
-            "id_resultado": identity,
-            "revision": record["revision"],
-            "hour": record["hour"],
-            "position": record["position"],
-            "components": record["components"],
-            "official": True,
-            "fragment": f"days/{day}/{record['revision']}.parquet",
-        }
-    )
+    revisions: list[dict[str, Any]] = list(index["revisions"])
+    incoming = {record["revision"] for record in records}
+    for item in revisions:
+        for record in records:
+            if (
+                item["id_resultado"] == record["id_resultado"]
+                and item["revision"] == record["previous"]
+            ):
+                item["official"] = False
+    revisions = [item for item in revisions if item["revision"] not in incoming]
+    for record in records:
+        revisions.append(
+            {
+                "id_resultado": record["id_resultado"],
+                "revision": record["revision"],
+                "hour": record["hour"],
+                "position": record["position"],
+                "components": record["components"],
+                "official": True,
+                "fragment": fragment,
+            }
+        )
     index["revisions"] = revisions
-    if previous:
-        _retire_elsewhere(root, identity, previous, day)
+    for record in records:
+        if record["previous"]:
+            _retire_elsewhere(root, record["id_resultado"], record["previous"], day)
     atomic_json(path, index)
     state = _root_state(root)
     if day not in state["days"]:
@@ -380,9 +424,9 @@ def _withdrawal(root: Path, identity: str, revision: str, reason: str) -> None:
     atomic_json(path, payload)
 
 
-def _snapshot_view(root: Path) -> list[tuple]:
-    snap = Snapshot.open(root)
-    return [_view(_record(root, snap, score)) for score in _eligible(snap)]
+def _current_view(root: Path) -> list[tuple]:
+    tables = _tables_for(root, _manifest(root), {})
+    return [_view(record) for record in _records(root, tables, _eligible(tables))]
 
 
 def _archive_view(root: Path) -> list[tuple]:
@@ -399,8 +443,8 @@ def _view(record: dict) -> tuple:
 
 
 def _snapshot_records(root: Path) -> list[dict]:
-    snap = Snapshot.open(root)
-    return [_record(root, snap, score) for score in _eligible(snap)]
+    tables = _tables_for(root, _manifest(root), {})
+    return _records(root, tables, _eligible(tables))
 
 
 def _archive_records(root: Path) -> list[dict]:
@@ -436,15 +480,210 @@ def _load_fragment(root: Path, row: dict) -> dict:
     return json.loads(matched.column("payload")[0].as_py())
 
 
-def _eligible(snap: Snapshot) -> list[dict]:
-    if not _has(snap, "quality_scores"):
-        return []
+def _eligible(tables: dict[str, list[dict]]) -> list[dict]:
     rows = [
         row
-        for row in snap.rows("quality_scores")
+        for row in tables.get("quality_scores", [])
         if row.get("tipo_ventana") == "HOUR" and _plant(row["inicio"]) >= T0
     ]
     return sorted(rows, key=lambda row: row["id_resultado"])
+
+
+def _manifest(root: Path, publication_id: str | None = None) -> dict:
+    if publication_id is None:
+        return envelope(root)[1]
+    return read_json(root / "publications" / f"{publication_id}.json")
+
+
+def _tables_for(root: Path, manifest: dict, loaded: dict[tuple[str, int], list[dict]]) -> dict:
+    tables: dict[str, list[dict]] = {}
+    for ref in manifest["tables"]:
+        if ref["name"] not in NEEDED:
+            continue
+        key = (ref["uri"], int(ref["delta_version"]))
+        if key not in loaded:
+            table = DeltaTable(str(within(root, ref["uri"])), version=key[1])
+            loaded[key] = table.to_pyarrow_table().to_pylist()
+        tables[ref["name"]] = loaded[key]
+    return tables
+
+
+def _prepare(tables: dict[str, list[dict]]) -> dict:
+    details: dict[str, dict[str, list[dict]]] = {}
+    for name in DETAILS:
+        grouped: dict[str, list[dict]] = {}
+        for row in tables.get(name, []):
+            grouped.setdefault(row["id_resultado"], []).append(row)
+        details[name] = grouped
+    productions = {row["id_produccion"]: row for row in tables.get("productions", [])}
+    coverage: dict[Any, list[dict]] = {}
+    for row in tables.get("publication_scope_status", []):
+        coverage.setdefault(row.get("id_produccion"), []).append(row)
+    references: dict[str, dict[str, list[dict]]] = {}
+    for name in ("mia_reference_sets", "mia_reference_members", "mia_reference_values"):
+        grouped_ref: dict[str, list[dict]] = {}
+        for row in tables.get(name, []):
+            key = row.get("reference_id")
+            if isinstance(key, str):
+                grouped_ref.setdefault(key, []).append(row)
+        references[name] = grouped_ref
+    counters = {row.get("id_base_zc"): row for row in tables.get("zc_window_bases", [])}
+    return {
+        "details": details,
+        "productions": productions,
+        "coverage": coverage,
+        "references": references,
+        "counters": counters,
+    }
+
+
+def _measured(root, status, exported, cursor, started, seen) -> dict:
+    return {
+        "status": status,
+        "exported": exported,
+        "cursor": cursor,
+        "elapsed_seconds": round(perf_counter() - started, 6),
+        "archive_bytes": _archive_bytes(root),
+        "publications_seen": seen,
+        "retention_days": None,
+    }
+
+
+def _archive_bytes(root: Path) -> int:
+    archive = root / "live-archive"
+    if not archive.is_dir():
+        return 0
+    return sum(path.stat().st_size for path in archive.rglob("*") if path.is_file())
+
+
+def _accreditation_block(root: Path) -> str | None:
+    path = _archive(root) / "accreditation.json"
+    if not path.is_file():
+        return "NOT_ACCREDITED"
+    proof = read_json(path)
+    publication = envelope(root)[1]["publication_id"]
+    if proof.get("publication_id") != publication or proof.get("equal") is not True:
+        return "NOT_ACCREDITED"
+    return None
+
+
+def reader_ready(root: Path) -> bool:
+    marker = root / "live-archive" / "reader.json"
+    if not marker.is_file() or _accreditation_block(root):
+        return False
+    return read_json(marker).get("source") == "archive"
+
+
+def compact_page(root: Path, floor: datetime, end: datetime, cutoff: datetime):
+    """History page from the compact archive. None keeps the Delta reader."""
+    if not reader_ready(root):
+        return None
+    from app.domain.shifts import SHIFT_STARTS
+
+    from .live_archive import HOUR, PAGE_SHIFTS, shift_start
+    from .live_view import Hour
+
+    records = [
+        record
+        for record in _archive_records(root)
+        if floor <= datetime.fromisoformat(record["hour"]) < end
+    ]
+    if end <= floor:
+        shifts: list[dict] = []
+        first = None
+    else:
+        span = timedelta(hours=8)
+        last = shift_start(end - timedelta(microseconds=1))
+        first = max(shift_start(floor), last - (PAGE_SHIFTS - 1) * span)
+        by_hour: dict[datetime, list[dict]] = defaultdict(list)
+        for record in records:
+            by_hour[datetime.fromisoformat(record["hour"])].append(record)
+        shifts = []
+        start = first
+        while start <= last:
+            hours = []
+            for offset in range(8):
+                stamp = start + offset * HOUR
+                if stamp not in by_hour:
+                    continue
+                results = [_result(record) for record in by_hour[stamp]]
+                hours.append(
+                    Hour(
+                        start=stamp,
+                        end=stamp + HOUR,
+                        state="CLOSED" if stamp + HOUR <= cutoff else "ACCRUING",
+                        results=results,
+                    ).model_dump()
+                )
+            shifts.append(
+                {
+                    "start": start,
+                    "end": start + span,
+                    "name": next(name for name, hour in SHIFT_STARTS if hour == start.hour),
+                    "partial_t0": start < floor < start + span,
+                    "accruing": start + span > cutoff,
+                    "hours": hours,
+                }
+            )
+            start += span
+    publication = envelope(root)[1]["publication_id"]
+    return {
+        "t0": floor,
+        "eligible_until": cutoff,
+        "publication": publication,
+        "previous_publication": envelope(root)[1].get("previous_publication_id"),
+        "shifts": shifts,
+        "next_before": first if first is not None and first > shift_start(floor) else None,
+        "source": "compact",
+    }
+
+
+def compact_detail(root: Path, result: str, floor: datetime, cutoff: datetime):
+    if not reader_ready(root):
+        return None
+    for record in _fragments(root):
+        if record["id_resultado"] != result:
+            continue
+        hour = datetime.fromisoformat(record["hour"])
+        if hour < floor or hour >= cutoff:
+            return None
+        semantic = record["semantic"]
+        return {
+            "publication": envelope(root)[1]["publication_id"],
+            "score": record["score"],
+            "coverage": semantic.get("coverage") or [],
+            "configuration": None,
+            "mia_references": semantic.get("reference") or {},
+            "details": semantic.get("details") or {},
+            "missing": [],
+            "source": "compact",
+        }
+    return None
+
+
+def _result(record: dict):
+    from .live_view import Result
+
+    score = record["score"]
+    production = record["semantic"].get("production") or {}
+    start = datetime.fromisoformat(record["hour"])
+    corte = score.get("corte")
+    return Result(
+        production=score["id_produccion"],
+        line=production.get("linea") or "",
+        machine=production.get("id_maquina_fenix"),
+        start=start,
+        cutoff=datetime.fromisoformat(corte) if isinstance(corte, str) else corte,
+        state="READY",
+        result_id=record["id_resultado"],
+        detail_revision=record["revision"],
+        total_penalty=score.get("total_penalty"),
+        normalized_score=score.get("normalized_score"),
+        evaluated_weight=score.get("evaluated_weight"),
+        classification=score.get("estado_interpretacion"),
+        model=production.get("codigo_modelo_botella"),
+        contributions={row[0]: row[3] for row in record["components"]},
+    )
 
 
 def _publications(root: Path) -> list[str]:

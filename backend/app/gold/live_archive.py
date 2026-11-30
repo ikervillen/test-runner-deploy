@@ -1,6 +1,7 @@
 """Archive view of retained Gold Live Delta rows, with no data copying or score writes."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
@@ -51,11 +52,16 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None, r
             "LIVE_ARCHIVE_UNAVAILABLE", "T0 de Live no disponible.", status_code=503
         )
     cutoff = eligible_cutoff(settings, now)
+    end = min(cutoff, before) if before else cutoff
+    from .live_retention import compact_page
+
+    compact = compact_page(Path(settings.resolved_gold_root), floor, end, cutoff)
+    if compact is not None and publication_id in {None, compact["publication"]}:
+        return compact
     if before is not None and (before.tzinfo is not None or before != shift_start(before)):
         raise ApplicationError(
             "INVALID_ARCHIVE_CURSOR", "Seleccione un inicio de turno.", status_code=422
         )
-    end = min(cutoff, before) if before else cutoff
     if publication_id is not None and not valid_id(publication_id):
         raise ApplicationError(
             "INVALID_ARCHIVE_PUBLICATION", "Publicación inválida.", status_code=422
@@ -138,6 +144,13 @@ def archived_result(settings, publication, result, *, moment=None, reads=None):
             )
     floor = live_epoch()
     now = moment or datetime.now(UTC)
+    cutoff = eligible_cutoff(settings, now)
+    if floor is not None:
+        from .live_retention import compact_detail
+
+        compact = compact_detail(Path(settings.resolved_gold_root), result, floor, cutoff)
+        if compact is not None and compact["publication"] == publication:
+            return compact
     opened = perf_counter()
     q = query_live(settings, publication, reads=reads)
     q.timings = []

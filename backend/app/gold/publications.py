@@ -1255,9 +1255,13 @@ class Publisher:
 
 
 def _capture_live_archive(root, result_ids, hours) -> None:
-    from .live_retention import capture_operation
+    """A failed compact archive must not roll back or fail the Gold publication."""
+    try:
+        from .live_retention import capture_operation
 
-    capture_operation(root, result_ids=result_ids, hours=hours)
+        capture_operation(root, result_ids=result_ids, hours=hours)
+    except Exception:
+        return
 
 
 def _batch_reader(name: str, rows: Iterator[dict]):
