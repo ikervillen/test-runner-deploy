@@ -136,7 +136,7 @@ class Snapshot:
         log = within(self.root, ref["uri"]) / "_delta_log" / f"{ref['delta_version']:020d}.json"
         if log.exists():
             with log.open(encoding="utf-8") as stream:
-                commit = next(
+                commit: dict[str, Any] = next(
                     (
                         obj["commitInfo"]
                         for line in stream
@@ -198,7 +198,9 @@ class Snapshot:
         ):
             # The Delta log already chose the candidate files. An unpartitioned
             # reader-v1 table needs no per-column Arrow partition expressions.
-            paths = table.file_uris(file_pruning_predicate=file_pruning_predicate)
+            paths: list[str] | tuple[()] = table.file_uris(
+                file_pruning_predicate=file_pruning_predicate
+            )
             self._verify_files(name, paths)
             dataset = ds.dataset(
                 paths,
