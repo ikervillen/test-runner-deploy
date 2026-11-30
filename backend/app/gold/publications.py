@@ -824,6 +824,19 @@ class Publisher:
                             configuration=RETENTION,
                             commit_properties=properties,
                         )
+                    elif changed_keys and timings.get("compared_inserted") == len(changed_keys):
+                        strategy = "append"
+                        # These keys were checked on this exact Delta version.
+                        properties.max_commit_retries = 0
+                        write_deltalake(
+                            current,
+                            _batch_reader(
+                                name,
+                                (row for row in prepared(name) if row["scope_id"] in changed_keys),
+                            ),
+                            mode="append",
+                            commit_properties=properties,
+                        )
                     elif (
                         name == "publication_scope_status"
                         and full_scope_snapshot
@@ -1298,9 +1311,11 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         return []
     from .evidence import MAX_MANIFEST_BYTES, SCHEMA, Evidence, evidence_files
     from .evidence_storage import publish_reference
+    from .fragment_index import FragmentIndex
 
     target = root / "evidence"
     target.mkdir(parents=True, exist_ok=True)
+    published_index = FragmentIndex(target)
     seen = set()
     if telemetry is not None:
         telemetry.update(
@@ -1310,6 +1325,7 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
             existing_copies=0,
             new_physical_bytes=0,
             accredited_subtrees=0,
+            new_tree_pages=0,
         )
 
     def copy(item):
@@ -1339,10 +1355,21 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         from .evidence import checked_file
 
         marker = within(target, f"index/ack/{ref['hash']}.json")
+        page_path = within(target, ref["uri"])
         if marker.exists():
             if read_json(marker) != ref:
                 raise IntegrityError("Gold fragment accreditation differs")
             checked_file(target, ref)
+            if telemetry is not None:
+                telemetry["accredited_subtrees"] += 1
+            return
+        if page_path.is_file():
+            # Tree pages are published after every child and fragment is durable.
+            # On replay, sync the directory in case the original writer stopped
+            # between installing this page and syncing its directory.
+            checked_file(target, ref)
+            published_index.page(ref)
+            sync(page_path.parent)
             if telemetry is not None:
                 telemetry["accredited_subtrees"] += 1
             return
@@ -1352,9 +1379,8 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         for part in page.get("parts", []):
             copy(part)
         copy(ref)
-        immutable_json(marker, ref)
-        sync(marker.parent)
-        sync(marker.parent.parent)
+        if telemetry is not None:
+            telemetry["new_tree_pages"] += 1
 
     for ref in snapshot.document["tables"]:
         if "parts_root" in ref or "family_roots" in ref:
