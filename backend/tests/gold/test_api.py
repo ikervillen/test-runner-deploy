@@ -70,6 +70,45 @@ def test_catalog_and_complete_score_use_only_pinned_gold(gold_api):
     assert coverage[3]["missing"] == []
 
 
+def test_current_snapshot_retries_only_when_a_publication_passes_it(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.domain.errors import ApplicationError
+    from app.gold.common import atomic_json
+    from app.gold.live_view import LiveReadCache
+    from app.gold.publications import POINTER_SCHEMA, Snapshot
+
+    old, new = "a" * 64, "b" * 64
+    manifests = tmp_path / "publications"
+    manifests.mkdir()
+    for identity in (old, new):
+        (manifests / f"{identity}.json").touch()
+
+    def set_pointer(identity):
+        atomic_json(
+            tmp_path / "current.json",
+            {
+                "publication_id": identity,
+                "schema_id": POINTER_SCHEMA,
+                "manifest_uri": f"publications/{identity}.json",
+                "manifest_hash": identity,
+            },
+        )
+
+    def open_snapshot(root, *, publication_id, **_):
+        if publication_id == old:
+            set_pointer(new)
+            raise FileNotFoundError(publication_id)
+        return SimpleNamespace(publication_id=new, manifest={"manifest_hash": new})
+
+    monkeypatch.setattr(Snapshot, "open", open_snapshot)
+    reads = LiveReadCache()
+    set_pointer(old)
+    assert reads.snapshot(tmp_path, None).publication_id == new
+    with pytest.raises(ApplicationError):
+        reads.snapshot(tmp_path, old)
+
+
 def test_hourly_endpoint_keeps_history_unavailable_without_affecting_live(gold_api):
     client, _ = gold_api
     unavailable = client.get("/api/history/catalog")

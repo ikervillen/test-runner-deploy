@@ -8,6 +8,15 @@ import type {
   ProductionQualityScoreResponse,
 } from "@/types/api";
 
+export class ApiRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -18,8 +27,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const requestId = body.error?.request_id
       ? ` (request_id: ${body.error.request_id})`
       : "";
-    throw new Error(
+    throw new ApiRequestError(
       `${body.error?.message ?? `Error HTTP ${response.status}`}${requestId}`,
+      response.status,
     );
   }
   return (await response.json()) as T;

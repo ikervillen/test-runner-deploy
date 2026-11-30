@@ -118,33 +118,44 @@ class LiveReadCache:
     def snapshot(self, root, publication):
         try:
             pointer = read_json(root / "current.json") if publication is None else None
-            if pointer:
-                publication = pointer["publication_id"]
-                if (
-                    pointer["schema_id"] != POINTER_SCHEMA
-                    or pointer["manifest_uri"] != f"publications/{publication}.json"
-                ):
-                    raise IntegrityError("Invalid current publication pointer")
-            if not valid_id(publication):
-                raise IntegrityError("Invalid publication identity")
-            manifest_stat = (root / "publications" / f"{publication}.json").stat()
-            snapshot = self.snapshots.get_or_compute(
-                (root, publication, manifest_stat.st_mtime_ns, manifest_stat.st_size),
-                lambda: Snapshot.open(
-                    root, publication_id=publication, require_gold_contract=True, scoped=True
-                ),
-            )[0]
-            if snapshot.publication_id != publication or (
-                pointer and snapshot.manifest["manifest_hash"] != pointer["manifest_hash"]
-            ):
-                raise IntegrityError("Pointer and immutable manifest differ")
-            return snapshot
+            try:
+                return self._open(root, publication, pointer)
+            except (OSError, ValueError, DeltaError, KeyError):
+                if pointer is None:
+                    raise
+                current = read_json(root / "current.json")
+                if current.get("publication_id") == pointer.get("publication_id"):
+                    raise
+                return self._open(root, None, current)
         except (OSError, ValueError, DeltaError, KeyError) as exc:
             raise ApplicationError(
                 "GOLD_UNAVAILABLE",
                 "La publicación Gold no está disponible o es incompatible.",
                 status_code=503,
             ) from exc
+
+    def _open(self, root, publication, pointer):
+        if pointer is not None:
+            publication = pointer["publication_id"]
+            if (
+                pointer["schema_id"] != POINTER_SCHEMA
+                or pointer["manifest_uri"] != f"publications/{publication}.json"
+            ):
+                raise IntegrityError("Invalid current publication pointer")
+        if not valid_id(publication):
+            raise IntegrityError("Invalid publication identity")
+        manifest_stat = (root / "publications" / f"{publication}.json").stat()
+        snapshot = self.snapshots.get_or_compute(
+            (root, publication, manifest_stat.st_mtime_ns, manifest_stat.st_size),
+            lambda: Snapshot.open(
+                root, publication_id=publication, require_gold_contract=True, scoped=True
+            ),
+        )[0]
+        if snapshot.publication_id != publication or (
+            pointer is not None and snapshot.manifest["manifest_hash"] != pointer["manifest_hash"]
+        ):
+            raise IntegrityError("Pointer and immutable manifest differ")
+        return snapshot
 
     def load(self, key, q, factory, kind, opened, pinned_at):
         start = perf_counter()
