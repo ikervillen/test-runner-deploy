@@ -195,29 +195,37 @@ def _archive_detail(q, result, floor, cutoff, *, reads=None):
     ):
         configuration = None
     details = result_details(q, result, reads=reads)
-    missing = []
-    if configuration is None:
-        missing.append("configuration")
-    if ref and not references["mia_reference_sets"]:
-        missing.append("mia_reference_sets")
-    if not details["quality_score_components"]:
-        missing.append("quality_score_components")
+    return presented_detail(
+        q.snapshot.publication_id, score, scope, references, details, configuration
+    )
+
+
+def presented_detail(publication, score, scope, references, details, configuration):
+    """Shared archive payload, including partial totals and missing dependencies."""
     from .scoring import has_official_total
 
+    missing = []
+    ref = score.get("reference_id")
+    if configuration is None:
+        missing.append("configuration")
+    if ref and not (references or {}).get("mia_reference_sets"):
+        missing.append("mia_reference_sets")
+    if not (details or {}).get("quality_score_components"):
+        missing.append("quality_score_components")
     if not has_official_total(score.get("formula_version")):
         score = {
             **score,
-            "partial_subtotal": score["total_penalty"],
+            "partial_subtotal": score.get("total_penalty"),
             "total_penalty": None,
             "normalized_score": None,
             "estado_interpretacion": "partial",
         }
     return {
-        "publication": q.snapshot.publication_id,
+        "publication": publication,
         "score": score,
-        "coverage": [scope],
+        "coverage": [scope] if scope else [],
         "configuration": configuration,
-        "mia_references": references,
-        "details": details,
+        "mia_references": references or {},
+        "details": details or {},
         "missing": missing,
     }

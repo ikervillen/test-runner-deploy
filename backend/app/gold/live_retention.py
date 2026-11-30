@@ -33,7 +33,17 @@ WITHDRAWAL = "gold-live-withdrawal-v1"
 LEASE = "gold-reader-lease-v1"
 T0 = datetime(2026, 11, 24, 10, 20)
 PLANT = ZoneInfo("Europe/Madrid")
-TECHNICAL = frozenset({"fecha_calculo", "basis_publication_id"})
+TECHNICAL = frozenset(
+    {
+        "fecha_calculo",
+        "basis_publication_id",
+        "plant_key",
+        "machine_key",
+        "model_key",
+        "defect_key",
+        "date_key",
+    }
+)
 DETAILS = (
     "quality_score_components",
     "mia_score_details",
@@ -57,27 +67,50 @@ NEEDED = frozenset(
 )
 
 
+def note_capture(root: Path, result_ids=None, hours=None) -> None:
+    """Record the closures to archive later. Does not read Delta."""
+    root = Path(root)
+    path = _archive(root) / "pending.json"
+    pending = read_json(path)["jobs"] if path.is_file() else []
+    pending.append(
+        {
+            "result_ids": sorted(result_ids or ()),
+            "hours": [
+                [production, _plant(start).isoformat()] for production, start in (hours or ())
+            ],
+        }
+    )
+    atomic_json(path, {"jobs": pending})
+
+
+def record_failure(root: Path, exc: BaseException) -> None:
+    root = Path(root)
+    folder = _archive(root) / "failures"
+    folder.mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        folder / f"{digest([type(exc).__name__, str(exc)])}.json",
+        {"error": type(exc).__name__, "message": str(exc), "at": utc_now()},
+    )
+
+
 def capture_operation(root: Path, *, result_ids=None, hours=None, budget: int = BUDGET) -> dict:
-    """Archive the closures this publication already identified. One read, one fragment."""
+    """Archive only the named closures, with filtered reads."""
     root = Path(root)
     if not (root / "current.json").is_file():
         return {"status": "SKIPPED", "exported": 0}
     manifest = _manifest(root)
-    tables = _tables_for(root, manifest, {})
-    scores = _eligible(tables)
-    wanted = set(result_ids or ())
-    if wanted:
-        scores = [row for row in scores if row["id_resultado"] in wanted]
-    elif hours:
-        stamps = {_plant(start) for _, start in hours}
-        scores = [row for row in scores if _plant(row["inicio"]) in stamps]
-    else:
-        return {"status": "SKIPPED", "exported": 0}
-    chosen = scores[:budget]
+    scores = _load_scores(root, manifest, result_ids=result_ids, hours=hours)
+    chosen = _eligible({"quality_scores": scores})[:budget]
     if not chosen:
         return {"status": "SKIPPED", "exported": 0}
+    tables = _tables_for(root, manifest, chosen)
     records = _records(root, tables, chosen)
-    return _commit_batch(root, records, manifest["publication_id"])
+    for record in records:
+        record["generation"] = manifest.get("generation", 0)
+        record["source_publication"] = manifest["publication_id"]
+    result = _commit_batch(root, records, manifest["publication_id"])
+    result["remaining"] = max(0, len(_eligible({"quality_scores": scores})) - len(chosen))
+    return result
 
 
 def migrate(root: Path, *, budget: int = BUDGET) -> dict:
@@ -92,48 +125,69 @@ def migrate(root: Path, *, budget: int = BUDGET) -> dict:
     if cursor.get("complete"):
         return _measured(root, "COMPLETE", 0, cursor, started, len(publications))
     exported = 0
-    index = int(cursor.get("index", 0))
-    offset = int(cursor.get("offset", 0))
-    loaded: dict[tuple[str, int], list[dict]] = {}
+    index, after = _resume(publications, cursor)
     while index < len(publications):
-        manifest = _manifest(root, publications[index])
-        tables = _tables_for(root, manifest, loaded)
-        scores = _eligible(tables)
-        while offset < len(scores):
+        publication = publications[index]
+        manifest = _manifest(root, publication)
+        generation = index
+        scores = [
+            row for row in _load_scores(root, manifest) if row["id_resultado"] > (after or "")
+        ]
+        scores = _eligible({"quality_scores": scores, "publication_scope_status": []})
+        while scores:
             room = budget - exported
             if room <= 0:
-                _save_cursor(root, state, index, offset, complete=False)
+                _save_cursor(root, state, publication, generation, after, complete=False)
                 return _measured(root, "PARTIAL", exported, state["cursor"], started, index + 1)
-            batch = scores[offset : offset + room]
-            _commit_batch(root, _records(root, tables, batch), None)
+            batch = scores[:room]
+            tables = _tables_for(root, manifest, batch)
+            records = _records(root, tables, batch)
+            for record in records:
+                record["generation"] = generation
+                record["source_publication"] = publication
+            _commit_batch(root, records, None)
             exported += len(batch)
-            offset += len(batch)
+            after = batch[-1]["id_resultado"]
+            scores = scores[len(batch) :]
         index += 1
-        offset = 0
-    _save_cursor(root, state, index, 0, complete=True)
+        after = None
+    _save_cursor(root, state, None, len(publications), None, complete=True)
     return _measured(root, "COMPLETE", exported, state["cursor"], started, len(publications))
 
 
 def accredit(root: Path) -> dict:
-    """Prove official position, hour, revision and components without recalculating."""
+    """Bind equivalence to this publication and the immutable fragment set."""
     root = Path(root)
-    state = _root_state(root)
-    if not state["cursor"].get("complete"):
+    if not (root / "live-archive" / "root.json").is_file():
         raise IntegrityError("Archive migration is not complete")
-    current = sorted(_current_view(root))
-    archived = sorted(_archive_view(root))
-    if current != archived:
-        raise IntegrityError("Archive differs from the current official history")
-    publication = envelope(root)[1]["publication_id"]
-    proof = {
-        "schema_id": "gold-live-archive-accreditation-v1",
-        "publication_id": publication,
-        "closures": len(current),
-        "equal": True,
-        "retention_days": None,
-    }
-    atomic_json(_archive(root) / "accreditation.json", proof)
-    return proof
+    root.mkdir(parents=True, exist_ok=True)
+    with portalocker.Lock(root / "writer.lock", timeout=60):
+        state = _root_state(root)
+        if not state["cursor"].get("complete"):
+            raise IntegrityError("Archive migration is not complete")
+        current = sorted(_current_view(root))
+        archived = sorted(_archive_view(root))
+        if current != archived:
+            raise IntegrityError("Archive differs from the current official history")
+        fragments = sorted(
+            {
+                row["fragment"]
+                for row in _day_rows(root)
+                if row.get("official") and row.get("fragment")
+            }
+        )
+        publication = envelope(root)[1]["publication_id"]
+        proof = {
+            "schema_id": "gold-live-archive-accreditation-v1",
+            "publication_id": publication,
+            "closures": len(current),
+            "equal": True,
+            "archive_root": digest(fragments),
+            "fragments": fragments,
+            "retention_days": None,
+        }
+        atomic_json(_archive(root) / "accreditation.json", proof)
+        return proof
 
 
 def adopt_reader(root: Path) -> dict:
@@ -156,9 +210,8 @@ def read_official(root: Path, *, production_id: str | None = None) -> list[dict]
     root = Path(root)
     marker = _archive(root) / "reader.json"
     if marker.is_file() and read_json(marker).get("source") == "archive":
-        proof = read_json(marker)
-        if proof.get("publication_id") != envelope(root)[1]["publication_id"]:
-            raise IntegrityError("Archived reader is stale for the current publication")
+        if not reader_ready(root):
+            raise IntegrityError("Accredited archive fragment is missing")
         rows = _archive_records(root)
     else:
         rows = _snapshot_records(root)
@@ -184,7 +237,7 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
         portalocker.Lock(root / "writer.lock", timeout=0),
     ):
         generated = _archive_bytes(root)
-        blocked = _blocked(root) or _accreditation_block(root)
+        blocked = _blocked(root) or _adoption_block(root) or _uncertain(root, moment)
         if blocked:
             return {
                 "status": "BLOCKED",
@@ -194,7 +247,17 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
                 "archive_bytes": generated,
                 "retention_days": None,
             }
-        protected = _protected_files(root, moment)
+        try:
+            protected = _protected_files(root, moment)
+        except IntegrityError:
+            return {
+                "status": "BLOCKED",
+                "reason": "UNCERTAIN",
+                "releasable": [],
+                "releasable_bytes": 0,
+                "archive_bytes": generated,
+                "retention_days": None,
+            }
         releasable = []
         for path in _data_files(root):
             if path in protected:
@@ -233,10 +296,12 @@ def _commit_batch(root: Path, records: list[dict], source_publication: str | Non
             return {"status": "DEFERRED", "exported": 0, "archive_bytes": _archive_bytes(root)}
         grouped: dict[str, list[dict]] = defaultdict(list)
         for record in records:
-            previous = _official_revision(root, record["id_resultado"])
-            if previous == record["revision"]:
+            current = _official_row(root, record["id_resultado"])
+            if current and current["revision"] == record["revision"]:
                 continue
-            record["previous"] = previous
+            if current and current.get("generation", -1) > record.get("generation", 0):
+                continue
+            record["previous"] = current["revision"] if current else None
             grouped[record["hour"][:10]].append(record)
         written = 0
         for day, batch in grouped.items():
@@ -272,11 +337,7 @@ def _record(root: Path, tables: dict[str, list[dict]], prepared: dict, score: di
         for row in details.get("zc_score_details", [])
         if row.get("basis_reference") in prepared["counters"]
     ]
-    coverage = [
-        _plain(row)
-        for row in prepared["coverage"].get(score["id_produccion"], [])
-        + prepared["coverage"].get(None, [])
-    ]
+    coverage = [_semantic(row) for row in prepared["coverage_by_result"].get(identity, [])]
     evidence = sorted(
         {
             value
@@ -290,8 +351,8 @@ def _record(root: Path, tables: dict[str, list[dict]], prepared: dict, score: di
     )
     config_hash = _share_config(root, score.get("config_id"))
     semantic = {
-        "score": {key: _jsonable(value) for key, value in score.items() if key not in TECHNICAL},
-        "details": details,
+        "score": _semantic(score),
+        "details": {name: [_semantic(row) for row in rows] for name, rows in details.items()},
         "reference": reference,
         "production": production,
         "counters": counters,
@@ -372,6 +433,7 @@ def _publish_group(root: Path, day: str, records: list[dict], fragment: str) -> 
                 "position": record["position"],
                 "components": record["components"],
                 "official": True,
+                "generation": record.get("generation", 0),
                 "fragment": fragment,
             }
         )
@@ -425,8 +487,11 @@ def _withdrawal(root: Path, identity: str, revision: str, reason: str) -> None:
 
 
 def _current_view(root: Path) -> list[tuple]:
-    tables = _tables_for(root, _manifest(root), {})
-    return [_view(record) for record in _records(root, tables, _eligible(tables))]
+    manifest = _manifest(root)
+    raw = _load_scores(root, manifest)
+    tables = _tables_for(root, manifest, raw)
+    scores = _eligible(tables)
+    return [_view(record) for record in _records(root, tables, scores)]
 
 
 def _archive_view(root: Path) -> list[tuple]:
@@ -443,7 +508,9 @@ def _view(record: dict) -> tuple:
 
 
 def _snapshot_records(root: Path) -> list[dict]:
-    tables = _tables_for(root, _manifest(root), {})
+    manifest = _manifest(root)
+    raw = _load_scores(root, manifest)
+    tables = _tables_for(root, manifest, raw)
     return _records(root, tables, _eligible(tables))
 
 
@@ -481,12 +548,43 @@ def _load_fragment(root: Path, row: dict) -> dict:
 
 
 def _eligible(tables: dict[str, list[dict]]) -> list[dict]:
-    rows = [
-        row
-        for row in tables.get("quality_scores", [])
-        if row.get("tipo_ventana") == "HOUR" and _plant(row["inicio"]) >= T0
-    ]
+    """Hours the original reader can show, including the hour that crosses T0."""
+    floor = _floor()
+    scopes = {row.get("scope_id"): row for row in tables.get("publication_scope_status", [])}
+    rows = []
+    for row in tables.get("quality_scores", []):
+        if row.get("tipo_ventana") != "HOUR" or row.get("seleccion_id") != "all":
+            continue
+        end = _plant(row["fin"]) if row.get("fin") else _plant(row["inicio"]) + timedelta(hours=1)
+        if end <= floor:
+            continue
+        scope = scopes.get(row["id_resultado"])
+        if scope is not None and scope.get("period_end") not in (None, row.get("corte")):
+            continue
+        rows.append(row)
     return sorted(rows, key=lambda row: row["id_resultado"])
+
+
+def _floor() -> datetime:
+    from .common import live_epoch
+
+    epoch = live_epoch()
+    return _plant(epoch) if epoch is not None else T0
+
+
+def _load_scores(root, manifest, result_ids=None, hours=None) -> list[dict]:
+    ref = next((item for item in manifest["tables"] if item["name"] == "quality_scores"), None)
+    if ref is None:
+        return []
+    table = DeltaTable(str(within(root, ref["uri"])), version=ref["delta_version"])
+    expression = ds.field("fin") > pa.scalar(_floor(), type=pa.timestamp("us"))
+    if result_ids:
+        expression = expression & ds.field("id_resultado").isin(sorted(result_ids))
+    rows = table.to_pyarrow_dataset().to_table(filter=expression).to_pylist()
+    if hours:
+        stamps = {_plant(start) for _, start in hours}
+        rows = [row for row in rows if _plant(row["inicio"]) in stamps]
+    return rows
 
 
 def _manifest(root: Path, publication_id: str | None = None) -> dict:
@@ -495,17 +593,52 @@ def _manifest(root: Path, publication_id: str | None = None) -> dict:
     return read_json(root / "publications" / f"{publication_id}.json")
 
 
-def _tables_for(root: Path, manifest: dict, loaded: dict[tuple[str, int], list[dict]]) -> dict:
-    tables: dict[str, list[dict]] = {}
+def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
+    """Load only the rows that belong to this batch."""
+    ids = [row["id_resultado"] for row in scores]
+    productions = sorted({row["id_produccion"] for row in scores})
+    references = sorted({row["reference_id"] for row in scores if row.get("reference_id")})
+    tables: dict[str, list[dict]] = {"quality_scores": scores}
     for ref in manifest["tables"]:
-        if ref["name"] not in NEEDED:
+        name = ref["name"]
+        if name not in NEEDED or name in {"quality_scores", "zc_window_bases"}:
             continue
-        key = (ref["uri"], int(ref["delta_version"]))
-        if key not in loaded:
-            table = DeltaTable(str(within(root, ref["uri"])), version=key[1])
-            loaded[key] = table.to_pyarrow_table().to_pylist()
-        tables[ref["name"]] = loaded[key]
+        column, values = _filter_for(name, ids, productions, references)
+        if not values:
+            tables[name] = []
+            continue
+        table = DeltaTable(str(within(root, ref["uri"])), version=ref["delta_version"])
+        tables[name] = (
+            table.to_pyarrow_dataset().to_table(filter=ds.field(column).isin(values)).to_pylist()
+        )
+    zc = next((item for item in manifest["tables"] if item["name"] == "zc_window_bases"), None)
+    bases = sorted(
+        {
+            basis
+            for row in tables.get("zc_score_details", [])
+            if isinstance(basis := row.get("basis_reference"), str)
+        }
+    )
+    if zc is not None and bases:
+        table = DeltaTable(str(within(root, zc["uri"])), version=zc["delta_version"])
+        tables["zc_window_bases"] = (
+            table.to_pyarrow_dataset()
+            .to_table(filter=ds.field("id_base_zc").isin(bases))
+            .to_pylist()
+        )
     return tables
+
+
+def _filter_for(name, ids, productions, references):
+    if name in DETAILS:
+        return "id_resultado", ids
+    if name in {"mia_reference_sets", "mia_reference_members", "mia_reference_values"}:
+        return "reference_id", references
+    if name == "publication_scope_status":
+        return "scope_id", ids
+    if name == "productions":
+        return "id_produccion", productions
+    return "id_resultado", []
 
 
 def _prepare(tables: dict[str, list[dict]]) -> dict:
@@ -516,9 +649,11 @@ def _prepare(tables: dict[str, list[dict]]) -> dict:
             grouped.setdefault(row["id_resultado"], []).append(row)
         details[name] = grouped
     productions = {row["id_produccion"]: row for row in tables.get("productions", [])}
-    coverage: dict[Any, list[dict]] = {}
+    coverage_by_result: dict[str, list[dict]] = {}
     for row in tables.get("publication_scope_status", []):
-        coverage.setdefault(row.get("id_produccion"), []).append(row)
+        key = row.get("scope_id")
+        if isinstance(key, str):
+            coverage_by_result.setdefault(key, []).append(row)
     references: dict[str, dict[str, list[dict]]] = {}
     for name in ("mia_reference_sets", "mia_reference_members", "mia_reference_values"):
         grouped_ref: dict[str, list[dict]] = {}
@@ -531,7 +666,7 @@ def _prepare(tables: dict[str, list[dict]]) -> dict:
     return {
         "details": details,
         "productions": productions,
-        "coverage": coverage,
+        "coverage_by_result": coverage_by_result,
         "references": references,
         "counters": counters,
     }
@@ -556,22 +691,60 @@ def _archive_bytes(root: Path) -> int:
     return sum(path.stat().st_size for path in archive.rglob("*") if path.is_file())
 
 
-def _accreditation_block(root: Path) -> str | None:
+def _proof(root: Path) -> dict | None:
     path = _archive(root) / "accreditation.json"
     if not path.is_file():
-        return "NOT_ACCREDITED"
+        return None
     proof = read_json(path)
-    publication = envelope(root)[1]["publication_id"]
-    if proof.get("publication_id") != publication or proof.get("equal") is not True:
-        return "NOT_ACCREDITED"
-    return None
+    if proof.get("equal") is not True or not proof.get("fragments"):
+        return None
+    archive = _archive(root)
+    for relative in proof["fragments"]:
+        if not within(archive, relative).is_file():
+            raise IntegrityError("Accredited archive fragment is missing")
+    if digest(sorted(proof["fragments"])) != proof.get("archive_root"):
+        return None
+    return proof
 
 
 def reader_ready(root: Path) -> bool:
-    marker = root / "live-archive" / "reader.json"
-    if not marker.is_file() or _accreditation_block(root):
-        return False
-    return read_json(marker).get("source") == "archive"
+    """Adopted archive stays readable after later publications."""
+    with portalocker.Lock(root / "writer.lock", timeout=60):
+        marker = root / "live-archive" / "reader.json"
+        if not marker.is_file() or read_json(marker).get("source") != "archive":
+            return False
+        return _proof(root) is not None
+
+
+def _adoption_block(root: Path) -> str | None:
+    marker = _archive(root) / "reader.json"
+    if not marker.is_file() or read_json(marker).get("source") != "archive":
+        return "NOT_ADOPTED"
+    try:
+        if _proof(root) is None:
+            return "NOT_ADOPTED"
+    except IntegrityError:
+        return "UNCERTAIN"
+    return None
+
+
+def _uncertain(root: Path, now: datetime) -> str | None:
+    readers = root / "readers"
+    if readers.is_dir():
+        for path in readers.glob("*.json"):
+            lease = read_json(path)
+            if lease.get("schema_id") != LEASE:
+                return "UNCERTAIN"
+            expires = datetime.fromisoformat(lease["expires_at"])
+            if (
+                _plant(expires) > _plant(now)
+                and not (root / "publications" / f"{lease['publication_id']}.json").is_file()
+            ):
+                return "UNCERTAIN"
+    failures = _archive(root) / "failures"
+    if failures.is_dir() and any(failures.glob("*.json")):
+        return "UNCERTAIN"
+    return None
 
 
 def compact_page(root: Path, floor: datetime, end: datetime, cutoff: datetime):
@@ -641,48 +814,68 @@ def compact_page(root: Path, floor: datetime, end: datetime, cutoff: datetime):
 def compact_detail(root: Path, result: str, floor: datetime, cutoff: datetime):
     if not reader_ready(root):
         return None
-    for record in _fragments(root):
-        if record["id_resultado"] != result:
-            continue
-        hour = datetime.fromisoformat(record["hour"])
-        if hour < floor or hour >= cutoff:
-            return None
-        semantic = record["semantic"]
-        return {
-            "publication": envelope(root)[1]["publication_id"],
-            "score": record["score"],
-            "coverage": semantic.get("coverage") or [],
-            "configuration": None,
-            "mia_references": semantic.get("reference") or {},
-            "details": semantic.get("details") or {},
-            "missing": [],
-            "source": "compact",
-        }
-    return None
+    official = _official_row(root, result)
+    if official is None:
+        return None
+    record = _load_fragment(root, official)
+    hour = datetime.fromisoformat(record["hour"])
+    if hour < floor or hour >= cutoff:
+        return None
+    from .live_archive import presented_detail
+
+    semantic = record["semantic"]
+    coverage = semantic.get("coverage") or []
+    scope = coverage[0] if coverage else None
+    proof = _proof(root)
+    if proof is None:
+        return None
+    return {
+        **presented_detail(
+            proof["publication_id"],
+            record["score"],
+            scope,
+            semantic.get("reference"),
+            semantic.get("details"),
+            _configuration(root, record["score"].get("config_id")),
+        ),
+        "source": "compact",
+    }
+
+
+def _configuration(root: Path, config_id: str | None):
+    from .live_archive import valid_id
+
+    if not config_id or not valid_id(config_id):
+        return None
+    path = root / "configs" / f"{config_id}.json"
+    if not path.is_file():
+        return None
+    payload = read_json(path)
+    if digest([payload.get("score"), payload.get("catalogs")]) != config_id:
+        return None
+    return payload
 
 
 def _result(record: dict):
-    from .live_view import Result
+    from .live_view import presented_result
 
     score = record["score"]
-    production = record["semantic"].get("production") or {}
+    production = record["semantic"].get("production") or {
+        "id_produccion": score["id_produccion"],
+        "fecha_inicio_zc": datetime.fromisoformat(record["hour"]),
+    }
+    scope = (record["semantic"].get("coverage") or [{}])[0]
     start = datetime.fromisoformat(record["hour"])
-    corte = score.get("corte")
-    return Result(
-        production=score["id_produccion"],
-        line=production.get("linea") or "",
-        machine=production.get("id_maquina_fenix"),
-        start=start,
-        cutoff=datetime.fromisoformat(corte) if isinstance(corte, str) else corte,
-        state="READY",
-        result_id=record["id_resultado"],
-        detail_revision=record["revision"],
-        total_penalty=score.get("total_penalty"),
-        normalized_score=score.get("normalized_score"),
-        evaluated_weight=score.get("evaluated_weight"),
-        classification=score.get("estado_interpretacion"),
-        model=production.get("codigo_modelo_botella"),
-        contributions={row[0]: row[3] for row in record["components"]},
+    end = start + timedelta(hours=1)
+    return presented_result(
+        _restore_times(score),
+        _restore_times(scope),
+        _restore_times(production),
+        floor=_floor(),
+        left=start,
+        right=end,
+        manifest={"tables": []},
+        archive=True,
     )
 
 
@@ -710,18 +903,56 @@ def _root_state(root: Path) -> dict:
     }
 
 
-def _save_cursor(root, state, index, offset, *, complete: bool) -> None:
-    state["cursor"] = {"index": index, "offset": offset, "complete": complete}
+def _resume(publications: list[str], cursor: dict) -> tuple[int, str | None]:
+    publication = cursor.get("publication_id")
+    if not publication:
+        return 0, None
+    try:
+        return publications.index(publication), cursor.get("after")
+    except ValueError:
+        raise IntegrityError("Archive cursor publication disappeared") from None
+
+
+def _save_cursor(root, state, publication, generation, after, *, complete: bool) -> None:
+    state["cursor"] = {
+        "publication_id": publication,
+        "generation": generation,
+        "after": after,
+        "complete": complete,
+    }
     state["retention_days"] = None
     atomic_json(_archive(root) / "root.json", state)
 
 
-def _official_revision(root: Path, identity: str) -> str | None:
+def _official_row(root: Path, identity: str) -> dict | None:
     found = None
     for row in _day_rows(root):
         if row["id_resultado"] == identity and row["official"]:
-            found = row["revision"]
+            found = row
     return found
+
+
+def _restore_times(row: dict) -> dict:
+    restored = dict(row)
+    for key in (
+        "inicio",
+        "fin",
+        "corte",
+        "fecha_calculo",
+        "period_start",
+        "period_end",
+        "fecha_inicio_zc",
+        "fecha_fin_zf",
+        "fecha_inicio_operativo_zc",
+    ):
+        value = restored.get(key)
+        if isinstance(value, str):
+            restored[key] = datetime.fromisoformat(value)
+    return restored
+
+
+def _semantic(row: dict) -> dict:
+    return {key: _jsonable(value) for key, value in row.items() if key not in TECHNICAL}
 
 
 def _blocked(root: Path) -> str | None:
@@ -771,7 +1002,7 @@ def _protected_files(root: Path, now: datetime) -> set[Path]:
     protected: set[Path] = set()
     for identity in retained:
         if not (root / "publications" / f"{identity}.json").is_file():
-            continue
+            raise IntegrityError("Retained publication is missing")
         pinned = Snapshot.open(root, publication_id=identity)
         for ref in pinned.manifest["tables"]:
             table = DeltaTable(str(within(root, ref["uri"])), version=ref["delta_version"])

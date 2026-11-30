@@ -14,6 +14,7 @@ from app.gold.live_retention import (
     T0,
     _commit_batch,
     _eligible,
+    _load_scores,
     _manifest,
     _records,
     _tables_for,
@@ -169,13 +170,11 @@ def test_migration_is_resumable_and_matches_without_recalculation(tmp_path):
     with pytest.raises(IntegrityError, match="not complete"):
         accredit(tmp_path / "empty")
     proof = accredit(root)
-    assert proof == {
-        "schema_id": "gold-live-archive-accreditation-v1",
-        "publication_id": "pub-3",
-        "closures": 2,
-        "equal": True,
-        "retention_days": None,
-    }
+    assert proof["publication_id"] == "pub-3"
+    assert proof["closures"] == 2
+    assert proof["equal"] is True
+    assert proof["archive_root"]
+    assert proof["retention_days"] is None
     official = {
         row["score"]["id_resultado"]: row["score"]["total_penalty"] for row in read_official(root)
     }
@@ -216,10 +215,11 @@ def test_inventory_measures_unreachable_files_and_blocks_recovery(tmp_path):
     ack.mkdir(parents=True)
     (ack / "old.json").write_text("{}")
     denied = inventory(root)
-    assert denied["reason"] == "NOT_ACCREDITED"
+    assert denied["reason"] == "NOT_ADOPTED"
     assert denied["releasable"] == []
     assert migrate(root, budget=10)["status"] == "COMPLETE"
     accredit(root)
+    adopt_reader(root)
     measured = inventory(root)
     assert measured["status"] == "MEASURED"
     assert measured["retention_days"] is None
@@ -236,6 +236,7 @@ def test_inventory_measures_unreachable_files_and_blocks_recovery(tmp_path):
     (open_root / "evidence" / "index" / "ack" / "old.json").write_text("{}")
     assert migrate(open_root, budget=10)["status"] == "COMPLETE"
     accredit(open_root)
+    adopt_reader(open_root)
     opened = inventory(open_root)
     assert "index-ack" not in {item["kind"] for item in opened["releasable"]}
     pending = root / "operations"
@@ -261,21 +262,24 @@ def _publication_files(root, publication_id):
     return found
 
 
-def test_archive_failure_stays_outside_publication(monkeypatch):
+def test_archive_failure_is_recorded_for_recovery(tmp_path, monkeypatch):
     def broken(*_args, **_kwargs):
         raise RuntimeError("archive disk")
 
-    monkeypatch.setattr("app.gold.live_retention.capture_operation", broken)
+    monkeypatch.setattr("app.gold.live_retention.note_capture", broken)
     from app.gold.publications import _capture_live_archive
 
-    _capture_live_archive(Path("."), ("hour-1",), None)
+    _capture_live_archive(tmp_path, ("hour-1",), None)
+    assert list((tmp_path / "live-archive" / "failures").glob("*.json"))
 
 
 def test_concurrent_publication_does_not_become_official(tmp_path):
     root = tmp_path / "gold"
     score = _score("hour-1", AFTER, 1.0, AFTER)
     _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
-    tables = _tables_for(root, _manifest(root), {})
+    manifest = _manifest(root)
+    scores = _load_scores(root, manifest)
+    tables = _tables_for(root, manifest, scores)
     records = _records(root, tables, _eligible(tables))
     deferred = _commit_batch(root, records, "other-publication")
     assert deferred["status"] == "DEFERRED"
@@ -295,13 +299,14 @@ def test_history_api_uses_compact_reader_only_after_accreditation(tmp_path, monk
     adopt_reader(root)
     page = archive(settings, None, moment=datetime(2026, 11, 25, 12, 0))
     assert page["source"] == "compact"
-    found = [
-        result["result_id"]
+    shown = [
+        result
         for shift in page["shifts"]
         for hour in shift["hours"]
         for result in hour["results"]
     ]
-    assert found == ["hour-1"]
+    assert shown and shown[0]["state"] == "pending"
+    assert shown[0]["result_id"] is None
 
 
 def test_thousands_of_publications_share_one_fragment(tmp_path):
@@ -328,7 +333,63 @@ def test_thousands_of_publications_share_one_fragment(tmp_path):
     assert result["archive_bytes"] > 0
     assert result["elapsed_seconds"] < 60
     assert len(files) == 1
-    assert inventory(root)["reason"] == "NOT_ACCREDITED"
+    assert inventory(root)["reason"] == "NOT_ADOPTED"
+
+
+def test_crossing_hour_and_original_presentation(tmp_path):
+    from app.gold.live_archive import presented_detail
+    from app.gold.live_view import presented_result
+    from app.gold.scoring import LIVE_PARTIAL_MIA_FORMULA
+
+    crossing = _score("cross", datetime(2026, 11, 24, 10, 0), 1.0, AFTER)
+    early = _score("early", BEFORE, 1.0, BEFORE)
+    assert [row["id_resultado"] for row in _eligible({"quality_scores": [crossing, early]})] == [
+        "cross"
+    ]
+    end = AFTER + timedelta(hours=1)
+    production = {
+        "id_produccion": "production-1",
+        "linea": "L1",
+        "id_maquina_fenix": 3,
+        "fecha_inicio_zc": AFTER,
+        "codigo_modelo_botella": "BOT",
+    }
+    score = {
+        "id_resultado": "cross",
+        "corte": end,
+        "formula_version": LIVE_PARTIAL_MIA_FORMULA,
+        "total_penalty": 4.0,
+        "normalized_score": 4.0,
+        "evaluated_weight": 1.0,
+        "estado_interpretacion": "partial",
+        "reference_id": None,
+        "config_id": None,
+    }
+    scope = {
+        "period_end": end,
+        "estado": "WAITING_DEPENDENCY",
+        "reason_code": "SOURCE_COVERAGE_PENDING",
+        "evidence_reference": None,
+    }
+    shown = presented_result(
+        score,
+        scope,
+        production,
+        floor=T0,
+        left=AFTER,
+        right=end,
+        manifest={"tables": []},
+        archive=True,
+    )
+    assert shown.state == "partial"
+    assert shown.total_penalty is None
+    assert shown.partial_subtotal == 4.0
+    detail = presented_detail("pub-1", score, scope, {}, {}, None)
+    assert detail["score"]["total_penalty"] is None
+    assert detail["missing"] == ["configuration", "quality_score_components"]
+    root = tmp_path / "gold"
+    _publish(root, "pub-1", [crossing], [_component("cross", 1.0)], 1)
+    assert migrate(root, budget=10)["exported"] == 1
 
 
 def inventory_with_lease(root, publication_id):

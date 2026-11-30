@@ -1255,13 +1255,18 @@ class Publisher:
 
 
 def _capture_live_archive(root, result_ids, hours) -> None:
-    """A failed compact archive must not roll back or fail the Gold publication."""
+    """Queue the closures. A failure is recorded and never fails the publication."""
     try:
-        from .live_retention import capture_operation
+        from .live_retention import note_capture
 
-        capture_operation(root, result_ids=result_ids, hours=hours)
-    except Exception:
-        return
+        note_capture(root, result_ids, hours)
+    except Exception as exc:
+        try:
+            from .live_retention import record_failure
+
+            record_failure(root, exc)
+        except Exception:
+            return
 
 
 def _batch_reader(name: str, rows: Iterator[dict]):
