@@ -63,6 +63,13 @@ def main(argv=None):
     restore_drill = commands.add_parser("restore-drill")
     restore_drill.add_argument("--root", type=Path, required=True)
     restore_drill.add_argument("--scratch", type=Path, required=True)
+    archive = commands.add_parser("archive")
+    archive.add_argument("--root", type=Path, required=True)
+    archive.add_argument("--budget", type=int, default=32)
+    archive_accredit = commands.add_parser("archive-accredit")
+    archive_accredit.add_argument("--root", type=Path, required=True)
+    archive_inventory = commands.add_parser("archive-inventory")
+    archive_inventory.add_argument("--root", type=Path, required=True)
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--root", type=Path, required=True)
     maintain.add_argument(
@@ -102,6 +109,18 @@ def main(argv=None):
             from .backup import drill
 
             result = drill(args.root, args.scratch)
+        elif args.command == "archive":
+            from .live_retention import migrate
+
+            result = migrate(args.root, budget=args.budget)
+        elif args.command == "archive-accredit":
+            from .live_retention import accredit
+
+            result = accredit(args.root)
+        elif args.command == "archive-inventory":
+            from .live_retention import inventory
+
+            result = inventory(args.root)
         elif args.command == "maintain":
             from .maintenance import maintain
 

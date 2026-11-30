@@ -57,6 +57,43 @@ def evaluation_states(contributions, reason):
     return states
 
 
+def presented_result(score, scope, production, *, floor, left, right, manifest, archive=False):
+    """Same hour row the live and archive readers already show."""
+    began = production.get("fecha_inicio_operativo_zc") or production.get("fecha_inicio_zc")
+    finished = production.get("fecha_fin_zf")
+    cutoff = min(right, finished) if finished else right
+    reason = (scope or {}).get("reason_code")
+    matched = (
+        score
+        if score and score.get("corte") == cutoff and (scope or {}).get("period_end") == cutoff
+        else None
+    )
+    official = matched is not None and has_official_total(matched.get("formula_version"))
+    return Result(
+        production=production["id_produccion"],
+        line=production.get("linea") or "",
+        machine=production.get("id_maquina_fenix"),
+        start=max(left, began or left, floor or left),
+        cutoff=cutoff,
+        state=(
+            ("partial" if reason or not official else "complete")
+            if matched
+            else "unavailable"
+            if (scope or {}).get("estado") == "READY" and archive
+            else "pending"
+        ),
+        model=production.get("codigo_modelo_botella"),
+        reason=reason,
+        result_id=matched["id_resultado"] if matched else None,
+        detail_revision=_revision(matched, scope or {}, manifest) if matched else None,
+        total_penalty=matched["total_penalty"] if matched and official else None,
+        normalized_score=matched["normalized_score"] if matched and official else None,
+        partial_subtotal=matched["total_penalty"] if matched and not official else None,
+        evaluated_weight=matched.get("evaluated_weight") if matched else None,
+        classification=matched["estado_interpretacion"] if matched and official else None,
+    )
+
+
 def _revision(score, scope, manifest):
     if not scope.get("evidence_reference"):
         return None
@@ -386,36 +423,16 @@ def _project(
             cutoff = min(right, finished) if finished else right
             if began is None or began >= right or cutoff <= left:
                 continue
-            key = Window(identity, "HOUR", left, right, cutoff).identity
-            row, scope = lookup.get(key), states.get(key, {})
-            reason = scope.get("reason_code")
-            score = (
-                row
-                if row and row["corte"] == cutoff and scope.get("period_end") == cutoff
-                else None
-            )
-            official = score is not None and has_official_total(score.get("formula_version"))
             results.append(
-                Result(
-                    production=identity,
-                    line=production["linea"],
-                    machine=production.get("id_maquina_fenix"),
-                    start=max(left, began, floor or left),
-                    cutoff=cutoff,
-                    state=("partial" if reason or not official else "complete")
-                    if score
-                    else "unavailable"
-                    if scope.get("estado") == "READY" and archive_start is not None
-                    else "pending",
-                    model=production.get("codigo_modelo_botella"),
-                    reason=reason,
-                    result_id=score["id_resultado"] if score else None,
-                    detail_revision=_revision(score, scope, q.snapshot.manifest) if score else None,
-                    total_penalty=score["total_penalty"] if score and official else None,
-                    normalized_score=score["normalized_score"] if score and official else None,
-                    partial_subtotal=score["total_penalty"] if score and not official else None,
-                    evaluated_weight=score.get("evaluated_weight") if score else None,
-                    classification=score["estado_interpretacion"] if score and official else None,
+                presented_result(
+                    lookup.get(Window(identity, "HOUR", left, right, cutoff).identity),
+                    states.get(Window(identity, "HOUR", left, right, cutoff).identity, {}),
+                    production,
+                    floor=floor,
+                    left=left,
+                    right=right,
+                    manifest=q.snapshot.manifest,
+                    archive=archive_start is not None,
                 )
             )
         for (line, machine), candidates in ambiguous.items():

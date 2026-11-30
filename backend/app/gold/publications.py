@@ -954,6 +954,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        _capture_live_archive(self.root, result_ids, hours)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1252,6 +1253,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        _capture_live_archive(self.root, result_ids, hours)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1263,6 +1265,21 @@ class Publisher:
                 validation_ms=validation_ms,
             ),
         }
+
+
+def _capture_live_archive(root, result_ids, hours) -> None:
+    """Queue the closures. A failure is recorded and never fails the publication."""
+    try:
+        from .live_retention import note_capture
+
+        note_capture(root, result_ids, hours)
+    except Exception as exc:
+        try:
+            from .live_retention import record_failure
+
+            record_failure(root, exc)
+        except Exception:
+            return
 
 
 def _batch_reader(name: str, rows: Iterator[dict]):
