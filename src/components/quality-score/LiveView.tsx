@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { api } from "@/services/api";
+import { api, ApiRequestError } from "@/services/api";
 import type { LiveArchive, LiveResult, LiveScores } from "@/services/api";
 import { ArchivePosition, archivePoints } from "./ArchivePosition";
 import { HourlyDetails } from "./HourlyDetails";
+import { forgetViews, loadView, saveView } from "./lastValid";
 import {
   chartAxis,
   chartBottom,
@@ -244,8 +245,19 @@ function HourlyTrend({
   );
 }
 
+const minutesSince = (stamp: number) =>
+  Math.max(0, Math.floor((Date.now() - stamp) / 60_000));
+const accessDenied = (error: unknown) =>
+  error instanceof ApiRequestError &&
+  (error.status === 401 || error.status === 403);
+
 export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
-  const [archive, setArchive] = useState<LiveArchive | null>(null);
+  const [savedArchive] = useState(() => loadView<LiveArchive>("archive"));
+  const [archive, setArchive] = useState<LiveArchive | null>(
+    savedArchive?.payload ?? null,
+  );
+  const [archiveAt, setArchiveAt] = useState(savedArchive?.receivedAt);
+  const [archiveCached, setArchiveCached] = useState(Boolean(savedArchive));
   const [archiveError, setArchiveError] = useState(false);
   const [before, setBefore] = useState<string | null>(null);
   useEffect(() => {
@@ -255,11 +267,22 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       try {
         const data = await api.getLiveArchive(before, controller.signal);
         if (!controller.signal.aborted) {
+          const stamp = Date.now();
+          if (!before) saveView("archive", data, stamp);
           setArchive(data);
+          setArchiveAt(stamp);
+          setArchiveCached(false);
           setArchiveError(false);
         }
-      } catch {
-        if (!controller.signal.aborted) setArchiveError(true);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          if (accessDenied(error)) {
+            forgetViews();
+            setArchive(null);
+            setView(null);
+          }
+          setArchiveError(true);
+        }
       } finally {
         if (!controller.signal.aborted && (!before || historyOnly))
           timer = setTimeout(refreshArchive, 300000);
@@ -271,7 +294,14 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       clearTimeout(timer);
     };
   }, [before, historyOnly]);
-  const [view, setView] = useState<LiveScores | null>(null);
+  const [savedLive] = useState(() =>
+    historyOnly ? null : loadView<LiveScores>("live"),
+  );
+  const [view, setView] = useState<LiveScores | null>(
+    savedLive?.payload ?? null,
+  );
+  const [viewAt, setViewAt] = useState(savedLive?.receivedAt);
+  const [viewCached, setViewCached] = useState(Boolean(savedLive));
   const [error, setError] = useState(false);
   const [chosen, setChosen] = useState<{
     row: LiveResult;
@@ -286,11 +316,22 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       try {
         const data = await api.getLiveScores(controller.signal);
         if (!controller.signal.aborted) {
+          const stamp = Date.now();
+          saveView("live", data, stamp);
           setView(data);
+          setViewAt(stamp);
+          setViewCached(false);
           setError(false);
         }
-      } catch {
-        if (!controller.signal.aborted) setError(true);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          if (accessDenied(error)) {
+            forgetViews();
+            setArchive(null);
+            setView(null);
+          }
+          setError(true);
+        }
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(refresh, 30000);
       }
@@ -356,6 +397,19 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
             : "Gold Live no disponible."}
         </p>
       )}
+      {view && (viewCached || error) && viewAt !== undefined && (
+        <p role="status">
+          Live · copia sin verificar desde hace {minutesSince(viewAt)} min.
+        </p>
+      )}
+      {archive &&
+        (archiveCached || archiveError) &&
+        archiveAt !== undefined && (
+          <p role="status">
+            Histórico · copia sin verificar desde hace {minutesSince(archiveAt)}{" "}
+            min.
+          </p>
+        )}
       {view?.stale && (
         <p role="status">La publicación Gold está desactualizada.</p>
       )}

@@ -13,8 +13,76 @@ import { api, type LiveResult } from "@/services/api";
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+it("restores the last Live view after a reload and replaces it on withdrawal", async () => {
+  vi.useFakeTimers();
+  const row: LiveResult = {
+    production: "p1",
+    line: "AV21",
+    machine: 4,
+    start: "2026-11-24T14:00:00",
+    cutoff: "2026-11-24T15:00:00",
+    state: "complete",
+    reason: null,
+    result_id: "result",
+    total_penalty: 12,
+    normalized_score: 2,
+    classification: "good",
+    contributions: { MIA: 12 },
+  };
+  const hour = {
+    start: row.start,
+    end: row.cutoff!,
+    state: "closed",
+    results: [row],
+  };
+  const snapshot = {
+    publication_id: "pinned",
+    published_at: "2026-11-24T15:00:00Z",
+    stale: false,
+    mia_provisional: false,
+    hours: [hour],
+  };
+  vi.spyOn(api, "getLiveArchive").mockRejectedValue(new Error("offline"));
+  const fetchLive = vi
+    .spyOn(api, "getLiveScores")
+    .mockResolvedValueOnce(snapshot)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue({
+      ...snapshot,
+      publication_id: "withdrawn",
+      hours: [{ ...hour, results: [] }],
+    });
+  const first = render(<LiveView />);
+  await act(async () => {});
+  expect(
+    screen.getByRole("button", { name: /Ver desglose de AV21/ }),
+  ).toBeInTheDocument();
+  first.unmount();
+  await act(async () => {
+    render(<LiveView />);
+  });
+  expect(screen.getByText(/Live · copia sin verificar/)).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: /Ver desglose de AV21/ }),
+  ).toBeInTheDocument();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(fetchLive).toHaveBeenCalledTimes(3);
+  expect(
+    screen.queryByRole("button", { name: /Ver desglose de AV21/ }),
+  ).not.toBeInTheDocument();
+  expect(sessionStorage.getItem("fenix:last-view:v1:live")).toContain(
+    "withdrawn",
+  );
+  expect(sessionStorage.getItem("fenix:last-view:v1:live")).not.toContain(
+    '"result_id"',
+  );
 });
 
 it("shows zero for a closed result, excludes the open score and pins detail", async () => {

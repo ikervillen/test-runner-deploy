@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type LiveResult } from "@/services/api";
+import { api, ApiRequestError, type LiveResult } from "@/services/api";
 
 type Row = Record<string, unknown>;
 type Payload = Record<string, unknown>;
@@ -114,6 +114,7 @@ export function HourlyDetails({
     data: Payload;
   }>();
   const [failedKey, setFailedKey] = useState<string>();
+  const [rejectedKey, setRejectedKey] = useState<string>();
   const [corrected, setCorrected] = useState(false);
   const requests = useRef(new Map<string, Promise<Payload>>());
   const panel = useRef<HTMLDivElement>(null);
@@ -140,9 +141,16 @@ export function HourlyDetails({
         setCorrected(Boolean(shown));
         setShown({ key, row, publication, data });
         setFailedKey(undefined);
+        setRejectedKey(undefined);
       },
-      () => {
-        if (active) setFailedKey(key);
+      (error: unknown) => {
+        if (!active) return;
+        if (
+          error instanceof ApiRequestError &&
+          [401, 403, 404].includes(error.status)
+        )
+          setRejectedKey(key);
+        setFailedKey(key);
       },
     );
     return () => {
@@ -161,6 +169,12 @@ export function HourlyDetails({
   }, [component, Boolean(shown)]);
 
   if (unavailable) return <p role="status">{unavailable}</p>;
+  if (key && rejectedKey === key)
+    return (
+      <p role="status">
+        Gold ya no autoriza la consulta de este detalle o lo ha retirado.
+      </p>
+    );
   if (!shown)
     return failedKey === key ? (
       <p role="alert">Detalle no disponible para esta publicación.</p>
