@@ -75,3 +75,13 @@ Activar el cambio de lector, compactación y eliminación solo tras aprobar el
 procedimiento y verificar restauración de una revisión antigua, una retirada,
 un aviso abierto, una recuperación, un fallo a mitad de escritura y lectores
 concurrentes. Este documento mantiene la conservación actual.
+
+## Implementación
+
+`app.gold.live_retention` copia los cierres horarios desde el T0 a fragmentos
+Parquet inmutables por día. La migración es por cursor y presupuesto. El lector
+oficial sigue la publicación actual hasta que `adopt_reader` comprueba la
+acreditación de esa misma publicación. `inventory` solo mide archivos Delta no
+alcanzables y acuses antiguos; no borra, no ejecuta VACUUM y no fija 30 días
+(`retention_days` queda vacío). Un journal incompleto o un hueco de log bloquea
+la medición.

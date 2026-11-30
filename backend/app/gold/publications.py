@@ -941,6 +941,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        _capture_live_archive(self.root, result_ids, hours)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1239,6 +1240,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        _capture_live_archive(self.root, result_ids, hours)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1250,6 +1252,12 @@ class Publisher:
                 validation_ms=validation_ms,
             ),
         }
+
+
+def _capture_live_archive(root, result_ids, hours) -> None:
+    from .live_retention import capture_operation
+
+    capture_operation(root, result_ids=result_ids, hours=hours)
 
 
 def _batch_reader(name: str, rows: Iterator[dict]):
