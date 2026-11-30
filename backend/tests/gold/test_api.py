@@ -260,6 +260,103 @@ def test_live_bulk_reads_weighted_contributions_from_the_pinned_delta(gold_api, 
         assert isclose(sum(row.contributions.values()), row.total_penalty, abs_tol=0.0001)
 
 
+def test_exact_detail_shares_cold_reads_between_users_and_preserves_scores(gold_api, monkeypatch):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, timedelta
+    from threading import Barrier
+
+    from app.gold.live_view import LiveReadCache, detail, live_scores
+    from app.gold.publications import Snapshot
+    from app.infrastructure.cache import LruCache
+
+    client, root = gold_api
+    settings = client.app.state.settings
+    moment = CUTOFF.replace(tzinfo=UTC) + timedelta(minutes=5)
+    live = live_scores(settings, LruCache(1), moment=moment)
+    result = next(row for hour in live.hours for row in hour.results if row.result_id)
+    original = Snapshot.open(root)
+    before = (root / "current.json").read_bytes()
+    tables = Counter()
+    rows = Snapshot.rows
+
+    def record(snapshot, name, **kwargs):
+        tables[name] += 1
+        return rows(snapshot, name, **kwargs)
+
+    monkeypatch.setattr(Snapshot, "rows", record)
+    reads, barrier = LiveReadCache(), Barrier(4)
+
+    def get():
+        barrier.wait(timeout=5)
+        return detail(settings, live.publication_id, result.result_id, reads=reads, moment=moment)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        replies = list(pool.map(lambda _: get(), range(4)))
+    assert replies == [replies[0]] * 4
+    assert tables["quality_scores"] == tables["quality_score_components"] == 1
+    assert "production_assignments" not in tables
+    assert len(reads.snapshot(root, live.publication_id)._verified_tables) < 15
+    contents = replies[0]
+    for row in contents["mia_score_details"]:
+        assert row["defect_namespace"] == "fenix_mia"
+        assert row["defect_code"] == int(row["codigo_defecto"])
+    for row in contents["aql_score_details"]:
+        if row["top_defect_code"]:
+            assert row["defect_namespace"] == "fenix_ar"
+    assert {r["componente"]: r["contribucion"] for r in contents["quality_score_components"]} == (
+        result.contributions
+    )
+    assert (root / "current.json").read_bytes() == before
+    assert reads.snapshot(root, live.publication_id).manifest == original.manifest
+
+
+def test_hourly_defect_labels_follow_the_pinned_namespace():
+    from types import SimpleNamespace
+
+    from app.gold.live_view import result_details
+
+    def entry(namespace, code, name):
+        return {
+            "espacio_codigo": namespace,
+            "codigo": code,
+            "descripcion": name,
+            "descripcion_corta": None,
+        }
+
+    inputs = {
+        "defect_catalog": [
+            entry("fenix_mia", "15", "Nombre MIA"),
+            entry("fenix_ar", "15", "Nombre AR"),
+            entry("fenix_mia", "99", "Descripción A"),
+            entry("fenix_mia", "99", "Descripción B"),
+        ],
+        "mia_score_details": [{"codigo_defecto": "15"}, {"codigo_defecto": "99"}],
+        "aql_score_details": [{"top_defect_code": "15"}, {"top_defect_code": None}],
+    }
+    q = SimpleNamespace(
+        snapshot=SimpleNamespace(rows=lambda name, **_: inputs.get(name, [])),
+        max_rows=100,
+        record_scan=lambda _: None,
+    )
+    detail = result_details(q, "result")
+    mia, conflict = detail["mia_score_details"]
+    ar, empty = detail["aql_score_details"]
+    assert (mia["defect_code"], mia["defect_namespace"], mia["defect_label"]) == (
+        15,
+        "fenix_mia",
+        "Nombre MIA",
+    )
+    assert (ar["defect_code"], ar["defect_namespace"], ar["defect_label"]) == (
+        15,
+        "fenix_ar",
+        "Nombre AR",
+    )
+    assert conflict["defect_label"] == "Defecto código 99"
+    assert not conflict["defect_label_confirmed"]
+    assert "defect_label" not in empty
+
+
 def test_withdrawal_updates_current_delta_and_hides_pending_score_on_old_pin(
     gold_api, calculation, monkeypatch
 ):
@@ -271,6 +368,7 @@ def test_withdrawal_updates_current_delta_and_hides_pending_score_on_old_pin(
     from app.gold.common import canonical
     from app.gold.live_archive import archive, archived_result
     from app.gold.live_hours import AR_COVERAGE_PENDING
+    from app.gold.live_view import LiveReadCache
     from app.gold.pipeline import SCORE_TABLES
     from app.gold.publications import Publisher, Snapshot
     from app.infrastructure.cache import LruCache
@@ -293,15 +391,6 @@ def test_withdrawal_updates_current_delta_and_hides_pending_score_on_old_pin(
     )
     publisher = Publisher(root, environment="test", plant="AV")
     options = dict(config_id="withdrawal", cutoff=CUTOFF.isoformat(), coverage=[], fact_bounds=())
-    publisher.publish(source, rows, **options)
-    current = Snapshot.open(root, require_gold_contract=True)
-    for table in SCORE_TABLES:
-        assert Counter(map(canonical, current.rows(table))) == Counter(
-            canonical(r) for r in original.rows(table) if r["id_resultado"] != identity
-        )
-    assert pending in current.rows("publication_scope_status")
-    assert publisher.publish(source, rows, **options)["status"] == "UNCHANGED"
-
     t0 = target["inicio"] - timedelta(hours=1)
     monkeypatch.setattr("app.gold.live_archive.live_epoch", lambda: t0)
     monkeypatch.setattr("app.gold.live_view.live_epoch", lambda: t0)
@@ -312,8 +401,24 @@ def test_withdrawal_updates_current_delta_and_hides_pending_score_on_old_pin(
         gold_live_timezone="Europe/Madrid",
     )
     moment = (target["fin"] + timedelta(hours=7)).replace(tzinfo=UTC)
+    reads = LiveReadCache()
+    assert (
+        archived_result(settings, original.publication_id, identity, moment=moment, reads=reads)[
+            "score"
+        ]["id_resultado"]
+        == identity
+    )
+    publisher.publish(source, rows, **options)
+    current = Snapshot.open(root, require_gold_contract=True)
+    for table in SCORE_TABLES:
+        assert Counter(map(canonical, current.rows(table))) == Counter(
+            canonical(r) for r in original.rows(table) if r["id_resultado"] != identity
+        )
+    assert pending in current.rows("publication_scope_status")
+    assert publisher.publish(source, rows, **options)["status"] == "UNCHANGED"
+
     with pytest.raises(ApplicationError, match="pendiente de cobertura AR"):
-        archived_result(settings, original.publication_id, identity, moment=moment)
+        archived_result(settings, original.publication_id, identity, moment=moment, reads=reads)
     old_page = archive(settings, LruCache(4), moment=moment, publication_id=original.publication_id)
     results = [
         result

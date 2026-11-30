@@ -14,11 +14,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import portalocker
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.fs as fs
 from deltalake import CommitProperties, DeltaTable, write_deltalake
 from deltalake.transaction import Transaction
 
@@ -74,14 +76,21 @@ class Snapshot:
     root: Path
     manifest: dict
     _verified_tables: dict = field(default_factory=dict, compare=False, repr=False)
+    _scoped: bool = field(default=False, compare=False, repr=False)
+    _table_lock: Any = field(default_factory=Lock, compare=False, repr=False)
 
     @classmethod
     def open(
-        cls, root: Path, *, publication_id: str | None = None, require_gold_contract: bool = False
+        cls,
+        root: Path,
+        *,
+        publication_id: str | None = None,
+        require_gold_contract: bool = False,
+        scoped: bool = False,
     ) -> Snapshot:
         root = root.resolve(strict=True)
         _, manifest = envelope(root, publication_id)
-        snapshot = cls(root, manifest)
+        snapshot = cls(root, manifest, _scoped=scoped)
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
 
@@ -95,8 +104,9 @@ class Snapshot:
         for dependency in manifest.get("dependencies", []):
             if any(versions.get(k) != v for k, v in dependency["input_versions"].items()):
                 raise IntegrityError("Derived dependencies belong to incompatible source versions")
-        for ref in manifest["tables"]:
-            snapshot.table(ref["name"])
+        if not scoped:
+            for ref in manifest["tables"]:
+                snapshot.table(ref["name"])
         return snapshot
 
     @property
@@ -110,6 +120,10 @@ class Snapshot:
         return result
 
     def table(self, name: str) -> DeltaTable:
+        with self._table_lock:
+            return self._table(name)
+
+    def _table(self, name: str) -> DeltaTable:
         if name in self._verified_tables:
             return self._verified_tables[name]
         ref = self.ref(name)
@@ -118,12 +132,11 @@ class Snapshot:
             raise IntegrityError(f"{name}: Delta table identity changed")
         if schema_id(pa.schema(table.schema().to_arrow())) != ref["schema_id"]:
             raise IntegrityError(f"{name}: Delta schema differs from publication")
-        commit = table.history(1)[0]
         # history() may include later commits even on a version-pinned object.
         log = within(self.root, ref["uri"]) / "_delta_log" / f"{ref['delta_version']:020d}.json"
         if log.exists():
             with log.open(encoding="utf-8") as stream:
-                commit = next(
+                commit: dict[str, Any] = next(
                     (
                         obj["commitInfo"]
                         for line in stream
@@ -131,8 +144,11 @@ class Snapshot:
                     ),
                     {},
                 )
-        elif commit.get("version") != ref["delta_version"]:
-            raise IntegrityError(f"{name}: confirming commit metadata is unavailable")
+        else:
+            history = table.history(1)
+            if not history or history[0].get("version") != ref["delta_version"]:
+                raise IntegrityError(f"{name}: confirming commit metadata is unavailable")
+            commit = history[0]
         if commit.get(ref["operation_field"]) != ref["operation_id"]:
             raise IntegrityError(f"{name}: commit is not the confirmed operation")
         receipt = read_json(within(self.root, ref["receipt_reference"]))
@@ -142,12 +158,16 @@ class Snapshot:
             ref["delta_version"],
         ):
             raise IntegrityError(f"{name}: receipt does not confirm the committed version")
-        for uri in table.file_uris():
+        if not self._scoped:
+            self._verify_files(name, table.file_uris())
+        self._verified_tables[name] = table
+        return table
+
+    def _verify_files(self, name, paths):
+        for uri in paths:
             path = Path(uri).resolve()
             if not path.is_relative_to(self.root) or not path.is_file():
                 raise IntegrityError(f"{name}: referenced Delta data is missing/outside store")
-        self._verified_tables[name] = table
-        return table
 
     def batches(
         self,
@@ -160,23 +180,52 @@ class Snapshot:
         file_pruning_predicate=None,
         on_scan=None,
         on_decode=None,
+        on_candidates=None,
+        on_files=None,
         pushdown: bool = False,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         # The predicate prunes by partition value and by file statistics before decoding.
         # Timestamp pushdown skips the rest of a table. String filters stay after the
         # read: Arrow 23 has no kernel for string_view comparisons written by Delta MERGE.
-        scanner = (
-            self.table(name)
-            .to_pyarrow_dataset(file_pruning_predicate=file_pruning_predicate)
-            .scanner(
-                columns=columns if expression is None else None,
-                filter=expression if pushdown else None,
-                batch_size=batch_size,
-                # Single-threaded on purpose: batch order feeds float sums and input hashes,
-                # and parity with the frozen legacy reference depends on that order.
-                use_threads=False,
+        table = self.table(name)
+        protocol = table.protocol() if self._scoped else None
+        if (
+            protocol is not None
+            and protocol.min_reader_version == 1
+            and not protocol.reader_features
+            and not table.metadata().partition_columns
+        ):
+            # The Delta log already chose the candidate files. An unpartitioned
+            # reader-v1 table needs no per-column Arrow partition expressions.
+            paths: list[str] | tuple[()] = table.file_uris(
+                file_pruning_predicate=file_pruning_predicate
             )
+            self._verify_files(name, paths)
+            dataset = ds.dataset(
+                paths,
+                schema=pa.schema(table.schema().to_arrow()),
+                format="parquet",
+                filesystem=fs.LocalFileSystem(),
+            )
+        else:
+            dataset = table.to_pyarrow_dataset(file_pruning_predicate=file_pruning_predicate)
+            paths = dataset.files if self._scoped or on_candidates is not None else ()
+            if self._scoped:
+                parent = within(self.root, self.ref(name)["uri"])
+                paths = [str(parent / uri) for uri in paths]
+                self._verify_files(name, paths)
+        if on_candidates is not None:
+            on_candidates(len(paths))
+        if self._scoped and on_files is not None:
+            on_files(paths)
+        scanner = dataset.scanner(
+            columns=columns if expression is None else None,
+            filter=expression if pushdown else None,
+            batch_size=batch_size,
+            # Single-threaded on purpose: batch order feeds float sums and input hashes,
+            # and parity with the frozen legacy reference depends on that order.
+            use_threads=False,
         )
         for batch in scanner.to_batches():
             if on_decode is not None:

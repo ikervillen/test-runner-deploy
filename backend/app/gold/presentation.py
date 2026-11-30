@@ -1,5 +1,6 @@
 """Project complete Gold score/detail rows onto the established application contract."""
 
+from collections import defaultdict
 from dataclasses import asdict
 from datetime import timedelta
 
@@ -51,6 +52,9 @@ def score_payload(score, tables, config, labels, profiles):
         0,
     )
     dar_detail = details("dar_score_details")
+    group_codes = defaultdict(set)
+    for profile in profiles:
+        group_codes[profile["grupo_id"]].add(int(profile["codigo"]))
     dar = by_part["DAR"]
     zc = details("zc_score_details")[0]
     warnings = (
@@ -77,7 +81,8 @@ def score_payload(score, tables, config, labels, profiles):
         mia_details=[
             dict(
                 defect_code=int(r["codigo_defecto"]),
-                defect_label=labels.get(("fenix_mia", r["codigo_defecto"]), r["codigo_defecto"]),
+                defect_label=labels.get(("fenix_mia", r["codigo_defecto"]))
+                or f"Defecto código {r['codigo_defecto']}",
                 rejected_count=r["rechazos"],
                 inspected_count=r["inspeccionadas"],
                 current_percent=r["current_percent"],
@@ -103,7 +108,12 @@ def score_payload(score, tables, config, labels, profiles):
                 weight=r["peso"],
                 contribution=r["contribucion"],
                 top_defect_code=int(r["top_defect_code"]) if r["top_defect_code"] else None,
-                top_defect_label=labels.get(("fenix_ar", r["top_defect_code"])),
+                top_defect_label=(
+                    labels.get(("fenix_ar", r["top_defect_code"]))
+                    or f"Defecto código {r['top_defect_code']}"
+                )
+                if r["top_defect_code"] is not None
+                else None,
             )
             for r in details("aql_score_details")
         ],
@@ -120,9 +130,11 @@ def score_payload(score, tables, config, labels, profiles):
             breakdown=[
                 dict(
                     group=r["grupo_id"],
-                    codes=sorted(
-                        {int(p["codigo"]) for p in profiles if p["grupo_id"] == r["grupo_id"]}
-                    ),
+                    codes=sorted(group_codes[r["grupo_id"]]),
+                    defect_labels={
+                        code: labels.get(("fenix_ar", str(code))) or f"Defecto código {code}"
+                        for code in sorted(group_codes[r["grupo_id"]])
+                    },
                     event_count=r["eventos"],
                     affected_minutes=r["affected_minutes"],
                     share_percent=r["share_percent"],
