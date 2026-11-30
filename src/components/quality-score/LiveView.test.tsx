@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -12,6 +13,7 @@ import { api, type LiveResult } from "@/services/api";
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -241,6 +243,7 @@ it("shows the selected handover close without presenting partial components as a
 });
 
 it("shows the archived shift and opens the original score on its Gold publication", async () => {
+  vi.useFakeTimers();
   const result: LiveResult = {
     production: "fenix:series",
     line: "AV21",
@@ -251,12 +254,13 @@ it("shows the archived shift and opens the original score on its Gold publicatio
     state: "complete",
     reason: null,
     result_id: "archived-result",
+    detail_revision: "archived-revision",
     total_penalty: 5,
     normalized_score: 1,
     classification: "good",
     contributions: { MIA: 5 },
   };
-  vi.spyOn(api, "getLiveArchive").mockResolvedValue({
+  const page = {
     t0: result.start,
     eligible_until: "2026-11-24T14:00:00",
     publication: "archived-publication",
@@ -278,12 +282,15 @@ it("shows the archived shift and opens the original score on its Gold publicatio
         ],
       },
     ],
-  });
+  };
+  const archive = vi.spyOn(api, "getLiveArchive").mockResolvedValue(page);
   const detail = vi
     .spyOn(api, "getArchiveDetail")
     .mockResolvedValue({ configuration: { version: "official" } });
-  render(<LiveView historyOnly />);
-  const graph = await screen.findAllByRole("img", {
+  await act(async () => {
+    render(<LiveView historyOnly />);
+  });
+  const graph = screen.getAllByRole("img", {
     name: "Tendencia provisional por turno",
   });
   expect(graph).toHaveLength(7);
@@ -293,10 +300,152 @@ it("shows the archived shift and opens the original score on its Gold publicatio
   const table = screen.getByRole("table", {
     name: "Scores horarios oficiales del turno",
   });
-  fireEvent.click(within(table).getByRole("button", { name: "5" }));
-  expect(await screen.findByText("Configuración efectiva")).toBeInTheDocument();
+  await act(async () => {
+    fireEvent.click(within(table).getByRole("button", { name: "5" }));
+  });
+  const advanced = screen
+    .getByText("Información técnica avanzada")
+    .closest("details")!;
+  advanced.open = true;
+  expect(screen.getByText(/"version": "official"/)).toBeInTheDocument();
   expect(detail).toHaveBeenCalledWith(
     "archived-publication",
     "archived-result",
   );
+  archive.mockResolvedValue({ ...page, publication: "new-archive" });
+  const poll = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(300_000);
+    });
+  await poll();
+  expect(detail).toHaveBeenCalledTimes(1);
+  expect(
+    screen.getByText("Información técnica avanzada").closest("details"),
+  ).toBe(advanced);
+  expect(advanced.open).toBe(true);
+  archive.mockResolvedValue({
+    ...page,
+    publication: "rolled-archive",
+    shifts: [],
+  });
+  await poll();
+  expect(screen.getByText(/turno seleccionado ya no está/)).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Cerrar detalle" }),
+  ).toBeInTheDocument();
+});
+
+it("keeps the selected detail and disclosure while polling, ignores obsolete replies and marks a withdrawal", async () => {
+  vi.useFakeTimers();
+  const row: LiveResult = {
+    production: "p1",
+    line: "AV21",
+    machine: 4,
+    start: "2026-11-24T14:00:00",
+    cutoff: "2026-11-24T15:00:00",
+    state: "complete",
+    reason: null,
+    result_id: "result",
+    detail_revision: "unchanged",
+    total_penalty: 12,
+    normalized_score: 2,
+    classification: "good",
+    contributions: { MIA: 12 },
+  };
+  const view = (publication: string, result: LiveResult | null) => ({
+    publication_id: publication,
+    published_at: "2026-11-24T15:01:00Z",
+    stale: false,
+    mia_provisional: true,
+    hours: [
+      {
+        start: row.start,
+        end: row.cutoff!,
+        state: "closed",
+        results: result ? [result] : [],
+      },
+    ],
+  });
+  vi.spyOn(api, "getLiveArchive").mockRejectedValue(new Error("unavailable"));
+  vi.spyOn(api, "getLiveScores")
+    .mockResolvedValueOnce(view("original", row))
+    .mockResolvedValueOnce(view("same", { ...row }))
+    .mockResolvedValueOnce(
+      view("obsolete", { ...row, detail_revision: "second" }),
+    )
+    .mockResolvedValueOnce(view("latest", { ...row, detail_revision: "third" }))
+    .mockResolvedValueOnce(view("withdrawn", null))
+    .mockResolvedValue({ ...view("outside", null), hours: [] });
+  const mia = (name: string) => ({
+    mia_score_details: [
+      { codigo_defecto: "999", rechazos: 0, contribucion: 0 },
+      {
+        defect_code: 15,
+        defect_label: name,
+        defect_label_confirmed: true,
+        rechazos: 2,
+        contribucion: 12,
+      },
+    ],
+  });
+  let obsolete!: (data: ReturnType<typeof mia>) => void;
+  let latest!: (data: ReturnType<typeof mia>) => void;
+  const call = vi
+    .spyOn(api, "getLiveDetail")
+    .mockResolvedValueOnce(mia("Nombre original"))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          obsolete = resolve;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          latest = resolve;
+        }),
+    );
+  await act(async () => {
+    render(<LiveView />);
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /Detalle MIA.*12/ }));
+  });
+  const table = screen.getByRole("table", { name: "Detalle MIA" });
+  const disclosure = table.closest("details")!;
+  expect(disclosure.open).toBe(true);
+  expect(within(table).getAllByRole("row")[1]).toHaveTextContent(
+    "Nombre original",
+  );
+  expect(within(table).getByText(/Defecto código 999/)).toBeInTheDocument();
+  const scroll = table.parentElement!;
+  scroll.scrollLeft = 70;
+  const poll = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+  await poll();
+  expect(call).toHaveBeenCalledTimes(1);
+  await poll();
+  expect(screen.getByText(/Actualizando el detalle/)).toBeInTheDocument();
+  expect(within(table).getByText(/Nombre original/)).toBeInTheDocument();
+  await poll();
+  await act(async () => latest(mia("Nombre confirmado")));
+  await act(async () => obsolete(mia("Nombre obsoleto")));
+  expect(call).toHaveBeenCalledTimes(3);
+  expect(screen.getByRole("table", { name: "Detalle MIA" })).toBe(table);
+  expect(disclosure.open).toBe(true);
+  expect(scroll.scrollLeft).toBe(70);
+  expect(within(table).getByText(/Nombre confirmado/)).toBeInTheDocument();
+  expect(screen.queryByText(/Nombre obsoleto/)).not.toBeInTheDocument();
+  await poll();
+  expect(screen.getByText(/ha sido retirado/)).toBeInTheDocument();
+  expect(
+    screen.queryByRole("table", { name: "Detalle MIA" }),
+  ).not.toBeInTheDocument();
+  await poll();
+  expect(screen.getByText(/ha salido de la ventana Live/)).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Cerrar detalle" }),
+  ).toBeInTheDocument();
 });

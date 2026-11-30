@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
-import { api, type LiveArchive, type LiveResult } from "@/services/api";
+import { useState } from "react";
+import type { LiveArchive, LiveResult } from "@/services/api";
+import { HourlyDetails } from "./HourlyDetails";
 import {
   chartAxis,
   chartBottom,
@@ -78,27 +79,18 @@ export function ArchivePosition({
   compact?: boolean;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
-  const [result, setResult] = useState<LiveResult | null>(null);
-  const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
-  const [detailError, setDetailError] = useState(false);
-  const publication = archive?.publication;
-  useEffect(() => {
-    if (!publication || !result?.result_id) return;
-    let active = true;
-    void api
-      .getArchiveDetail(publication, result.result_id)
-      .then((data) => {
-        if (active) setDetail(data);
-      })
-      .catch(() => {
-        if (active) setDetailError(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [publication, result]);
+  const [result, setResult] = useState<{
+    hour: string;
+    row: LiveResult;
+  } | null>(null);
   const points = archivePoints(archive, line, machine);
   const current = points.find((point) => point.start === selected);
+  const currentHour = current?.hours.find(
+    (hour) => hour.start === result?.hour,
+  );
+  const currentResult = currentHour?.results.find(
+    (row) => row.production === result?.row.production,
+  );
   const { ref, width } = useChartWidth(640);
   const ymax =
     ceiling ?? chartCeiling(Math.max(0, ...points.map((p) => p.value ?? 0)));
@@ -115,8 +107,6 @@ export function ArchivePosition({
   const pick = (start: string) => {
     setSelected(start);
     setResult(null);
-    setDetail(null);
-    setDetailError(false);
   };
   return (
     <div className="relative min-w-0">
@@ -345,22 +335,19 @@ export function ArchivePosition({
                           </td>
                         ))}
                         <td>
-                          {row.total_penalty === null ? (
-                            "—"
-                          ) : row.result_id ? (
+                          {row.result_id ? (
                             <button
                               type="button"
                               className="underline"
-                              onClick={() => {
-                                setDetail(null);
-                                setDetailError(false);
-                                setResult(row);
-                              }}
+                              aria-pressed={currentResult === row}
+                              onClick={() => setResult({ hour: h.start, row })}
                             >
-                              {number.format(row.total_penalty)}
+                              {row.total_penalty === null
+                                ? "Ver parcial"
+                                : number.format(row.total_penalty)}
                             </button>
                           ) : (
-                            number.format(row.total_penalty)
+                            "—"
                           )}
                         </td>
                       </tr>
@@ -380,40 +367,29 @@ export function ArchivePosition({
               )}
             </tbody>
           </table>
-          {result && (
-            <div className="mt-2 text-xs">
-              <p>
-                {result.production} · {result.model} · {line} / máquina{" "}
-                {machine}
-              </p>
-              {detailError && (
-                <p role="alert">Detalle de archivo no disponible.</p>
-              )}
-              {!detail && !detailError && (
-                <p role="status">Cargando detalle…</p>
-              )}
-              {detail &&
-                Object.entries(detail).map(([key, value]) => (
-                  <details key={key} className="border-t py-1">
-                    <summary>
-                      {{
-                        score: "Score y fórmula",
-                        coverage: "Cobertura",
-                        configuration: "Configuración efectiva",
-                        mia_references: "Referencias MIA",
-                        details: "Detalle de componentes",
-                        missing: "Trazabilidad no disponible",
-                      }[key] ?? key}
-                    </summary>
-                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap">
-                      {value === null
-                        ? "No disponible en la publicación"
-                        : JSON.stringify(value, null, 2)}
-                    </pre>
-                  </details>
-                ))}
-            </div>
-          )}
+        </div>
+      )}
+      {!compact && result && archive && (
+        <div className="mt-2 text-sm">
+          <p>
+            {result.row.production} · {line} / máquina {machine}
+          </p>
+          <button type="button" onClick={() => setResult(null)}>
+            Cerrar detalle
+          </button>
+          <HourlyDetails
+            key={result.hour + result.row.production}
+            row={currentResult ?? result.row}
+            publication={archive.publication}
+            kind="archive"
+            unavailable={
+              !current
+                ? "El turno seleccionado ya no está en esta página del Histórico."
+                : currentResult?.result_id
+                  ? undefined
+                  : "Este resultado archivado ha sido retirado o está pendiente de acreditación en Gold."
+            }
+          />
         </div>
       )}
     </div>
