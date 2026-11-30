@@ -84,6 +84,68 @@ def test_write_metrics_at_scope_merge_boundary(tmp_path, monkeypatch, changes):
     assert scope_diff(root.parent, 0, metrics["delta_version"], budget=5000)["updated"] == changes
 
 
+def test_new_scopes_append_only_new_rows(tmp_path):
+    snap = source(tmp_path / "input")
+    root = tmp_path / "published"
+    publisher = Publisher(root, environment="test", plant="AV")
+    rows = [dict(coverage_row(), scope_id=f"before-{i:05}") for i in range(1000)]
+    initial = publisher.publish(snap, ScopeSpill(rows), config_id="c", cutoff="before", coverage=[])
+    rows.extend(dict(coverage_row(), scope_id=f"new-{i}") for i in range(6))
+    result = publisher.publish(snap, ScopeSpill(rows), config_id="c", cutoff="after", coverage=[])
+    metrics = result["write_telemetry"]["tables"][STATUS]
+    assert metrics["strategy"] == "append"
+    assert metrics["parquet_replaced"] == 0
+    assert sorted(Snapshot.open(root).rows(STATUS), key=lambda row: row["scope_id"]) == rows
+    assert len(Snapshot.open(root, publication_id=initial["publication_id"]).rows(STATUS)) == 1000
+
+
+def test_tree_publishes_children_before_using_page_as_ack(tmp_path, monkeypatch):
+    from app.gold import evidence_storage
+    from app.gold.common import digest
+    from app.gold.evidence import SCHEMA, Evidence
+    from app.gold.fragment_index import FragmentIndex
+
+    pytest.importorskip("ingesta_delta_lake")
+    root = tmp_path / "input"
+    output = tmp_path / "published"
+    fragment = b"fixture fragment"
+    digest_fragment = hashlib.sha256(fragment).hexdigest()
+    uri = f"data/{digest_fragment}.parquet"
+    (root / "data").mkdir(parents=True)
+    (root / uri).write_bytes(fragment)
+    index = FragmentIndex(root)
+    ref = index.updated(
+        None, {(10,): {"uri": uri, "hash": digest_fragment, "rows": 1, "partition": [10]}}
+    )
+    document = {
+        "schema_id": SCHEMA,
+        "lane": "live",
+        "tables": [{"name": "LISTA_AR", "parts_root": ref, "rows": 1}],
+    }
+    evidence = Evidence(root, digest(document), document)
+    original = evidence_storage.publish_reference
+
+    def fail_on_fragment(source, target, part):
+        if part["uri"] == uri:
+            raise RuntimeError("interrupted before fragment")
+        return original(source, target, part)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence_storage, "publish_reference", fail_on_fragment)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            publications.independent_dependencies(output, evidence)
+    target = output / "evidence"
+    assert not (target / ref["uri"]).exists()
+    first, replay = {}, {}
+    publications.independent_dependencies(output, evidence, telemetry=first)
+    assert first["new_tree_pages"] == 17
+    assert not (target / "index" / "ack").exists()
+    publications.independent_dependencies(output, evidence, telemetry=replay)
+    assert replay["accredited_subtrees"] == 1
+    assert replay["new_tree_pages"] == 0
+    assert (target / uri).read_bytes() == fragment
+
+
 def test_storage_inventory_tracks_history_and_hardlinks(tmp_path):
     snap = source(tmp_path / "input")
     root = tmp_path / "gold"
