@@ -2,17 +2,22 @@
 
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from zoneinfo import ZoneInfo
 
 import pyarrow.dataset as ds
+import structlog
+from deltalake.exceptions import DeltaError
 from pydantic import BaseModel, Field
 
 from app.domain.errors import ApplicationError
+from app.infrastructure.cache import LruCache
 
-from .common import live_epoch
+from .common import IntegrityError, canonical, digest, live_epoch, read_json
 from .lanes import canonical_hour
 from .live_hours import AR_COVERAGE_PENDING
 from .metrics import Window
+from .publications import POINTER_SCHEMA, Snapshot
 from .query import Query
 from .scoring import SCORE_COMPONENTS, has_official_total
 
@@ -26,6 +31,7 @@ class Result(BaseModel):
     state: str
     reason: str | None = None
     result_id: str | None = None
+    detail_revision: str | None = None
     total_penalty: float | None = None
     normalized_score: float | None = None
     partial_subtotal: float | None = None
@@ -49,6 +55,23 @@ def evaluation_states(contributions, reason):
             else "WAITING_DEPENDENCY"
         )
     return states
+
+
+def _revision(score, scope, manifest):
+    if not scope.get("evidence_reference"):
+        return None
+    catalog = next(
+        (ref for ref in manifest.get("tables", []) if ref["name"] == "defect_catalog"), {}
+    )
+    return digest(
+        [
+            score,
+            scope["estado"],
+            scope["reason_code"],
+            scope["evidence_reference"],
+            catalog.get("operation_id"),
+        ]
+    )
 
 
 class Hour(BaseModel):
@@ -79,31 +102,149 @@ class LiveScores(BaseModel):
     active_productions: list[ActiveProduction] = Field(default_factory=list)
 
 
-def query_live(settings, publication_id=None):
+def valid_id(value):
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "abcdef0123456789" for c in value)
+    )
+
+
+class LiveReadCache:
+    def __init__(self):
+        self.snapshots = LruCache(3)
+        self.details = LruCache(32)
+        self.withdrawals = LruCache(96)
+        self.labels = LruCache(4)
+
+    def snapshot(self, root, publication):
+        try:
+            pointer = read_json(root / "current.json") if publication is None else None
+            if pointer:
+                publication = pointer["publication_id"]
+                if (
+                    pointer["schema_id"] != POINTER_SCHEMA
+                    or pointer["manifest_uri"] != f"publications/{publication}.json"
+                ):
+                    raise IntegrityError("Invalid current publication pointer")
+            if not valid_id(publication):
+                raise IntegrityError("Invalid publication identity")
+            manifest_stat = (root / "publications" / f"{publication}.json").stat()
+            snapshot = self.snapshots.get_or_compute(
+                (root, publication, manifest_stat.st_mtime_ns, manifest_stat.st_size),
+                lambda: Snapshot.open(
+                    root, publication_id=publication, require_gold_contract=True, scoped=True
+                ),
+            )[0]
+            if snapshot.publication_id != publication or (
+                pointer and snapshot.manifest["manifest_hash"] != pointer["manifest_hash"]
+            ):
+                raise IntegrityError("Pointer and immutable manifest differ")
+            return snapshot
+        except (OSError, ValueError, DeltaError, KeyError) as exc:
+            raise ApplicationError(
+                "GOLD_UNAVAILABLE",
+                "La publicación Gold no está disponible o es incompatible.",
+                status_code=503,
+            ) from exc
+
+    def load(self, key, q, factory, kind, opened, pinned_at):
+        start = perf_counter()
+        hit = False
+
+        def read():
+            return factory(), tuple(q.files)
+
+        try:
+            (value, files), hit = self.details.get_or_compute(
+                (q.snapshot.root, q.snapshot.manifest["manifest_hash"], *key),
+                read,
+                cache_if=lambda item: len(item[1]) <= 512 and len(canonical(item[0])) <= 512 * 1024,
+            )
+            if hit:
+                q.snapshot._verify_files("hourly detail", files)
+            return value
+        except (OSError, IntegrityError, DeltaError) as exc:
+            raise _read_error(exc) from exc
+        finally:
+            structlog.get_logger().info(
+                "gold_hourly_detail",
+                kind=kind,
+                cache_hit=hit,
+                snapshot_ms=round((pinned_at - opened) * 1000, 2),
+                withdrawal_ms=round((start - pinned_at) * 1000, 2),
+                projection_ms=round((perf_counter() - start) * 1000, 2),
+                tables=q.timings,
+            )
+
+
+def query_live(settings, publication_id=None, *, reads=None):
+    root = settings.resolved_gold_root
     return Query(
-        settings.resolved_gold_root,
+        root,
         publication_id=publication_id,
         max_rows=settings.gold_query_max_rows,
         total_rows=settings.gold_query_total_rows,
+        snapshot=reads.snapshot(root, publication_id) if reads else None,
+    )
+
+
+def _read_error(exc):
+    budget = isinstance(exc, IntegrityError) and "budget" in str(exc)
+    return ApplicationError(
+        "GOLD_QUERY_BUDGET" if budget else "GOLD_UNAVAILABLE",
+        "La selección excede el presupuesto de lectura."
+        if budget
+        else "La publicación Gold no está disponible o es incompatible.",
+        status_code=413 if budget else 503,
     )
 
 
 def _rows(q, name, expression, pruning, *, pushdown=False):
-    return q.snapshot.rows(
-        name,
-        expression=expression,
-        file_pruning_predicate=pruning,
-        max_rows=q.max_rows,
-        on_scan=q.record_scan,
-        pushdown=pushdown,
-    )
+    timings = getattr(q, "timings", None)
+    started = perf_counter() if timings is not None else 0
+    decoded = 0
+    candidates = 0
+
+    def count(rows):
+        nonlocal decoded
+        decoded += rows
+
+    def candidate_count(files):
+        nonlocal candidates
+        candidates = files
+
+    try:
+        return q.snapshot.rows(
+            name,
+            expression=expression,
+            file_pruning_predicate=pruning,
+            max_rows=q.max_rows,
+            on_scan=q.record_scan,
+            pushdown=pushdown,
+            **(
+                {"on_decode": count, "on_candidates": candidate_count, "on_files": q.files.update}
+                if timings is not None
+                else {}
+            ),
+        )
+    except (OSError, IntegrityError, DeltaError) as exc:
+        raise _read_error(exc) from exc
+    finally:
+        if timings is not None:
+            timings.append(
+                {
+                    "table": name,
+                    "ms": round((perf_counter() - started) * 1000, 2),
+                    "decoded": decoded,
+                    "candidate_files": candidates,
+                }
+            )
 
 
-def live_scores(settings, cache, *, moment=None):
+def live_scores(settings, cache, *, moment=None, reads=None):
     now = moment or datetime.now(UTC)
     local = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(tzinfo=None)
     open_hour = local.replace(minute=0, second=0, microsecond=0)
-    q = query_live(settings)
+    q = query_live(settings, reads=reads)
     view = cache.get_or_compute(
         (q.snapshot.publication_id, open_hour),
         lambda: _project(q, open_hour, now, timezone=ZoneInfo(settings.gold_live_timezone)),
@@ -258,6 +399,7 @@ def _project(
                     model=production.get("codigo_modelo_botella"),
                     reason=reason,
                     result_id=score["id_resultado"] if score else None,
+                    detail_revision=_revision(score, scope, q.snapshot.manifest) if score else None,
                     total_penalty=score["total_penalty"] if score and official else None,
                     normalized_score=score["normalized_score"] if score and official else None,
                     partial_subtotal=score["total_penalty"] if score and not official else None,
@@ -320,50 +462,128 @@ def _project(
     )
 
 
-def detail(settings, publication, result):
-    if len(publication) != 64 or any(c not in "0123456789abcdef" for c in publication):
+def detail(settings, publication, result, *, reads=None, moment=None):
+    if not valid_id(publication):
         raise ApplicationError("GOLD_UNAVAILABLE", "Publicación Gold inválida.", status_code=404)
-    q = query_live(settings, publication)
-    ensure_hour_not_withdrawn(settings, q, result)
-    live = _project(
-        q,
-        datetime.now(ZoneInfo(settings.gold_live_timezone)).replace(
-            tzinfo=None, minute=0, second=0, microsecond=0
-        ),
-        datetime.now(UTC),
-        include_contributions=False,
+    if not valid_id(result):
+        raise _result_unavailable()
+    opened = perf_counter()
+    q = query_live(settings, publication, reads=reads)
+    q.timings = []
+    pinned_at = perf_counter()
+    ensure_hour_not_withdrawn(settings, q, result, reads=reads)
+    now = moment or datetime.now(UTC)
+    right = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(
+        tzinfo=None, minute=0, second=0, microsecond=0
     )
-    if not any(row.result_id == result for hour in live.hours for row in hour.results):
-        raise ApplicationError(
-            "RESULT_NOT_FOUND", "Resultado horario no disponible.", status_code=404
+    floor = live_epoch()
+
+    def load():
+        score, scope = hourly_result(q, result, right, floor, left=right - timedelta(hours=7))
+        rows = result_details(q, result, reads=reads)
+        rows["traceability"] = [
+            {
+                **scope,
+                "config_id": score["config_id"],
+                "reference_id": score["reference_id"],
+                "formula_version": score["formula_version"],
+            }
+        ]
+        return rows
+
+    if reads is None:
+        return load()
+    return reads.load(("live", result, right, floor), q, load, "live", opened, pinned_at)
+
+
+def _result_unavailable():
+    return ApplicationError("RESULT_NOT_FOUND", "Resultado horario no disponible.", status_code=404)
+
+
+def _by_key(q, name, field, value):
+    return _rows(q, name, ds.field(field).cast("string") == value, [(field, "=", value)])
+
+
+def hourly_result(q, result, right, floor, *, left=None):
+    scopes = _by_key(q, "publication_scope_status", "scope_id", result)
+    if (
+        len(scopes) != 1
+        or scopes[0]["source"] != "quality_scores"
+        or not scopes[0]["id_produccion"]
+    ):
+        raise _result_unavailable()
+    scope = scopes[0]
+    production_id = scope["id_produccion"]
+    field = ds.field
+    scores = _rows(
+        q,
+        "quality_scores",
+        (field("id_resultado").cast("string") == result)
+        & (field("id_produccion").cast("string") == production_id),
+        [("id_produccion", "=", production_id), ("id_resultado", "=", result)],
+    )
+    if len(scores) != 1:
+        raise _result_unavailable()
+    score = scores[0]
+    start, end, cutoff = (score[key] for key in ("inicio", "fin", "corte"))
+    if (
+        end > right
+        or (floor is not None and end <= floor)
+        or (left is not None and start < left)
+        or score["tipo_ventana"] != "HOUR"
+        or score["seleccion_id"] != "all"
+    ):
+        raise _result_unavailable()
+    if scope["period_end"] != cutoff:
+        raise _result_unavailable()
+    if left is not None:
+        productions = _rows(
+            q,
+            "productions",
+            (field("fecha_inicio_zc") < end)
+            & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > start)),
+            [("fecha_inicio_zc", "<", end)],
+            pushdown=True,
         )
-    return result_details(q, result)
+        owners, _ = canonical_hour(productions, start, end)
+        production = owners.get(score["id_produccion"])
+        if (
+            production is None
+            or start != end - timedelta(hours=1)
+            or cutoff != min(end, production["fecha_fin_zf"] or end)
+            or result != Window(score["id_produccion"], "HOUR", start, end, cutoff).identity
+        ):
+            raise _result_unavailable()
+    return score, scope
 
 
-def ensure_hour_not_withdrawn(settings, pinned, result):
-    latest = query_live(settings)
+def ensure_hour_not_withdrawn(settings, pinned, result, *, reads=None):
+    latest = query_live(settings, reads=reads)
     if latest.snapshot.publication_id == pinned.snapshot.publication_id:
         return
-    scopes = _rows(
-        latest,
-        "publication_scope_status",
-        ds.field("scope_id").cast("string") == result,
-        [("scope_id", "=", result)],
+
+    def is_withdrawn():
+        return any(
+            AR_COVERAGE_PENDING in (row["reason_code"] or "").split(";")
+            for row in _by_key(latest, "publication_scope_status", "scope_id", result)
+        )
+
+    withdrawn = (
+        reads.withdrawals.get_or_compute(
+            (latest.snapshot.root, latest.snapshot.manifest["manifest_hash"], result), is_withdrawn
+        )[0]
+        if reads
+        else is_withdrawn()
     )
-    if any(row["reason_code"] == AR_COVERAGE_PENDING for row in scopes):
+    if withdrawn:
         raise ApplicationError(
             "RESULT_NOT_FOUND", "Cierre horario pendiente de cobertura AR.", status_code=404
         )
 
 
-def result_details(q, result):
-    return {
-        name: _rows(
-            q,
-            name,
-            ds.field("id_resultado").cast("string") == result,
-            [("id_resultado", "=", result)],
-        )
+def result_details(q, result, *, reads=None):
+    tables = {
+        name: _by_key(q, name, "id_resultado", result)
         for name in (
             "quality_score_components",
             "mia_score_details",
@@ -372,3 +592,43 @@ def result_details(q, result):
             "zc_score_details",
         )
     }
+
+    def labels():
+        by_code = defaultdict(set)
+        for row in _rows(q, "defect_catalog", None, None):
+            label = (row["descripcion"] or row["descripcion_corta"] or "").strip()
+            if label:
+                by_code[row["espacio_codigo"], row["codigo"]].add(label)
+        return {key: next(iter(values)) for key, values in by_code.items() if len(values) == 1}
+
+    if tables["mia_score_details"] or any(
+        row["top_defect_code"] for row in tables["aql_score_details"]
+    ):
+        known = (
+            reads.labels.get_or_compute(
+                (q.snapshot.root, q.snapshot.ref("defect_catalog")["operation_id"]), labels
+            )[0]
+            if reads
+            else labels()
+        )
+        for name, namespace, key in (
+            ("mia_score_details", "fenix_mia", "codigo_defecto"),
+            ("aql_score_details", "fenix_ar", "top_defect_code"),
+        ):
+            for row in tables[name]:
+                code = row[key]
+                if code is not None:
+                    label = known.get((namespace, str(code)))
+                    row.update(
+                        defect_namespace=namespace,
+                        defect_code=int(code),
+                        defect_label=label or f"Defecto código {code}",
+                        defect_label_confirmed=bool(label),
+                    )
+    for row in tables["zc_score_details"]:
+        bases = _by_key(q, "zc_window_bases", "id_base_zc", row["basis_reference"])
+        # The persisted reference identifies one basis. Expose its counts only if it
+        # accounts for all samples scored, never substitute a partial counter total.
+        if len(bases) == 1 and bases[0]["muestras"] == row["muestras"]:
+            row.update(theoretical_count=bases[0]["teoricos"], actual_count=bases[0]["rueda"])
+    return tables

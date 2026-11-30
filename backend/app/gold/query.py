@@ -22,9 +22,10 @@ class Query:
         total_rows=500_000,
         publication_id=None,
         scan_parent=None,
+        snapshot=None,
     ):
         try:
-            self.snapshot = Snapshot.open(
+            self.snapshot = snapshot or Snapshot.open(
                 root, require_gold_contract=True, publication_id=publication_id
             )
         except (OSError, ValueError, DeltaError) as exc:

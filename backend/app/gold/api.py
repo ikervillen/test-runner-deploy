@@ -27,7 +27,7 @@ from app.schemas.customer_score import CustomerScoreRequest, CustomerScoreRespon
 
 from .coverage import coverage_status
 from .live_archive import archive, archived_result
-from .live_view import LiveScores, detail, live_scores
+from .live_view import LiveReadCache, LiveScores, detail, live_scores
 from .service import GoldService
 
 
@@ -57,6 +57,7 @@ def create_gold_app(settings: Settings) -> FastAPI:
     history = GoldService(settings, history=True)
     live_cache: LruCache[tuple, LiveScores] = LruCache(8)
     archive_cache: LruCache[tuple, dict] = LruCache(16)
+    live_reads = LiveReadCache()
     app.state.gold_service = service
     app.state.calculate_customer_score = ScoreUseCase(service)
     app.add_middleware(AuthenticationMiddleware)
@@ -103,13 +104,13 @@ def create_gold_app(settings: Settings) -> FastAPI:
     @app.get("/api/live/scores", response_model=LiveScores)
     async def read_live() -> LiveScores:
         return await app.state.score_query_executor.execute(
-            lambda: live_scores(settings, live_cache)
+            lambda: live_scores(settings, live_cache, reads=live_reads)
         )
 
     @app.get("/api/live/scores/{publication}/{result}")
     async def read_detail(publication: str, result: str) -> dict[str, Any]:
         return await app.state.score_query_executor.execute(
-            lambda: detail(settings, publication, result)
+            lambda: detail(settings, publication, result, reads=live_reads)
         )
 
     @app.get("/api/live/archive")
@@ -117,13 +118,15 @@ def create_gold_app(settings: Settings) -> FastAPI:
         before: datetime | None = None, publication: str | None = None
     ) -> dict[str, Any]:
         return await app.state.score_query_executor.execute(
-            lambda: archive(settings, archive_cache, before, publication_id=publication)
+            lambda: archive(
+                settings, archive_cache, before, publication_id=publication, reads=live_reads
+            )
         )
 
     @app.get("/api/live/archive/{publication}/{result}")
     async def live_archive_detail(publication: str, result: str) -> dict[str, Any]:
         return await app.state.score_query_executor.execute(
-            lambda: archived_result(settings, publication, result)
+            lambda: archived_result(settings, publication, result, reads=live_reads)
         )
 
     @app.get("/api/history/catalog", response_model=CatalogResponse)

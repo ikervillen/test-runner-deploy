@@ -1,6 +1,7 @@
 """Archive view of retained Gold Live Delta rows, with no data copying or score writes."""
 
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from zoneinfo import ZoneInfo
 
 import pyarrow.dataset as ds
@@ -10,7 +11,15 @@ from app.domain.shifts import SHIFT_HOURS, SHIFT_STARTS
 
 from .common import digest, live_epoch, read_json
 from .live_hours import AR_COVERAGE_PENDING
-from .live_view import _project, _rows, ensure_hour_not_withdrawn, query_live, result_details
+from .live_view import (
+    _project,
+    _rows,
+    ensure_hour_not_withdrawn,
+    hourly_result,
+    query_live,
+    result_details,
+    valid_id,
+)
 
 PAGE_SHIFTS = 6
 ARCHIVE_AGE = timedelta(hours=8)
@@ -34,7 +43,7 @@ def eligible_cutoff(settings, now):
     )
 
 
-def archive(settings, cache, before=None, *, moment=None, publication_id=None):
+def archive(settings, cache, before=None, *, moment=None, publication_id=None, reads=None):
     now = moment or datetime.now(UTC)
     floor = live_epoch()
     if floor is None:
@@ -51,9 +60,9 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None):
         raise ApplicationError(
             "INVALID_ARCHIVE_PUBLICATION", "Publicación inválida.", status_code=422
         )
-    latest = query_live(settings)
+    latest = query_live(settings, reads=reads)
     q = (
-        query_live(settings, publication_id)
+        query_live(settings, publication_id, reads=reads)
         if publication_id != latest.snapshot.publication_id and publication_id
         else latest
     )
@@ -121,13 +130,7 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None):
     )[0]
 
 
-def valid_id(value):
-    return (
-        isinstance(value, str) and len(value) == 64 and all(c in "abcdef0123456789" for c in value)
-    )
-
-
-def archived_result(settings, publication, result, *, moment=None):
+def archived_result(settings, publication, result, *, moment=None, reads=None):
     for value in (publication, result):
         if not valid_id(value):
             raise ApplicationError(
@@ -135,37 +138,31 @@ def archived_result(settings, publication, result, *, moment=None):
             )
     floor = live_epoch()
     now = moment or datetime.now(UTC)
-    q = query_live(settings, publication)
-    ensure_hour_not_withdrawn(settings, q, result)
-    field = ds.field
-    scores = _rows(
-        q,
-        "quality_scores",
-        field("id_resultado").cast("string") == result,
-        [("id_resultado", "=", result)],
-    )
-    if (
-        len(scores) != 1
-        or floor is None
-        or scores[0]["fin"] <= floor
-        or scores[0]["fin"] > eligible_cutoff(settings, now)
-        or scores[0]["tipo_ventana"] != "HOUR"
-        or scores[0]["seleccion_id"] != "all"
-    ):
+    opened = perf_counter()
+    q = query_live(settings, publication, reads=reads)
+    q.timings = []
+    pinned_at = perf_counter()
+    ensure_hour_not_withdrawn(settings, q, result, reads=reads)
+    cutoff = eligible_cutoff(settings, now)
+    if floor is None:
         raise ApplicationError(
             "RESULT_NOT_FOUND", "Resultado archivado no disponible.", status_code=404
         )
-    score = scores[0]
-    scope = _rows(
+    if reads is None:
+        return _archive_detail(q, result, floor, cutoff)
+    return reads.load(
+        ("archive", result, floor, cutoff),
         q,
-        "publication_scope_status",
-        field("scope_id").cast("string") == result,
-        [("scope_id", "=", result)],
+        lambda: _archive_detail(q, result, floor, cutoff, reads=reads),
+        "archive",
+        opened,
+        pinned_at,
     )
-    if not any(
-        row["source"] == "quality_scores" and row["period_end"] == score["corte"] for row in scope
-    ):
-        raise ApplicationError("RESULT_NOT_FOUND", "Cierre horario sin acreditar.", status_code=404)
+
+
+def _archive_detail(q, result, floor, cutoff, *, reads=None):
+    field = ds.field
+    score, scope = hourly_result(q, result, cutoff, floor)
     ref = score["reference_id"]
     references = {
         name: _rows(
@@ -184,7 +181,7 @@ def archived_result(settings, publication, result, *, moment=None):
         and digest([configuration.get("score"), configuration.get("catalogs")]) != config
     ):
         configuration = None
-    details = result_details(q, result)
+    details = result_details(q, result, reads=reads)
     missing = []
     if configuration is None:
         missing.append("configuration")
@@ -205,7 +202,7 @@ def archived_result(settings, publication, result, *, moment=None):
     return {
         "publication": q.snapshot.publication_id,
         "score": score,
-        "coverage": scope,
+        "coverage": [scope],
         "configuration": configuration,
         "mia_references": references,
         "details": details,
