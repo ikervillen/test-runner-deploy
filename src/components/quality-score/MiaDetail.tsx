@@ -24,31 +24,34 @@ export function MiaDetail({ rows }: { rows: MiaScoreDetail[] }) {
             </tr>
           </thead>
           <tbody>
-            {rows.slice(0, MAX_ROWS).map((row) => (
-              <tr key={row.defect_code} className="border-t border-gray-100">
-                <td className="max-w-[230px] px-2 py-1.5 font-medium text-gray-700 break-words">
-                  {row.defect_code} - {row.defect_label}
-                </td>
-                <td className="px-2 py-1.5 text-right tabular-nums">
-                  {formatNumber(row.rejected_count)}
-                </td>
-                <td className="px-2 py-1.5 text-right tabular-nums">
-                  {formatNumber(row.inspected_count)}
-                </td>
-                <td className="px-2 py-1.5 text-right tabular-nums">
-                  {row.current_percent.toFixed(3)} %
-                </td>
-                <td className="px-2 py-1.5 text-right tabular-nums">
-                  {row.historical_mean_percent?.toFixed(3) ?? "-"} %
-                </td>
-                <td className="px-2 py-1.5 text-right tabular-nums">
-                  {row.z_score?.toFixed(2) ?? "-"}
-                </td>
-                <td className="px-2 py-1.5 text-right tabular-nums">
-                  {row.score.toFixed(2)}
-                </td>
-              </tr>
-            ))}
+            {[...rows]
+              .sort((a, b) => b.contribution - a.contribution)
+              .slice(0, MAX_ROWS)
+              .map((row) => (
+                <tr key={row.defect_code} className="border-t border-gray-100">
+                  <td className="max-w-[230px] px-2 py-1.5 font-medium text-gray-700 break-words">
+                    {row.defect_label} · código {row.defect_code}
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">
+                    {formatNumber(row.rejected_count)}
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">
+                    {formatNumber(row.inspected_count)}
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">
+                    {row.current_percent.toFixed(3)} %
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">
+                    {row.historical_mean_percent?.toFixed(3) ?? "-"} %
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">
+                    {row.z_score?.toFixed(2) ?? "-"}
+                  </td>
+                  <td className="px-2 py-1.5 text-right tabular-nums">
+                    {row.score.toFixed(2)}
+                  </td>
+                </tr>
+              ))}
           </tbody>
         </table>
       </div>

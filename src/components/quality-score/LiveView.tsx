@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "@/services/api";
 import type { LiveArchive, LiveResult, LiveScores } from "@/services/api";
 import { ArchivePosition, archivePoints } from "./ArchivePosition";
+import { HourlyDetails } from "./HourlyDetails";
 import {
   chartAxis,
   chartBottom,
@@ -54,14 +55,6 @@ function closureDescription(row: LiveResult) {
     .filter(Boolean)
     .join(" · ");
 }
-
-const details: Record<string, string> = {
-  quality_score_components: "Componentes",
-  mia_score_details: "MIA",
-  aql_score_details: "AQL",
-  dar_score_details: "DAR",
-  zc_score_details: "Rendimiento ZC",
-};
 
 // Mesa de control: columns and order of the approved hourly table.
 const components = [
@@ -268,7 +261,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       } catch {
         if (!controller.signal.aborted) setArchiveError(true);
       } finally {
-        if (!controller.signal.aborted && !before)
+        if (!controller.signal.aborted && (!before || historyOnly))
           timer = setTimeout(refreshArchive, 300000);
       }
     }
@@ -277,19 +270,14 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [before]);
+  }, [before, historyOnly]);
   const [view, setView] = useState<LiveScores | null>(null);
   const [error, setError] = useState(false);
   const [chosen, setChosen] = useState<{
     row: LiveResult;
-    publication: string;
+    hour: string;
     component?: string;
   } | null>(null);
-  const [detail, setDetail] = useState<Record<
-    string,
-    Record<string, unknown>[]
-  > | null>(null);
-  const [detailError, setDetailError] = useState(false);
   useEffect(() => {
     if (historyOnly) return;
     const controller = new AbortController();
@@ -299,16 +287,6 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
         const data = await api.getLiveScores(controller.signal);
         if (!controller.signal.aborted) {
           setView(data);
-          setChosen((current) => {
-            if (!current || current.publication === data.publication_id)
-              return current;
-            const row = data.hours
-              .flatMap((hour) => hour.results)
-              .find((row) => row.result_id === current.row.result_id);
-            return row
-              ? { ...current, row, publication: data.publication_id }
-              : null;
-          });
           setError(false);
         }
       } catch {
@@ -323,24 +301,18 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       clearTimeout(timer);
     };
   }, [historyOnly]);
-  useEffect(() => {
-    let active = true;
-    setDetail(null);
-    setDetailError(false);
-    if (chosen?.row.result_id) {
-      void api
-        .getLiveDetail(chosen.publication, chosen.row.result_id)
-        .then((data) => {
-          if (active) setDetail(data);
-        })
-        .catch(() => {
-          if (active) setDetailError(true);
-        });
-    }
-    return () => {
-      active = false;
-    };
-  }, [chosen]);
+  const chosenHour = view?.hours.find((hour) => hour.start === chosen?.hour);
+  const currentRow = chosenHour?.results.find(
+    (row) =>
+      row.line === chosen?.row.line &&
+      row.machine === chosen.row.machine &&
+      row.production === chosen.row.production,
+  );
+  const unavailable = !chosenHour
+    ? "Este cierre ha salido de la ventana Live."
+    : !currentRow?.result_id
+      ? "Este resultado ha sido retirado o está pendiente de acreditación en Gold."
+      : undefined;
   const maximum = Math.max(
     0,
     ...(view?.hours.flatMap((hour) =>
@@ -456,8 +428,9 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                 ),
             )[0];
           const select = (row: LiveResult, component?: string) => {
-            if (row.result_id)
-              setChosen({ row, publication: view.publication_id, component });
+            const hour = view.hours.find((hour) => hour.results.includes(row));
+            if (row.result_id && hour)
+              setChosen({ row, hour: hour.start, component });
           };
           return (
             <section
@@ -522,11 +495,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     hours={view.hours}
                     rows={rows}
                     ceiling={ceiling}
-                    selected={
-                      chosen?.publication === view.publication_id
-                        ? chosen.row.result_id
-                        : null
-                    }
+                    selected={currentRow?.result_id}
                     onSelect={select}
                   />
                 </div>
@@ -593,10 +562,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                           .slice()
                           .sort((a, b) => a.start.localeCompare(b.start))
                           .map((row) => {
-                            const selected =
-                              chosen?.publication === view.publication_id &&
-                              chosen.row.result_id !== null &&
-                              chosen.row.result_id === row.result_id;
+                            const selected = currentRow === row;
                             const [status, color] = classification(row);
                             const state = labels[row.state];
                             return (
@@ -677,59 +643,19 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
               {chosen?.row.line === line && chosen.row.machine === machine && (
                 <section className="rounded-lg border bg-white p-4">
                   <div className="flex justify-between">
-                    <h2 className="font-semibold">
-                      {chosen.row.production} · {stamp(chosen.row.start)}–
-                      {chosen.row.cutoff && stamp(chosen.row.cutoff)}
-                    </h2>
+                    <h2 className="font-semibold">{chosen.row.production}</h2>
                     <button type="button" onClick={() => setChosen(null)}>
                       Cerrar detalle
                     </button>
                   </div>
-                  <p>
-                    Score normalizado{" "}
-                    {chosen.row.normalized_score === null
-                      ? "—"
-                      : number.format(chosen.row.normalized_score)}
-                  </p>
-                  {detailError && (
-                    <p role="alert">
-                      Detalle no disponible para esta publicación.
-                    </p>
-                  )}
-                  {!detail && !detailError && (
-                    <p role="status">Cargando detalle…</p>
-                  )}
-                  {detail &&
-                    Object.entries(detail).map(([name, rows]) => (
-                      <details
-                        className="mt-2 border-t pt-2"
-                        key={`${name}:${chosen.component}`}
-                        open={chosen.component === name || undefined}
-                      >
-                        <summary>{details[name] ?? name}</summary>
-                        {rows.length ? (
-                          <ul className="space-y-1 text-sm">
-                            {rows.map((row) => (
-                              <li key={JSON.stringify(row)}>
-                                {Object.entries(row)
-                                  .filter(
-                                    ([field, value]) =>
-                                      field !== "id_resultado" &&
-                                      value !== null,
-                                  )
-                                  .map(
-                                    ([field, value]) =>
-                                      `${field.replace(/_/g, " ")} ${typeof value === "number" ? number.format(value) : String(value)}`,
-                                  )
-                                  .join(" · ")}
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <p>Sin detalles publicados.</p>
-                        )}
-                      </details>
-                    ))}
+                  <HourlyDetails
+                    key={chosen.hour + chosen.row.production}
+                    row={currentRow ?? chosen.row}
+                    publication={view.publication_id}
+                    kind="live"
+                    component={chosen.component}
+                    unavailable={unavailable}
+                  />
                 </section>
               )}
             </section>

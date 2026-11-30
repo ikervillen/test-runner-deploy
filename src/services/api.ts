@@ -34,6 +34,7 @@ export type LiveResult = {
   state: string;
   reason: string | null;
   result_id: string | null;
+  detail_revision?: string | null;
   total_penalty: number | null;
   normalized_score: number | null;
   classification: string | null;
