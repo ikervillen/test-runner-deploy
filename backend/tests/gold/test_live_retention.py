@@ -92,6 +92,125 @@ def _component(identity, contribution):
     )
 
 
+def test_archive_reads_merged_delta_strings_with_arrow_23(tmp_path, monkeypatch):
+    import pyarrow.parquet as pq
+
+    root = tmp_path / "published"
+    op = "b" * 64
+    other = AFTER + timedelta(hours=1)
+
+    def zc_detail(identity, basis):
+        return _row(
+            "zc_score_details",
+            id_resultado=identity,
+            target_percent=95.0,
+            actual_percent=90.0,
+            loss_points=5.0,
+            score=5.0,
+            peso=1.0,
+            contribucion=5.0,
+            muestras=6,
+            basis_reference=basis,
+        )
+
+    def zc_basis(identity, hour, count):
+        return _row(
+            "zc_window_bases",
+            id_base_zc=identity,
+            origen_fenix="AV21",
+            id_maquina_contador=1,
+            tipo_ventana="HOUR",
+            inicio=hour,
+            fin=hour + timedelta(hours=1),
+            corte=hour + timedelta(hours=1),
+            seleccion_id="all",
+            rueda=count,
+            teoricos=100,
+            muestras=6,
+        )
+
+    values = {
+        "quality_scores": (
+            "id_resultado",
+            [
+                _score("old", BEFORE, 1, AFTER),
+                _score("wanted", AFTER, 1, AFTER),
+                _score("other", other, 3, AFTER),
+            ],
+            [_score("wanted", AFTER, 4, AFTER)],
+        ),
+        "quality_score_components": (
+            "id_resultado",
+            [_component("wanted", 1), _component("other", 3)],
+            [_component("wanted", 4)],
+        ),
+        "zc_score_details": (
+            "id_resultado",
+            [zc_detail("wanted", "previous"), zc_detail("other", "other-basis")],
+            [zc_detail("wanted", "wanted-basis")],
+        ),
+        "zc_window_bases": (
+            "id_base_zc",
+            [zc_basis("wanted-basis", AFTER, 85), zc_basis("other-basis", other, 50)],
+            [zc_basis("wanted-basis", AFTER, 90)],
+        ),
+    }
+    refs = []
+    for name, (key, initial, update) in values.items():
+        path = root / "tables" / name
+        write_deltalake(
+            path,
+            pa.Table.from_pylist(initial, schema=SCHEMAS[name]),
+            partition_by=["id_produccion"] if name == "quality_scores" else None,
+        )
+        table = DeltaTable(str(path))
+        table.merge(
+            pa.Table.from_pylist(update, schema=SCHEMAS[name]),
+            f"t.{key} = s.{key}",
+            source_alias="s",
+            target_alias="t",
+            commit_properties=CommitProperties(custom_metadata={"gold_operation_id": op}),
+        ).when_matched_update_all().execute()
+        merged = DeltaTable(str(path))
+        assert merged.version() == 1
+        assert any(
+            pa.types.is_string_view(pq.read_schema(uri).field(key).type)
+            for uri in merged.file_uris()
+        )
+        refs.append(reference(root, name, f"tables/{name}", 1, op))
+    promote(
+        root,
+        refs,
+        environment="test",
+        plant="AV",
+        input_id=None,
+        operation_id=op,
+        generation=1,
+        previous=None,
+        coverage=[],
+    )
+    calls = {}
+    original = Snapshot.rows
+
+    def trace(snapshot, name, **kwargs):
+        assert snapshot._scoped and snapshot.publication_id == op
+        calls[name] = kwargs
+        return original(snapshot, name, **kwargs)
+
+    monkeypatch.setattr(Snapshot, "rows", trace)
+    manifest = _manifest(root, op)
+    scores = _load_scores(root, manifest, {"old", "wanted"}, hours=[("production-1", AFTER)])
+    assert [(row["id_resultado"], row["total_penalty"]) for row in scores] == [("wanted", 4)]
+    tables = _tables_for(root, manifest, scores)
+    assert tables["quality_score_components"] == [_component("wanted", 4)]
+    assert tables["zc_score_details"] == [zc_detail("wanted", "wanted-basis")]
+    assert tables["zc_window_bases"] == [zc_basis("wanted-basis", AFTER, 90)]
+    for name in values:
+        assert calls[name]["pushdown"] is False
+        assert any(op == "in" for _, op, _ in calls[name]["file_pruning_predicate"])
+    assert {row["id_resultado"] for row in _load_scores(root, manifest)} == {"wanted", "other"}
+
+
 def _publish(root, operation, scores, components, generation, previous=None, alerts=None):
     refs = [
         _write(root, "quality_scores", scores, operation),
@@ -323,7 +442,11 @@ def test_thousands_of_publications_share_one_fragment(tmp_path):
     for number in range(2000):
         copy = dict(manifest)
         copy["publication_id"] = f"extra-{number}"
-        copy["created_at"] = f"2026-11-25T00:{number // 60:02d}:{number % 60:02d}"
+        copy["created_at"] = (
+            datetime(2026, 11, 25, tzinfo=UTC) + timedelta(seconds=number)
+        ).isoformat()
+        copy.pop("manifest_hash")
+        copy["manifest_hash"] = digest(copy)
         atomic_json(folder / f"extra-{number}.json", copy)
     result = migrate(root, budget=500)
     files = list((root / "live-archive" / "days").rglob("*.parquet"))
