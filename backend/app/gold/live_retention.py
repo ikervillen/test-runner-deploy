@@ -13,6 +13,7 @@ import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import portalocker
@@ -307,17 +308,20 @@ def _publish_revision(root: Path, record: dict, previous: str | None) -> None:
     """Make the new revision official only after its withdrawal and fragment exist."""
     day = record["hour"][:10]
     path = _archive(root) / "days" / day / "index.json"
-    index = (
-        read_json(path) if path.is_file() else {"schema_id": "gold-live-day-v1", "revisions": []}
-    )
+    index: dict[str, Any]
+    if path.is_file():
+        index = read_json(path)
+    else:
+        index = {"schema_id": "gold-live-day-v1", "revisions": []}
     identity = record["id_resultado"]
+    revisions: list[dict[str, Any]] = []
     for row in index["revisions"]:
-        if previous and row["id_resultado"] == identity and row["revision"] == previous:
-            row["official"] = False
-    index["revisions"] = [
-        row for row in index["revisions"] if row["revision"] != record["revision"]
-    ]
-    index["revisions"].append(
+        item: dict[str, Any] = row
+        if previous and item["id_resultado"] == identity and item["revision"] == previous:
+            item["official"] = False
+        if item["revision"] != record["revision"]:
+            revisions.append(item)
+    revisions.append(
         {
             "id_resultado": identity,
             "revision": record["revision"],
@@ -328,6 +332,7 @@ def _publish_revision(root: Path, record: dict, previous: str | None) -> None:
             "fragment": f"days/{day}/{record['revision']}.parquet",
         }
     )
+    index["revisions"] = revisions
     if previous:
         _retire_elsewhere(root, identity, previous, day)
     atomic_json(path, index)
@@ -524,7 +529,7 @@ def _protected_files(root: Path, now: datetime) -> set[Path]:
             expires = datetime.fromisoformat(lease["expires_at"])
             if _plant(expires) > _plant(now):
                 retained.add(lease["publication_id"])
-    protected = set()
+    protected: set[Path] = set()
     for identity in retained:
         if not (root / "publications" / f"{identity}.json").is_file():
             continue
