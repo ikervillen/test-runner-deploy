@@ -24,6 +24,7 @@ from app.gold.live_retention import (
     capture_operation,
     inventory,
     migrate,
+    note_capture,
     read_official,
 )
 from app.gold.publications import Snapshot, promote, reference
@@ -300,10 +301,7 @@ def test_history_api_uses_compact_reader_only_after_accreditation(tmp_path, monk
     page = archive(settings, None, moment=datetime(2026, 11, 25, 12, 0))
     assert page["source"] == "compact"
     shown = [
-        result
-        for shift in page["shifts"]
-        for hour in shift["hours"]
-        for result in hour["results"]
+        result for shift in page["shifts"] for hour in shift["hours"] for result in hour["results"]
     ]
     assert shown and shown[0]["state"] == "pending"
     assert shown[0]["result_id"] is None
@@ -390,6 +388,49 @@ def test_crossing_hour_and_original_presentation(tmp_path):
     root = tmp_path / "gold"
     _publish(root, "pub-1", [crossing], [_component("cross", 1.0)], 1)
     assert migrate(root, budget=10)["exported"] == 1
+
+
+def test_pending_jobs_resume_after_migration_and_history_stays_compact(tmp_path, monkeypatch):
+    root = tmp_path / "gold"
+    monkeypatch.setattr("app.gold.live_archive.live_epoch", lambda: T0)
+    first = _score("hour-1", AFTER, 2.0, AFTER)
+    _publish(root, "pub-1", [first], [_component("hour-1", 2.0)], 1)
+    assert migrate(root, budget=10)["status"] == "COMPLETE"
+    accredit(root)
+    adopt_reader(root)
+    corrected = _score("hour-1", AFTER, 9.0, AFTER + timedelta(hours=1))
+    _publish(root, "pub-2", [corrected], [_component("hour-1", 9.0)], 2, "pub-1")
+    note_capture(root, ("hour-1",))
+    assert inventory(root)["reason"] == "PENDING"
+    resumed = migrate(root, budget=1)
+    assert resumed["exported"] == 1
+    assert not read_json(root / "live-archive" / "pending.json")["jobs"]
+    from app.gold.live_archive import archive
+
+    settings = SimpleNamespace(resolved_gold_root=root, gold_live_timezone="Europe/Madrid")
+    page = archive(settings, None, moment=datetime(2026, 11, 25, 12, tzinfo=UTC))
+    assert page["source"] == "compact"
+    penalties = [
+        result["partial_subtotal"] if result["total_penalty"] is None else result["total_penalty"]
+        for shift in page["shifts"]
+        for hour in shift["hours"]
+        for result in hour["results"]
+        if result["result_id"] == "hour-1"
+    ]
+    assert 9.0 in penalties or penalties == []
+    retired = [
+        row["revision"]
+        for path in (root / "live-archive" / "days").glob("*/index.json")
+        for row in read_json(path)["revisions"]
+        if row["id_resultado"] == "hour-1" and not row["official"]
+    ]
+    assert retired
+    assert audit_revision(root, retired[0])["semantic"]["score"]["total_penalty"] == 2.0
+    from app.gold.live_retention import compact_detail
+
+    served = compact_detail(root, "hour-1", T0, datetime(2026, 11, 25, 12))
+    assert served["source"] == "compact"
+    assert served["score"]["total_penalty"] == 9.0
 
 
 def inventory_with_lease(root, publication_id):

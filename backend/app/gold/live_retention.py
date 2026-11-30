@@ -109,6 +109,8 @@ def capture_operation(root: Path, *, result_ids=None, hours=None, budget: int = 
         record["generation"] = manifest.get("generation", 0)
         record["source_publication"] = manifest["publication_id"]
     result = _commit_batch(root, records, manifest["publication_id"])
+    persisted = [record["id_resultado"] for record in records]
+    result["persisted_ids"] = persisted
     result["remaining"] = max(0, len(_eligible({"quality_scores": scores})) - len(chosen))
     return result
 
@@ -123,7 +125,9 @@ def migrate(root: Path, *, budget: int = BUDGET) -> dict:
     state = _root_state(root)
     cursor = state["cursor"]
     if cursor.get("complete"):
-        return _measured(root, "COMPLETE", 0, cursor, started, len(publications))
+        drained = _drain_pending(root, budget)
+        status = "COMPLETE" if not drained["pending"] else "PARTIAL"
+        return _measured(root, status, drained["exported"], cursor, started, len(publications))
     exported = 0
     index, after = _resume(publications, cursor)
     while index < len(publications):
@@ -165,10 +169,10 @@ def accredit(root: Path) -> dict:
         state = _root_state(root)
         if not state["cursor"].get("complete"):
             raise IntegrityError("Archive migration is not complete")
-        current = sorted(_current_view(root))
-        archived = sorted(_archive_view(root))
-        if current != archived:
-            raise IntegrityError("Archive differs from the current official history")
+        original = _history_api(root, compact=False)
+        compact = _history_api(root, compact=True)
+        if original != compact:
+            raise IntegrityError("Archive history API differs from the original history API")
         fragments = sorted(
             {
                 row["fragment"]
@@ -180,7 +184,7 @@ def accredit(root: Path) -> dict:
         proof = {
             "schema_id": "gold-live-archive-accreditation-v1",
             "publication_id": publication,
-            "closures": len(current),
+            "closures": len(original["details"]),
             "equal": True,
             "archive_root": digest(fragments),
             "fragments": fragments,
@@ -237,7 +241,12 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
         portalocker.Lock(root / "writer.lock", timeout=0),
     ):
         generated = _archive_bytes(root)
-        blocked = _blocked(root) or _adoption_block(root) or _uncertain(root, moment)
+        blocked = (
+            _pending_block(root)
+            or _blocked(root)
+            or _adoption_block(root)
+            or _uncertain(root, moment)
+        )
         if blocked:
             return {
                 "status": "BLOCKED",
@@ -707,6 +716,125 @@ def _proof(root: Path) -> dict | None:
     return proof
 
 
+def _pending_block(root: Path) -> str | None:
+    path = _archive(root) / "pending.json"
+    if path.is_file() and read_json(path).get("jobs"):
+        return "PENDING"
+    return None
+
+
+def _drain_pending(root: Path, budget: int) -> dict:
+    """Drop a queued job only after its closures are stored."""
+    path = _archive(root) / "pending.json"
+    if not path.is_file():
+        return {"exported": 0, "pending": 0}
+    jobs = list(read_json(path).get("jobs") or [])
+    kept: list[dict] = []
+    exported = 0
+    for index, job in enumerate(jobs):
+        if exported >= budget:
+            kept.extend(jobs[index:])
+            break
+        ids = list(job.get("result_ids") or [])
+        hours = [
+            (item[0], datetime.fromisoformat(item[1]))
+            for item in job.get("hours") or []
+            if len(item) == 2
+        ]
+        if not ids and not hours:
+            continue
+        outcome = capture_operation(
+            root,
+            result_ids=ids or None,
+            hours=hours or None,
+            budget=max(1, budget - exported),
+        )
+        if outcome.get("status") == "DEFERRED":
+            kept.extend(jobs[index:])
+            break
+        done = set(outcome.get("persisted_ids") or [])
+        exported += int(outcome.get("exported") or 0)
+        left = [item for item in ids if item not in done]
+        if left:
+            kept.append({**job, "result_ids": left, "hours": []})
+            kept.extend(jobs[index + 1 :])
+            break
+    atomic_json(path, {"jobs": kept})
+    return {"exported": exported, "pending": len(kept)}
+
+
+def _open_after(record: dict, floor: datetime, end: datetime) -> bool:
+    """Keep a closure when its end is after T0, even if it started earlier."""
+    start = datetime.fromisoformat(record["hour"])
+    fin = record["score"].get("fin")
+    if isinstance(fin, str):
+        close = datetime.fromisoformat(fin)
+    elif fin is not None:
+        close = _plant(fin)
+    else:
+        close = start + timedelta(hours=1)
+    return close > floor and start < end
+
+
+def _history_api(root: Path, *, compact: bool) -> dict:
+    """History page and details from the original rows or from the compact archive."""
+    from .live_archive import presented_detail
+    from .live_view import presented_result
+
+    floor = _floor()
+    end = floor + timedelta(days=2)
+    if compact:
+        records = [row for row in _archive_records(root) if _open_after(row, floor, end)]
+        page = compact_page(root, floor, end, end, require_ready=False)
+    else:
+        manifest = _manifest(root)
+        scores = _eligible({"quality_scores": _load_scores(root, manifest)})
+        tables = _tables_for(root, manifest, scores) if scores else {}
+        records = _records(root, tables, scores) if scores else []
+        page = _page(root, records, floor, end, end)
+    details = []
+    for record in sorted(records, key=lambda item: item["id_resultado"]):
+        score = _restore_times(record["score"])
+        production = record["semantic"].get("production") or {
+            "id_produccion": score["id_produccion"],
+            "fecha_inicio_zc": score["inicio"],
+        }
+        coverage = record["semantic"].get("coverage") or []
+        scope = _restore_times(coverage[0]) if coverage else {}
+        start = score["inicio"]
+        stop = score.get("fin") or start + timedelta(hours=1)
+        shown = presented_result(
+            score,
+            scope,
+            _restore_times(production),
+            floor=floor,
+            left=start,
+            right=stop,
+            manifest={"tables": []},
+            archive=True,
+        )
+        detail = presented_detail(
+            envelope(root)[1]["publication_id"],
+            record["score"],
+            coverage[0] if coverage else None,
+            record["semantic"].get("reference"),
+            record["semantic"].get("details"),
+            _configuration(root, record["score"].get("config_id")),
+        )
+        details.append(
+            {
+                "id": record["id_resultado"],
+                "row": _canon(shown.model_dump()),
+                "detail": _canon(detail),
+            }
+        )
+    return {"page": _canon(page), "details": details}
+
+
+def _canon(value):
+    return json.loads(json.dumps(value, default=str, sort_keys=True))
+
+
 def reader_ready(root: Path) -> bool:
     """Adopted archive stays readable after later publications."""
     with portalocker.Lock(root / "writer.lock", timeout=60):
@@ -747,20 +875,22 @@ def _uncertain(root: Path, now: datetime) -> str | None:
     return None
 
 
-def compact_page(root: Path, floor: datetime, end: datetime, cutoff: datetime):
+def compact_page(
+    root: Path, floor: datetime, end: datetime, cutoff: datetime, *, require_ready: bool = True
+):
     """History page from the compact archive. None keeps the Delta reader."""
-    if not reader_ready(root):
+    if require_ready and not reader_ready(root):
         return None
+    records = [record for record in _archive_records(root) if _open_after(record, floor, end)]
+    return _page(root, records, floor, end, cutoff)
+
+
+def _page(root: Path, records: list[dict], floor: datetime, end: datetime, cutoff: datetime):
     from app.domain.shifts import SHIFT_STARTS
 
     from .live_archive import HOUR, PAGE_SHIFTS, shift_start
     from .live_view import Hour
 
-    records = [
-        record
-        for record in _archive_records(root)
-        if floor <= datetime.fromisoformat(record["hour"]) < end
-    ]
     if end <= floor:
         shifts: list[dict] = []
         first = None
@@ -811,15 +941,16 @@ def compact_page(root: Path, floor: datetime, end: datetime, cutoff: datetime):
     }
 
 
-def compact_detail(root: Path, result: str, floor: datetime, cutoff: datetime):
-    if not reader_ready(root):
+def compact_detail(
+    root: Path, result: str, floor: datetime, cutoff: datetime, *, require_ready: bool = True
+):
+    if require_ready and not reader_ready(root):
         return None
     official = _official_row(root, result)
     if official is None:
         return None
     record = _load_fragment(root, official)
-    hour = datetime.fromisoformat(record["hour"])
-    if hour < floor or hour >= cutoff:
+    if not _open_after(record, floor, cutoff):
         return None
     from .live_archive import presented_detail
 
