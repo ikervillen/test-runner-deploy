@@ -15,7 +15,7 @@ from pathlib import Path
 
 import portalocker
 
-from .ar_storage import ar_silver_pin
+from .ar_storage import ar_document_pin, ar_reference_controls, ar_silver_pin
 from .catalog_storage import historical_mp9
 from .common import IntegrityError, canonical, digest, now
 from .config import load_config
@@ -107,7 +107,7 @@ class PipelineWorker:
         self.archive_context = {}
         self.discovery_cache = {}
         self.ar_discovery = None
-        self.ar_result = (None, set())
+        self.ar_result = (None, None, set())
 
     def prepare(self):
         marker = self.storage.checkpoint / "identity.json"
@@ -285,12 +285,13 @@ class PipelineWorker:
             "AND NOT EXISTS (SELECT 1 FROM inputs AS newer WHERE "
             "newer.source_path=i.source_path AND newer.family=i.family AND newer.rowid>i.rowid)"
         )
-        pin, invalid_references = self.ar_result
+        pin, semantic_pin, invalid_references = self.ar_result
         atomic_json(
             self.storage.exchange / "ar-intake.json",
             {
                 "identity": self.identity,
                 "pin": pin,
+                "semantic_pin": semantic_pin,
                 "discovered_at": stamp,
                 "blocked_origins": sorted(
                     blocked | invalid_references | {row[0] for row in pending}
@@ -398,7 +399,7 @@ class PipelineWorker:
         ):
             intake.defer(ids, result)
             if family == "LISTA_AR":
-                self.ar_result = (None, set())
+                self.ar_result = (None, None, set())
                 self.publish_ar_intake(intake)
             self.event({"family": family, "result": result, "seconds": seconds})
             return
@@ -454,10 +455,10 @@ class PipelineWorker:
         else:
             intake.lots.publish(self.storage)
             if family == "LISTA_AR":
+                confirmed = manifest if not result.get("publication_error") else None
                 self.ar_result = (
-                    ar_silver_pin(manifest)
-                    if manifest and not result.get("publication_error")
-                    else None,
+                    ar_document_pin(confirmed) if confirmed else None,
+                    ar_silver_pin(confirmed) if confirmed else None,
                     set(result.get("reference_pending_origins", ())),
                 )
                 self.publish_ar_intake(intake)
@@ -538,7 +539,8 @@ class PipelineWorker:
         controls = manifest["controls"]
         if not CODE_FIELDS.keys() <= controls.keys():
             return
-        token = digest(["scoped-ar-dictionary-v1", {f: controls[f]["hash"] for f in CODE_FIELDS}])
+        confirmed = ar_reference_controls(manifest)
+        token = digest(["scoped-ar-dictionary-v1", {f: confirmed[f] for f in CODE_FIELDS}])
         count = intake.release_ar_lots(token, self.policy.live_batch_files)
         if count:
             self.event(
