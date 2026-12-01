@@ -8,7 +8,7 @@ import platform
 import tempfile
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from errno import ENOTEMPTY
 from pathlib import Path
@@ -46,6 +46,7 @@ from .fingerprint import source_fingerprint
 from .freshness import source_freshness
 from .incremental import Prepared, window_key
 from .metrics import Window, ar_bases, live_windows, mia_bases, production_windows, zc_bases
+from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
 from .schemas import KEYS, SCHEMAS, check_row
 from .scoring import ScoreResult, calculate, validate_config
@@ -1003,6 +1004,68 @@ def _reference_rows(snapshot, name, max_rows):
     return snapshot.rows(name, max_rows=max_rows)
 
 
+def _live_mia_references(previous, requests, segments, catalog, budget, path, telemetry):
+    import sqlite3
+
+    import pyarrow as pa
+    from deltalake.exceptions import DeltaError
+
+    def calculate(lookup, prefix=None):
+        stored = {"sets": [], "values": [], "members": []}
+        effective = {}
+        for when, samples, historical, reuse, publish in requests:
+            sets, values = lookup(when)
+            rows, effective[when] = mia_statistics.live_statistics(
+                samples,
+                when,
+                previous_sets=sets,
+                previous_values=values,
+                historical=historical,
+                segments=segments,
+                catalog=catalog,
+                reuse_cut_sample=reuse,
+                prefix=prefix,
+            )
+            if publish:
+                stored = rows
+        return stored, effective
+
+    if not requests:
+        return calculate(lambda _: ([], []))
+    if path is not None:
+        try:
+            with index_lock(path), closing(LiveMoments(path)) as index:
+                ready = index.advance(previous)
+                if ready:
+                    result = calculate(index.at_cut, index.before_cut)
+                telemetry["mia_reference_index"] = {
+                    "mode": "incremental" if ready else "bootstrap",
+                    "rows_decoded": index.decoded,
+                    "parquet_candidates": index.files,
+                    "moment_nodes_read": index.nodes_read,
+                }
+                if ready:
+                    return result
+        except (
+            IntegrityError,
+            OSError,
+            ValueError,
+            sqlite3.Error,
+            DeltaError,
+            pa.ArrowException,
+            portalocker.exceptions.LockException,
+        ) as exc:
+            telemetry["mia_reference_index"] = {"mode": "fallback", "error": str(exc)}
+    # Until bootstrap catches the confirmed pin, retain the previous read path
+    # and precisely the same arithmetic used by the index during replay.
+    sets = _reference_rows(previous, "mia_reference_sets", budget)
+    values = _reference_rows(previous, "mia_reference_values", budget)
+    telemetry.setdefault("mia_reference_index", {"mode": "fallback"})["fallback_rows"] = len(
+        sets
+    ) + len(values)
+    return calculate(lambda _: (sets, values))
+
+
 def _live_mia_samples(snapshot, store, selected, windows, pending):
     denominators = defaultdict(int)
     counts = defaultdict(lambda: defaultdict(int))
@@ -1294,6 +1357,7 @@ def build(
     mia_reference_mode: str | None = None,
     validate_result: bool = True,
     review_hour: lanes.HourChunk | None = None,
+    mia_moments_path: Path | None = None,
 ) -> tuple[SpilledTables | None, list[dict]]:
     """Score one lane. `all` is the manual full build; live and history score a chunk."""
     validate_config(config)
@@ -1592,7 +1656,6 @@ def build(
         if mia_reference_mode is not None:
             with clock.stage("previous"):
                 minimum = int(config["mia"]["historical_scope"]["min_samples"])
-                previous_sets = _reference_rows(previous, "mia_reference_sets", max_total_rows)
                 if mia_reference_mode == "live":
                     with clock.stage("reference_history"):
                         historical = mia_statistics.historical_index(
@@ -1620,37 +1683,28 @@ def build(
                             snapshot, store, selected, current_windows, pending
                         )
                     with clock.stage("reference_statistics"):
-                        previous_values = _reference_rows(
-                            previous, "mia_reference_values", max_total_rows
-                        )
-                        parameters = dict(
-                            previous_sets=previous_sets,
-                            previous_values=previous_values,
-                            historical=historical,
-                            segments=segments,
-                            catalog=catalog_version,
-                        )
+                        requests = []
                         if current_windows:
-                            published_refs, effective[cutoff] = mia_statistics.live_statistics(
-                                samples,
-                                cutoff,
-                                **parameters,
-                                reuse_cut_sample=review_hour is not None,
+                            requests.append(
+                                (cutoff, samples, historical, review_hour is not None, True)
                             )
-                        else:
-                            published_refs = {"sets": [], "members": [], "values": []}
                         for when, review_windows in sorted(prior_windows.items()):
                             earlier = [p for p in selected if p["id_produccion"] in review_windows]
                             measurements = _live_mia_samples(
                                 snapshot, store, earlier, review_windows, pending
                             )
-                            _, effective[when] = mia_statistics.live_statistics(
-                                measurements,
-                                when,
-                                **{**parameters, "historical": {}},
-                                reuse_cut_sample=True,
-                            )
+                            requests.append((when, measurements, {}, True, False))
+                        published_refs, effective = _live_mia_references(
+                            previous,
+                            requests,
+                            segments,
+                            catalog_version,
+                            max_total_rows,
+                            mia_moments_path,
+                            score_stats,
+                        )
                 else:
+                    previous_sets = _reference_rows(previous, "mia_reference_sets", max_total_rows)
                     published_refs = mia_statistics.historical_statistics(
                         prods,
                         segments,
@@ -2169,6 +2223,7 @@ def _run(
                 spill_db_bytes=spill_db_bytes,
                 current_slot_seconds=current_slot_seconds,
                 mia_reference_mode=mia_reference_mode,
+                mia_moments_path=index_path(output_root),
                 validate_result=False,  # Publisher validates the final rows before any commit.
             )
             if tables is None:
