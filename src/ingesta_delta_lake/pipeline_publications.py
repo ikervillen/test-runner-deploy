@@ -11,6 +11,7 @@ import pyarrow as pa
 from deltalake import DeltaTable
 
 from .common import IntegrityError, canonical, digest, now
+from .lista_ar import CODE_FIELDS
 from .runtime import atomic_json
 
 
@@ -203,9 +204,9 @@ def _publish_family(
     (root / "controls").mkdir(exist_ok=True)
     immutable_json(root / "controls" / (proof + ".json"), control_payload)
     controls[family] = {"hash": proof, "uri": "controls/" + proof + ".json"}
-    if lane == "live" and family == "SIP_DEFECTO_STATUS":
-        # The dictionary is an accepted snapshot. Its scheduler window does
-        # not change the codes, reviews or coverage of any AR event interval.
+    if lane == "live" and family in CODE_FIELDS:
+        # These AR dictionaries are accepted snapshots. The scheduler window
+        # does not select their codes or reviews.
         controls[family]["ar_semantic_hash"] = digest(
             {key: value for key, value in control_payload.items() if key != "processing_window"}
         )
