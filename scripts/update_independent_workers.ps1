@@ -397,6 +397,9 @@ print(json.dumps(compose))
 }
 
 if ($ApplicationLive) {
+    if ($IncludeIngestion) {
+        $compose.services.'gold-live' | Add-Member -NotePropertyName 'pids_limit' -NotePropertyValue 256 -Force
+    }
     foreach ($service in @('ingesta-history', 'gold-history')) {
         $running = @(Invoke-Docker ps --filter "label=com.docker.compose.project=$project" `
             --filter "label=com.docker.compose.service=$service" --format '{{.ID}}')
@@ -576,6 +579,11 @@ if ($LiveFlowOnly) {
             if (($oldMounts -join ';') -cne ($newMounts -join ';')) {
                 throw "Se modificaron los montajes de $service."
             }
+        }
+        if ($IncludeIngestion) {
+            $activeGold = Get-Worker 'gold-live'
+            if ($activeGold.HostConfig.PidsLimit -ne 256) { throw 'Gold Live no tiene un límite de 256 PIDS.' }
+            Write-Output 'Gold Live: 256 PIDS verificados.'
         }
         $activeFrontend = Get-Worker 'frontend'
         if ($activeFrontend.Image -cne $frontendId) { throw 'La imagen frontend activa difiere.' }
