@@ -1,16 +1,19 @@
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from test_pipeline_runtime import pipeline_config as pipeline_config
 
+from ingesta_delta_lake.ar_storage import ar_document_pin, ar_silver_pin
 from ingesta_delta_lake.common import IntegrityError
 from ingesta_delta_lake.pipeline_intake import Intake
 from ingesta_delta_lake.pipeline_publications import (
     SilverSnapshot,
     confirmation_age,
     immutable_json,
+    publish_family,
 )
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
 
@@ -26,6 +29,58 @@ def test_immutable_publication_can_replay_a_processing_window(tmp_path):
     with pytest.raises(IntegrityError, match="identity was reused"):
         immutable_json(path, {**publication, "version": 8})
     assert path.read_bytes() == original
+
+
+def test_ar_status_keeps_document_identity_and_accredits_the_same_delta_across_windows(
+    config, pipeline_config
+):
+    family = "SIP_DEFECTO_STATUS"
+    path = config.sources[0][1] / f"{family}.csv"
+    path.write_text("21;1;Tiempo Real;1;TR;2;1;\n")
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        worker.cycle(intake, phases=((family,),))
+        first = SilverSnapshot.open(worker.storage)
+        bounds = ("2026-11-18T13:40:00", "2026-11-18T13:50:00")
+        second = publish_family(
+            replace(worker.source, processing_window=bounds),
+            worker.storage,
+            lane="live",
+            identity=worker.identity,
+            family=family,
+        )
+        latest = SilverSnapshot.open(worker.storage)
+        first_control = first.control(family)
+        current_control = latest.control(family)
+        assert current_control["processing_window"] == list(bounds)
+        assert first_control["processing_window"] != current_control["processing_window"]
+        assert {k: v for k, v in first_control.items() if k != "processing_window"} == {
+            k: v for k, v in current_control.items() if k != "processing_window"
+        }
+        assert (
+            first.manifest["tables"][family]["version"] == second["tables"][family]["version"] == 0
+        )
+        assert first.manifest["publication_id"] != second["publication_id"]
+        assert ar_document_pin(first.manifest) != ar_document_pin(second)
+        assert ar_silver_pin(first.manifest) == ar_silver_pin(second)
+        worker.ar_discovery = (datetime.now(UTC).isoformat(), set())
+        worker.ar_result = ar_document_pin(first.manifest), ar_silver_pin(first.manifest), set()
+        worker.publish_ar_intake(intake)
+        path.write_text("21;1;Revision discutida;1;TR;2;1;\n")
+        worker.cycle(intake, phases=((family,),))
+        reviewed = SilverSnapshot.open(worker.storage)
+        assert reviewed.control(family)["cases"]
+        assert reviewed.manifest["tables"][family]["version"] == 0
+
+    import json
+
+    status = json.loads((worker.storage.exchange / "ar-intake.json").read_text())
+    assert status["pin"] == ar_document_pin(first.manifest)
+    assert status["semantic_pin"] == ar_silver_pin(second)
+    assert ar_silver_pin(reviewed.manifest) != status["semantic_pin"]
 
 
 def test_reader_uses_confirmed_delta_without_opening_active_sqlite(
@@ -122,7 +177,6 @@ def test_first_blocked_input_publishes_review_evidence_without_claiming_a_table(
 def test_association_artifacts_are_published_without_exposing_private_controls(
     config, pipeline_config
 ):
-    from dataclasses import replace
     from types import SimpleNamespace
 
     from ingesta_delta_lake.association_cas import read_blocks

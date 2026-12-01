@@ -19,17 +19,46 @@ from .delta import DeltaStore
 CODE_FIELDS = ar.CODE_FIELDS
 
 
-def ar_silver_pin(manifest):
-    """Only changes to the AR table or its control invalidate the intake projection."""
-    table = manifest["tables"].get("LISTA_AR", {})
+def ar_reference_controls(manifest, *, documentary=False):
     controls = manifest.get("controls", {})
+    result = {}
+    for family in ("LISTA_AR", *CODE_FIELDS):
+        ref = controls.get(family, {})
+        result[family] = (
+            ref.get("ar_semantic_hash", ref.get("hash"))
+            if family == "SIP_DEFECTO_STATUS" and not documentary
+            else ref.get("hash")
+        )
+    return result
+
+
+def ar_document_pin(manifest):
+    """The original exact-document pin, retained for older Gold readers."""
+    table = manifest["tables"].get("LISTA_AR", {})
     return digest(
         [
             table.get("table_id"),
             table.get("version"),
-            [controls.get(name, {}).get("hash") for name in ("LISTA_AR", *CODE_FIELDS)],
+            list(ar_reference_controls(manifest, documentary=True).values()),
         ]
     )
+
+
+def ar_silver_pin(manifest):
+    """Accredit the accepted AR view and its reference controls from one Silver pin."""
+    controls = ar_reference_controls(manifest)
+    tables = {}
+    for family in controls:
+        ref = manifest["tables"].get(family)
+        tables[family] = (
+            [
+                ref.get(key)
+                for key in ("table_id", "version", "schema_id", "control_id", "rejected_hashes")
+            ]
+            if ref is not None
+            else None
+        )
+    return digest(["fenix-ar-semantic-pin-v1", tables, controls])
 
 
 def load_references(config):

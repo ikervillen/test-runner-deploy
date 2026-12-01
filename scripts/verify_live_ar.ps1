@@ -21,7 +21,7 @@ import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
-from ingesta_delta_lake.ar_storage import ar_silver_pin
+from ingesta_delta_lake import ar_storage
 from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 
 root = Path('/pipelines/live')
@@ -38,10 +38,14 @@ with sqlite3.connect((root / 'checkpoint/intake.sqlite').as_uri() + '?mode=ro', 
     """))
 names = ('LISTA_AR', 'SIP_DEFECTO', 'SIP_DEFECTO_STATUS', 'SIP_DEFECTO_AR')
 controls = {name: ss.manifest['controls'].get(name, {}).get('hash') for name in names}
+semantic_pin = ar_storage.ar_silver_pin(ss.manifest) if 'semantic_pin' in status else None
+document_pin = getattr(ar_storage, 'ar_document_pin', ar_storage.ar_silver_pin)
+pin_matches = (status['semantic_pin'] == semantic_pin if semantic_pin is not None
+               else status['pin'] == document_pin(ss.manifest))
 print(json.dumps(dict(table=ar.get('table_id'), version=ar.get('version'), controls=controls, pending=pending,
                       pending_count=sum(pending.values()), blocked=status['blocked_origins'],
-                      pin_ok=status['identity']==ss.manifest['identity']
-                      and status['pin']==ar_silver_pin(ss.manifest))))
+                      semantic_pin=semantic_pin,
+                      pin_ok=status['identity']==ss.manifest['identity'] and pin_matches)))
 '@
 $goldCheck = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'verify_live_ar_events.py') -Raw
 $caseArgs = @()
@@ -60,12 +64,16 @@ do {
     if ($silverOk -and $scoresOk) {
         $s = $silver | ConvertFrom-Json
         $g = $scores | ConvertFrom-Json
-        if ($s.pin_ok -and $s.pending_count -eq 0 -and @($s.blocked).Count -eq 0 -and
-            $s.table -eq $g.table -and $s.version -eq $g.version -and
-            $g.gold_controls_verified -and
+        $samePin = if ($s.semantic_pin) {
+            $s.semantic_pin -ceq $g.semantic_pin
+        } else {
             @($s.controls.PSObject.Properties | Where-Object {
                 !$_.Value -or $_.Value -cne $g.controls.($_.Name)
-            }).Count -eq 0) {
+            }).Count -eq 0
+        }
+        if ($s.pin_ok -and $s.pending_count -eq 0 -and @($s.blocked).Count -eq 0 -and
+            $s.table -eq $g.table -and $s.version -eq $g.version -and
+            $g.gold_controls_verified -and $samePin) {
             if ($g.reference_checks_ok) { $stage = 'REFERENCE_CASES_VERIFIED'; break }
             if (!$Casos) { break }
         }

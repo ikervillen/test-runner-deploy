@@ -203,6 +203,12 @@ def _publish_family(
     (root / "controls").mkdir(exist_ok=True)
     immutable_json(root / "controls" / (proof + ".json"), control_payload)
     controls[family] = {"hash": proof, "uri": "controls/" + proof + ".json"}
+    if lane == "live" and family == "SIP_DEFECTO_STATUS":
+        # The dictionary is an accepted snapshot. Its scheduler window does
+        # not change the codes, reviews or coverage of any AR event interval.
+        controls[family]["ar_semantic_hash"] = digest(
+            {key: value for key, value in control_payload.items() if key != "processing_window"}
+        )
     if table is not None:
         previous_ref = refs.get(family, {})
         owner_confirmed_at = confirmed_at

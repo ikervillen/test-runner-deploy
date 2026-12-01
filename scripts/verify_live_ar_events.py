@@ -17,6 +17,7 @@ from app.gold.independent_inputs import ar_reference_controls
 from app.gold.metrics import AR_CATEGORIES
 from app.gold.publications import Snapshot
 
+from ingesta_delta_lake.ar_storage import ar_silver_pin
 from ingesta_delta_lake.common import IntegrityError as SilverIntegrityError
 from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 
@@ -161,7 +162,8 @@ def inspect(root, case):
             doc = Evidence.open(where, identity, families=set()).document
         except (OSError, ValueError, KeyError):
             return {}, {}, False
-        ref = doc.get("silver_refs", {}).get("LISTA_AR", {})
+        semantic_pin = doc.get("ar_semantic_pin")
+        ref = dict(doc.get("silver_refs", {}).get("LISTA_AR", {}), semantic_pin=semantic_pin)
         controls = doc.get("ar_reference_controls", {})
         try:
             published = SilverSnapshot.open(
@@ -174,6 +176,7 @@ def inspect(root, case):
                 and bool(controls)
                 and all(controls.values())
                 and controls == ar_reference_controls(published.manifest)
+                and (semantic_pin is None or semantic_pin == ar_silver_pin(published.manifest))
                 and (ref.get("table_id"), ref.get("version"))
                 == (silver["table_id"], silver["version"])
                 and all(
@@ -192,6 +195,7 @@ def inspect(root, case):
         evidence=evidence_id,
         table=ref.get("table_id"),
         version=ref.get("version"),
+        semantic_pin=ref.get("semantic_pin"),
         controls=controls,
         gold_controls_verified=pin_ok,
         reference_checks_ok=False,
