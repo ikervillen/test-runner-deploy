@@ -1435,18 +1435,18 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     tmp_path, native, monkeypatch
 ):
     from dataclasses import replace
-    from datetime import UTC, timedelta
+    from datetime import UTC, datetime, timedelta
     from types import SimpleNamespace
 
     from fastapi.testclient import TestClient
-    from ingesta_delta_lake import associations
+    from ingesta_delta_lake import ar_storage, associations
     from ingesta_delta_lake.config import Config
     from ingesta_delta_lake.pipeline_publications import SilverSnapshot, publish_family
     from ingesta_delta_lake.service import run as transform
 
     from app.config import Settings
     from app.factory import create_app
-    from app.gold.common import digest, read_json
+    from app.gold.common import atomic_json, digest, read_json
     from app.gold.evidence import attribution
     from app.gold.live_archive import archived_result
     from app.gold.live_hours import ar_revisions, retry_closures
@@ -1507,6 +1507,27 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     silver = SilverSnapshot.open(stores)
     tables["LISTA_AR"] = pa.Table.from_batches(list(silver.batches("LISTA_AR", batch_size=32)))
     ar_ref = silver.manifest["tables"]["LISTA_AR"]
+    ready_manifest = silver.manifest
+    document_pin = getattr(ar_storage, "ar_document_pin", ar_storage.ar_silver_pin)
+    intake = {
+        "identity": ready_manifest["identity"],
+        "pin": document_pin(ready_manifest),
+        "discovered_at": datetime.now(UTC).isoformat(),
+        "blocked_origins": [],
+    }
+    if hasattr(ar_storage, "ar_document_pin"):
+        intake["semantic_pin"] = ar_storage.ar_silver_pin(ready_manifest)
+        publish_family(
+            replace(native_config, processing_window=(close.isoformat(), later.isoformat())),
+            stores,
+            lane="live",
+            identity="fixture",
+            family="SIP_DEFECTO_STATUS",
+        )
+        silver = SilverSnapshot.open(stores)
+        assert document_pin(silver.manifest) != intake["pin"]
+        assert ar_storage.ar_silver_pin(silver.manifest) == intake["semantic_pin"]
+    atomic_json(stores.exchange / "ar-intake.json", intake)
     cases = [
         {
             "issue_id": str(identifier),
@@ -1607,7 +1628,6 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
         patch.setenv("FENIX_LIVE_T0", (close - timedelta(hours=5)).isoformat())
         patch.setattr(SilverSnapshot, "open", lambda *args, **kwargs: PinnedSilver())
         patch.setattr(SilverView, "rows", confirmed_rows)
-        patch.setattr(exporter, "ar_blocked_origins", lambda *args: [])
         patch.setattr(exporter, "_source_horizon", lambda _: old_horizon)
         patch.setattr(exporter, "recent_relations", lambda *args: None)
         patch.setattr(exporter, "auxiliary_turn", lambda *args, **kwargs: ({}, 0, ([], 0, 0)))
@@ -1619,6 +1639,8 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
             score_config_id=doc["score_config_id"],
         )
         assert automatic.document["source_vector"] == vector
+        assert automatic.document["ar_blocked_origins"] == []
+        assert automatic.document["ar_semantic_pin"] == ar_storage.ar_silver_pin(silver.manifest)
         assert automatic.document["silver_refs"]["LISTA_AR"]["version"] == ar_ref["version"]
         assert automatic.document["ar_reference_controls"] == {
             family: silver.manifest["controls"][family]["hash"] for family in exports
