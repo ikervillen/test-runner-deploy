@@ -1,7 +1,11 @@
 """Compact Gold Live archive: resumable copy, equivalence, and measured candidates."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from os import environ
 from pathlib import Path
+from threading import Event
+from time import perf_counter
 from types import SimpleNamespace
 
 import pyarrow as pa
@@ -12,11 +16,9 @@ from app.gold.common import IntegrityError, atomic_json, digest, read_json
 from app.gold.live_retention import (
     LEASE,
     T0,
-    _commit_batch,
     _eligible,
     _load_scores,
     _manifest,
-    _records,
     _tables_for,
     accredit,
     adopt_reader,
@@ -28,7 +30,7 @@ from app.gold.live_retention import (
     read_official,
     reader_ready,
 )
-from app.gold.publications import Snapshot, promote, reference
+from app.gold.publications import Snapshot, promote, promote_cas, reference
 from app.gold.schemas import SCHEMAS
 
 AFTER = datetime(2026, 11, 24, 11, 0)
@@ -209,6 +211,29 @@ def test_archive_reads_merged_delta_strings_with_arrow_23(tmp_path, monkeypatch)
         assert calls[name]["pushdown"] is False
         assert any(op == "in" for _, op, _ in calls[name]["file_pruning_predicate"])
     assert {row["id_resultado"] for row in _load_scores(root, manifest)} == {"wanted", "other"}
+
+    monkeypatch.setattr(Snapshot, "rows", original)
+    assert migrate(root)["exported"] == 2
+    zc = _write(
+        root,
+        "zc_window_bases",
+        [zc_basis("wanted-basis", AFTER, 99), values["zc_window_bases"][1][1]],
+        "counter-revision",
+    )
+    promote_cas(
+        root,
+        [zc],
+        environment="test",
+        plant="AV",
+        input_id=None,
+        operation_id="counter-revision",
+        coverage=[],
+    )
+    assert migrate(root)["exported"] == 1
+    accredit(root)
+    adopt_reader(root)
+    record = next(item for item in read_official(root) if item["id_resultado"] == "wanted")
+    assert record["semantic"]["counters"][0]["rueda"] == 99
 
 
 def _publish(root, operation, scores, components, generation, previous=None, alerts=None):
@@ -394,16 +419,23 @@ def test_archive_failure_is_recorded_for_recovery(tmp_path, monkeypatch):
     assert list((tmp_path / "live-archive" / "failures").glob("*.json"))
 
 
-def test_concurrent_publication_does_not_become_official(tmp_path):
+def test_concurrent_publication_does_not_become_official(tmp_path, monkeypatch):
+    import app.gold.live_retention as retention
+
     root = tmp_path / "gold"
     score = _score("hour-1", AFTER, 1.0, AFTER)
     _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
-    manifest = _manifest(root)
-    scores = _load_scores(root, manifest)
-    tables = _tables_for(root, manifest, scores)
-    records = _records(root, tables, _eligible(tables))
-    deferred = _commit_batch(root, records, "other-publication")
+    original = retention._records
+
+    def advance(*args):
+        records = original(*args)
+        _publish(root, "pub-2", [score], [_component("hour-1", 2.0)], 2, "pub-1")
+        return records
+
+    monkeypatch.setattr(retention, "_records", advance)
+    deferred = capture_operation(root, result_ids=["hour-1"])
     assert deferred["status"] == "DEFERRED"
+    assert not deferred["persisted_ids"]
     assert list((root / "live-archive").rglob("*.parquet")) == []
 
 
@@ -427,35 +459,228 @@ def test_history_api_uses_compact_reader_only_after_accreditation(tmp_path, monk
     assert shown[0]["result_id"] is None
 
 
-def test_thousands_of_publications_share_one_fragment(tmp_path):
+def test_many_confirmed_delta_versions_do_not_reopen_unchanged_scores(tmp_path, monkeypatch):
+    import app.gold.live_retention as retention
+
     root = tmp_path / "gold"
-    later = AFTER + timedelta(hours=1)
-    _publish(
-        root,
-        "pub-1",
-        [_score("hour-1", AFTER, 1.0, AFTER), _score("hour-2", later, 2.0, later)],
-        [_component("hour-1", 1.0), _component("hour-2", 2.0)],
-        1,
-    )
-    manifest = read_json(root / "publications" / "pub-1.json")
-    folder = root / "publications"
-    for number in range(2000):
-        copy = dict(manifest)
-        copy["publication_id"] = f"extra-{number}"
-        copy["created_at"] = (
-            datetime(2026, 11, 25, tzinfo=UTC) + timedelta(seconds=number)
-        ).isoformat()
-        copy.pop("manifest_hash")
-        copy["manifest_hash"] = digest(copy)
-        atomic_json(folder / f"extra-{number}.json", copy)
+    versions = int(environ.get("FENIX_ARCHIVE_TEST_VERSIONS", "40"))
+    initial = [_score(f"score-{i:03}", AFTER, 1.0, AFTER) for i in range(120)]
+    _publish(root, "pub-1", initial, [_component("score-000", 1.0)], 1)
+    tables = _manifest(root)["tables"]
+    score_ref = next(row for row in tables if row["name"] == "quality_scores")
+    component = next(row for row in tables if row["name"] == "quality_score_components")
+    delta = DeltaTable(str(root / score_ref["uri"]))
+    previous = "pub-1"
+    for number in range(1, versions + 1):
+        operation = f"pub-{number + 1}"
+        properties = CommitProperties(custom_metadata={"gold_operation_id": operation})
+        if number % 40 == 0 or number == versions:
+            # A real MERGE periodically rewrites the file; only fecha_calculo changes.
+            correction = _score("score-000", AFTER, 1.0, AFTER + timedelta(seconds=number))
+            delta.merge(
+                pa.Table.from_pylist([correction], schema=SCHEMAS["quality_scores"]),
+                "t.id_resultado = s.id_resultado",
+                source_alias="s",
+                target_alias="t",
+                commit_properties=properties,
+            ).when_matched_update_all().execute()
+        else:
+            delta.create_write_transaction(
+                [], "append", delta.schema(), commit_properties=properties
+            )
+        delta.update_incremental()
+        assert delta.version() == number
+        receipt = {
+            "delta_version": number,
+            "operation_id": operation,
+            "table_id": score_ref["table_id"],
+        }
+        uri = f"receipts/{digest(['quality_scores', receipt])}.json"
+        atomic_json(root / uri, receipt)
+        promote(
+            root,
+            [{**score_ref, **receipt, "receipt_reference": uri}, component],
+            environment="test",
+            plant="AV",
+            input_id=None,
+            operation_id=operation,
+            generation=number + 1,
+            previous=previous,
+            coverage=[],
+        )
+        previous = operation
+    # Presence on disk does not make an abandoned manifest official.
+    abandoned = dict(_manifest(root), publication_id="abandoned")
+    abandoned.pop("manifest_hash")
+    abandoned["manifest_hash"] = digest(abandoned)
+    atomic_json(root / "publications" / "abandoned.json", abandoned)
+    original = retention._load_scores
+    queries = []
+
+    def traced(*args, **kwargs):
+        assert kwargs["result_ids"]
+        queries.append(len(kwargs["result_ids"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(retention, "_load_scores", traced)
+    started = perf_counter()
     result = migrate(root, budget=500)
-    files = list((root / "live-archive" / "days").rglob("*.parquet"))
-    assert result["status"] == "PARTIAL"
-    assert result["exported"] == 500
-    assert result["archive_bytes"] > 0
-    assert result["elapsed_seconds"] < 60
-    assert len(files) == 1
-    assert inventory(root)["reason"] == "NOT_ADOPTED"
+    took = perf_counter() - started
+    print(f"{versions + 1} Delta versions: {took:.3f} s, score lookups={queries}")
+    assert result["status"] == "COMPLETE"
+    assert result["exported"] == 120
+    assert result["publications_seen"] == versions + 1
+    assert queries == [120]
+    assert len(list((root / "live-archive" / "days").rglob("*.parquet"))) == 1
+
+
+def test_archive_migration_allows_real_gold_promotion_during_parquet_write(tmp_path, monkeypatch):
+    import app.gold.live_retention as retention
+
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
+    writing = Event()
+    resume = Event()
+    write = retention.pq.write_table
+
+    def paused(*args, **kwargs):
+        writing.set()
+        assert resume.wait(timeout=20)
+        return write(*args, **kwargs)
+
+    monkeypatch.setattr(retention.pq, "write_table", paused)
+    with ThreadPoolExecutor(1) as pool:
+        migrating = pool.submit(migrate, root)
+        try:
+            assert writing.wait(timeout=20)
+            revised = _write(root, "quality_score_components", [_component("hour-1", 2.0)], "pub-2")
+            result = promote_cas(
+                root,
+                [revised],
+                environment="test",
+                plant="AV",
+                input_id=None,
+                operation_id="pub-2",
+                coverage=[],
+                lock_timeout=2,
+            )
+            assert result["publication_id"] == "pub-2"
+            note_capture(root, ("hour-1",))
+        finally:
+            resume.set()
+        first = migrating.result(timeout=20)
+    assert first["status"] == "PARTIAL"
+    assert first["cursor"]["publication_id"] == "pub-1"
+    assert read_json(root / "live-archive" / "pending.json")["jobs"]
+    final = migrate(root)
+    assert final["status"] == "COMPLETE"
+    assert final["exported"] == 1
+    assert not read_json(root / "live-archive" / "pending.json")["jobs"]
+    accredit(root)
+    adopt_reader(root)
+    assert read_official(root)[0]["components"] == [["MIA", 2.0, 1.0, 2.0]]
+
+
+def test_legacy_cursor_400_preserves_fragments_and_applies_details_and_withdrawal(tmp_path):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    other = _score("hour-2", AFTER, 2.0, AFTER)
+    components = [_component("hour-1", 1.0), _component("hour-2", 2.0)]
+    _publish(root, "pub-400", [score, other], components, 400)
+    assert migrate(root)["exported"] == 2
+    archive = root / "live-archive"
+    archived = {path: path.read_bytes() for path in archive.rglob("*.parquet")}
+    state = read_json(archive / "root.json")
+    retained = state["days"]
+    refs = _manifest(root)["tables"]
+    promote(
+        root,
+        refs,
+        environment="test",
+        plant="AV",
+        input_id=None,
+        operation_id="pub-401",
+        coverage=[],
+        generation=401,
+        previous="pub-400",
+    )
+    # Schema of the existing in-progress cursor, including its offset and generation.
+    state["cursor"] = {
+        "publication_id": "pub-401",
+        "generation": 400,
+        "after": "hour-1",
+        "complete": False,
+    }
+    atomic_json(archive / "root.json", state)
+    revised = _write(
+        root, "quality_score_components", [_component("hour-1", 9.0), components[1]], "pub-402"
+    )
+    promote_cas(
+        root,
+        [revised],
+        environment="test",
+        plant="AV",
+        input_id=None,
+        operation_id="pub-402",
+        coverage=[],
+    )
+    after_detail = migrate(root)
+    assert after_detail["exported"] == 1
+    assert after_detail["cursor"]["generation"] == 401
+    index = read_json(archive / "days" / "2026-11-24" / "index.json")
+    detail = next(
+        item for item in index["revisions"] if item["id_resultado"] == "hour-1" and item["official"]
+    )
+    assert detail["components"] == [["MIA", 9.0, 1.0, 9.0]]
+    scores = _write(root, "quality_scores", [score], "pub-403")
+    promote_cas(
+        root,
+        [scores],
+        environment="test",
+        plant="AV",
+        input_id=None,
+        operation_id="pub-403",
+        coverage=[],
+    )
+    assert migrate(root)["status"] == "COMPLETE"
+    assert read_json(archive / "root.json")["days"] == retained
+    accredit(root)
+    adopt_reader(root)
+    assert [item["id_resultado"] for item in read_official(root)] == ["hour-1"]
+    assert all(path.read_bytes() == data for path, data in archived.items())
+    withdrawn = [read_json(path) for path in (archive / "withdrawals").glob("hour-2-*.json")]
+    assert len(withdrawn) == 1 and withdrawn[0]["reason"] == "WITHDRAWN"
+    assert audit_revision(root, withdrawn[0]["revision"])["score"]["total_penalty"] == 2.0
+    assert migrate(root)["publications_seen"] == 0
+
+
+def test_legacy_queue_above_json_budget_does_not_block_delta_migration(tmp_path):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
+    pending = root / "live-archive" / "pending.json"
+    atomic_json(pending, {"jobs": [{"result_ids": ["a" * 64] * 62_000}]})
+    assert pending.stat().st_size > 4_000_000
+    assert inventory(root)["reason"] == "PENDING"
+    assert migrate(root)["exported"] == 1
+    assert read_json(pending)["jobs"] == []
+
+
+def test_archive_gap_preserves_confirmed_cursor_and_files(tmp_path):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
+    complete = migrate(root)["cursor"]
+    _publish(root, "pub-2", [score], [_component("hour-1", 2.0)], 2, "pub-1")
+    log = root / "tables" / "quality_score_components" / "_delta_log"
+    (log / "00000000000000000001.json").rename(log / "unavailable.json")
+    archive = root / "live-archive"
+    fragments = set(archive.rglob("*.parquet"))
+    with pytest.raises(IntegrityError, match="Delta log gap"):
+        migrate(root)
+    assert read_json(archive / "root.json")["cursor"] == complete
+    assert set(archive.rglob("*.parquet")) == fragments
 
 
 def test_crossing_hour_and_original_presentation(tmp_path):

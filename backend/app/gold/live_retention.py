@@ -11,11 +11,12 @@ import json
 import os
 import shutil
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
 import portalocker
@@ -51,6 +52,16 @@ DETAILS = (
     "dar_score_details",
     "zc_score_details",
 )
+CHANGE_KEYS = {
+    "quality_scores": "id_resultado",
+    "publication_scope_status": "scope_id",
+    "productions": "id_produccion",
+    "zc_window_bases": "id_base_zc",
+    **dict.fromkeys(DETAILS, "id_resultado"),
+    **dict.fromkeys(
+        ("mia_reference_sets", "mia_reference_members", "mia_reference_values"), "reference_id"
+    ),
+}
 BUDGET = 32
 MARGIN_BYTES = 64 * 1024 * 1024
 NEEDED = frozenset(
@@ -71,16 +82,17 @@ def note_capture(root: Path, result_ids=None, hours=None) -> None:
     """Record the closures to archive later. Does not read Delta."""
     root = Path(root)
     path = _archive(root) / "pending.json"
-    pending = read_json(path)["jobs"] if path.is_file() else []
-    pending.append(
-        {
-            "result_ids": sorted(result_ids or ()),
-            "hours": [
-                [production, _plant(start).isoformat()] for production, start in (hours or ())
-            ],
-        }
-    )
-    atomic_json(path, {"jobs": pending})
+    with portalocker.Lock(path.with_suffix(".lock"), timeout=5):
+        pending = read_json(path)["jobs"] if path.is_file() else []
+        pending.append(
+            {
+                "result_ids": sorted(result_ids or ()),
+                "hours": [
+                    [production, _plant(start).isoformat()] for production, start in (hours or ())
+                ],
+            }
+        )
+        atomic_json(path, {"jobs": pending})
 
 
 def record_failure(root: Path, exc: BaseException) -> None:
@@ -98,65 +110,118 @@ def capture_operation(root: Path, *, result_ids=None, hours=None, budget: int = 
     root = Path(root)
     if not (root / "current.json").is_file():
         return {"status": "SKIPPED", "exported": 0}
-    manifest = _manifest(root)
-    scores = _load_scores(root, manifest, result_ids=result_ids, hours=hours)
-    chosen = _eligible({"quality_scores": scores})[:budget]
-    if not chosen:
-        return {"status": "SKIPPED", "exported": 0}
-    tables = _tables_for(root, manifest, chosen)
-    records = _records(root, tables, chosen)
-    for record in records:
-        record["generation"] = manifest.get("generation", 0)
-        record["source_publication"] = manifest["publication_id"]
-    result = _commit_batch(root, records, manifest["publication_id"])
-    persisted = [record["id_resultado"] for record in records]
-    result["persisted_ids"] = persisted
-    result["remaining"] = max(0, len(_eligible({"quality_scores": scores})) - len(chosen))
-    return result
+    with _archive_lock(root):
+        pointer, manifest = envelope(root)
+        scores = _load_scores(root, manifest, result_ids=result_ids, hours=hours)
+        eligible = _eligible({"quality_scores": scores})
+        chosen = eligible[:budget]
+        if not chosen:
+            return {"status": "SKIPPED", "exported": 0}
+        tables = _tables_for(root, manifest, chosen)
+        records = _records(root, tables, chosen)
+        for record in records:
+            record["generation"] = pointer["generation"] - 1
+            record["source_publication"] = manifest["publication_id"]
+        result = _write_batch(root, records, manifest["publication_id"])
+        return {
+            **result,
+            "archive_bytes": _archive_bytes(root),
+            "persisted_ids": [record["id_resultado"] for record in records]
+            if result["status"] != "DEFERRED"
+            else [],
+            "remaining": len(eligible) - len(chosen),
+        }
 
 
 def migrate(root: Path, *, budget: int = BUDGET) -> dict:
-    """Copy hour closures since T0, one publication and one fragment group at a time."""
+    """Follow acknowledged publications and apply only changes to archived closures."""
     root = Path(root)
     started = perf_counter()
     if budget < 1:
         raise IntegrityError("Archive budget must be positive")
-    publications = _publications(root)
-    state = _root_state(root)
-    cursor = state["cursor"]
-    if cursor.get("complete"):
-        drained = _drain_pending(root, budget)
-        status = "COMPLETE" if not drained["pending"] else "PARTIAL"
-        return _measured(root, status, drained["exported"], cursor, started, len(publications))
+    with _archive_lock(root):
+        return _migrate(root, budget, started)
+
+
+def _migrate(root: Path, budget: int, started: float) -> dict:
+    cursor = _root_state(root)["cursor"]
+    pending_path = _archive(root) / "pending.json"
+    queued = _queue_revision(pending_path)
+    pointer, head = envelope(root)
+    publications = _publication_range(root, pointer, head, cursor)
     exported = 0
-    index, after = _resume(publications, cursor)
-    while index < len(publications):
-        publication = publications[index]
-        manifest = _manifest(root, publication)
-        generation = index
-        scores = [
-            row for row in _load_scores(root, manifest) if row["id_resultado"] > (after or "")
-        ]
-        scores = _eligible({"quality_scores": scores, "publication_scope_status": []})
-        while scores:
-            room = budget - exported
-            if room <= 0:
-                _save_cursor(root, state, publication, generation, after, complete=False)
-                return _measured(root, "PARTIAL", exported, state["cursor"], started, index + 1)
-            batch = scores[:room]
-            tables = _tables_for(root, manifest, batch)
-            records = _records(root, tables, batch)
-            for record in records:
-                record["generation"] = generation
-                record["source_publication"] = publication
-            _commit_batch(root, records, None)
-            exported += len(batch)
-            after = batch[-1]["id_resultado"]
-            scores = scores[len(batch) :]
-        index += 1
-        after = None
-    _save_cursor(root, state, None, len(publications), None, complete=True)
-    return _measured(root, "COMPLETE", exported, state["cursor"], started, len(publications))
+    used = 0
+    seen = 0
+    for generation, previous, manifest in publications:
+        publication = manifest["publication_id"]
+        after = cursor.get("after") if publication == cursor.get("publication_id") else None
+        ids = sorted(_affected_results(root, previous, manifest))
+        remaining = [identity for identity in ids if after is None or identity > after]
+        seen += 1
+        while remaining:
+            room = budget - used
+            if room == 0:
+                _save_cursor(root, publication, generation, after, complete=False)
+                return _measured(
+                    root, "PARTIAL", exported, _root_state(root)["cursor"], started, seen
+                )
+            batch = remaining[:room]
+            exported += _apply_changes(root, manifest, previous, generation, batch)
+            used += len(batch)
+            after = batch[-1]
+            remaining = remaining[len(batch) :]
+            _save_cursor(root, publication, generation, after, complete=False)
+    # A concurrent writer may have advanced current.json. The cursor only certifies
+    # the immutable prefix pinned at the start of this pass.
+    if publications or not cursor.get("publication_id"):
+        _save_cursor(root, head["publication_id"], pointer["generation"] - 1, None, complete=True)
+    if queued:
+        with portalocker.Lock(pending_path.with_suffix(".lock"), timeout=5):
+            # The acknowledged chain certifies the queued hints. If new hints
+            # arrived concurrently, preserve the queue and catch up next pass.
+            if _queue_revision(pending_path) == queued:
+                atomic_json(pending_path, {"jobs": []})
+    status = (
+        "COMPLETE"
+        if _manifest(root)["publication_id"] == head["publication_id"]
+        and not _queue_revision(pending_path)
+        else "PARTIAL"
+    )
+    return _measured(root, status, exported, _root_state(root)["cursor"], started, seen)
+
+
+def _apply_changes(root, manifest, previous, generation, identities):
+    raw = _load_scores(root, manifest, result_ids=identities)
+    tables = _tables_for(root, manifest, raw) if raw else {}
+    records = _records(root, tables, _eligible(tables))
+    for record in records:
+        record["generation"] = generation
+        record["source_publication"] = manifest["publication_id"]
+    written = _write_batch(root, records, None)["exported"]
+    removed = set(identities) - {record["id_resultado"] for record in records}
+    if previous and removed:
+        for score in _load_scores(root, previous, result_ids=removed):
+            if score.get("tipo_ventana") == "HOUR" and score.get("seleccion_id") == "all":
+                _withdraw_official(root, score, generation)
+    return written
+
+
+def _withdraw_official(root: Path, score: dict, generation: int) -> None:
+    identity = score["id_resultado"]
+    path = _archive(root) / "days" / _plant(score["inicio"]).date().isoformat() / "index.json"
+    if not path.is_file():
+        return
+    index = read_json(path)
+    for entry in index["revisions"]:
+        if (
+            entry["id_resultado"] == identity
+            and entry["official"]
+            and entry["generation"] <= generation
+        ):
+            _withdrawal(root, identity, entry["revision"], "WITHDRAWN")
+            entry["official"] = False
+            atomic_json(path, index)
+            return
 
 
 def accredit(root: Path) -> dict:
@@ -165,9 +230,10 @@ def accredit(root: Path) -> dict:
     if not (root / "live-archive" / "root.json").is_file():
         raise IntegrityError("Archive migration is not complete")
     root.mkdir(parents=True, exist_ok=True)
-    with portalocker.Lock(root / "writer.lock", timeout=60):
+    with _archive_lock(root):
+        pinned = _manifest(root)["publication_id"]
         state = _root_state(root)
-        if not state["cursor"].get("complete"):
+        if not state["cursor"].get("complete") or state["cursor"].get("publication_id") != pinned:
             raise IntegrityError("Archive migration is not complete")
         original = _history_api(root, compact=False)
         compact = _history_api(root, compact=True)
@@ -181,6 +247,8 @@ def accredit(root: Path) -> dict:
             }
         )
         publication = envelope(root)[1]["publication_id"]
+        if publication != pinned:
+            raise IntegrityError("Publication changed during archive accreditation")
         proof = {
             "schema_id": "gold-live-archive-accreditation-v1",
             "publication_id": publication,
@@ -236,10 +304,8 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
     """Measure technical files that could later be released. Deletes nothing."""
     root = Path(root).resolve()
     moment = now or datetime.now(PLANT)
-    with (
-        portalocker.Lock(root / "pipeline.lock", timeout=0),
-        portalocker.Lock(root / "writer.lock", timeout=0),
-    ):
+    with _archive_lock(root):
+        pinned = _manifest(root)["publication_id"] if (root / "current.json").is_file() else None
         generated = _archive_bytes(root)
         blocked = (
             _pending_block(root)
@@ -278,6 +344,15 @@ def inventory(root: Path, *, now: datetime | None = None) -> dict:
                 for path in ack.glob("*.json"):
                     if path.is_file():
                         releasable.append(_candidate(root, path, "index-ack"))
+        if _manifest(root)["publication_id"] != pinned or _pending_block(root) or _blocked(root):
+            return {
+                "status": "BLOCKED",
+                "reason": "CHANGED_DURING_INVENTORY",
+                "releasable": [],
+                "releasable_bytes": 0,
+                "archive_bytes": generated,
+                "retention_days": None,
+            }
         releasable.sort(key=lambda item: item["path"])
         return {
             "status": "MEASURED",
@@ -293,34 +368,41 @@ def _records(root: Path, tables: dict[str, list[dict]], scores: list[dict]) -> l
     return [_record(root, tables, prepared, score) for score in scores]
 
 
-def _commit_batch(root: Path, records: list[dict], source_publication: str | None) -> dict:
-    """Write one fragment per day. A moved pointer does not become official."""
+def _archive_lock(root: Path):
+    return portalocker.Lock(_archive(root) / "archive.lock", timeout=60)
+
+
+def _write_batch(root: Path, records: list[dict], source_publication: str | None) -> dict:
+    """Write one fragment per day, serialized with the other archive writers."""
     if not records:
-        return {"status": "UNCHANGED", "exported": 0, "archive_bytes": _archive_bytes(root)}
-    with portalocker.Lock(root / "writer.lock", timeout=60):
-        if (
-            source_publication is not None
-            and _manifest(root)["publication_id"] != source_publication
-        ):
-            return {"status": "DEFERRED", "exported": 0, "archive_bytes": _archive_bytes(root)}
-        grouped: dict[str, list[dict]] = defaultdict(list)
-        for record in records:
-            current = _official_row(root, record["id_resultado"])
+        return {"status": "UNCHANGED", "exported": 0}
+    if source_publication is not None and _manifest(root)["publication_id"] != source_publication:
+        return {"status": "DEFERRED", "exported": 0}
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for record in records:
+        grouped[record["hour"][:10]].append(record)
+    written = 0
+    for day, candidates in grouped.items():
+        index = _day_index(root, day)
+        official = {row["id_resultado"]: row for row in index["revisions"] if row["official"]}
+        batch = []
+        for record in candidates:
+            current = official.get(record["id_resultado"])
             if current and current["revision"] == record["revision"]:
                 continue
             if current and current.get("generation", -1) > record.get("generation", 0):
                 continue
             record["previous"] = current["revision"] if current else None
-            grouped[record["hour"][:10]].append(record)
-        written = 0
-        for day, batch in grouped.items():
-            for record in batch:
-                if record["previous"]:
-                    _withdrawal(root, record["id_resultado"], record["previous"], "SUPERSEDED")
-            fragment = _write_group(root, day, batch)
-            _publish_group(root, day, batch, fragment)
-            written += len(batch)
-        return {"status": "CAPTURED", "exported": written, "archive_bytes": _archive_bytes(root)}
+            batch.append(record)
+        if not batch:
+            continue
+        for record in batch:
+            if record["previous"]:
+                _withdrawal(root, record["id_resultado"], record["previous"], "SUPERSEDED")
+        fragment = _write_group(root, day, batch)
+        _publish_group(root, day, batch, fragment, index)
+        written += len(batch)
+    return {"status": "CAPTURED", "exported": written}
 
 
 def _record(root: Path, tables: dict[str, list[dict]], prepared: dict, score: dict) -> dict:
@@ -416,22 +498,19 @@ def _write_group(root: Path, day: str, records: list[dict]) -> str:
     return relative
 
 
-def _publish_group(root: Path, day: str, records: list[dict], fragment: str) -> None:
+def _day_index(root: Path, day: str) -> dict:
     path = _archive(root) / "days" / day / "index.json"
-    index: dict[str, Any]
-    if path.is_file():
-        index = read_json(path)
-    else:
-        index = {"schema_id": "gold-live-day-v1", "revisions": []}
+    return read_json(path) if path.is_file() else {"schema_id": "gold-live-day-v1", "revisions": []}
+
+
+def _publish_group(root: Path, day: str, records: list[dict], fragment: str, index: dict) -> None:
+    path = _archive(root) / "days" / day / "index.json"
     revisions: list[dict[str, Any]] = list(index["revisions"])
     incoming = {record["revision"] for record in records}
+    superseded = {(record["id_resultado"], record["previous"]) for record in records}
     for item in revisions:
-        for record in records:
-            if (
-                item["id_resultado"] == record["id_resultado"]
-                and item["revision"] == record["previous"]
-            ):
-                item["official"] = False
+        if (item["id_resultado"], item["revision"]) in superseded:
+            item["official"] = False
     revisions = [item for item in revisions if item["revision"] not in incoming]
     for record in records:
         revisions.append(
@@ -447,30 +526,12 @@ def _publish_group(root: Path, day: str, records: list[dict], fragment: str) -> 
             }
         )
     index["revisions"] = revisions
-    for record in records:
-        if record["previous"]:
-            _retire_elsewhere(root, record["id_resultado"], record["previous"], day)
     atomic_json(path, index)
     state = _root_state(root)
     if day not in state["days"]:
         state["days"].append(day)
         state["days"].sort()
         atomic_json(_archive(root) / "root.json", state)
-
-
-def _retire_elsewhere(root: Path, identity: str, revision: str, current_day: str) -> None:
-    archive = _archive(root) / "days"
-    for path in sorted(archive.glob("*/index.json")):
-        if path.parent.name == current_day:
-            continue
-        index = read_json(path)
-        changed = False
-        for row in index["revisions"]:
-            if row["id_resultado"] == identity and row["revision"] == revision and row["official"]:
-                row["official"] = False
-                changed = True
-        if changed:
-            atomic_json(path, index)
 
 
 def _withdrawal(root: Path, identity: str, revision: str, reason: str) -> None:
@@ -485,13 +546,14 @@ def _withdrawal(root: Path, identity: str, revision: str, reason: str) -> None:
     }
     if path.exists():
         existing = read_json(path)
-        if (existing["id_resultado"], existing["revision"], existing["reason"]) != (
-            identity,
-            revision,
-            reason,
-        ):
-            raise IntegrityError("Withdrawal already recorded with a different reason")
-        return
+        if (existing["id_resultado"], existing["revision"]) != (identity, revision):
+            raise IntegrityError("Withdrawal identity differs from archived revision")
+        if existing["reason"] == reason:
+            return
+        # An identical revision may later become official again before retirement.
+        path = path.with_name(f"{path.stem}-{reason}.json")
+        if path.exists():
+            return
     atomic_json(path, payload)
 
 
@@ -600,8 +662,8 @@ def _load_scores(root, manifest, result_ids=None, hours=None) -> list[dict]:
         pushdown=not result_ids,
     )
     if hours:
-        stamps = {_plant(start) for _, start in hours}
-        rows = [row for row in rows if _plant(row["inicio"]) in stamps]
+        windows = {(production, _plant(start)) for production, start in hours}
+        rows = [row for row in rows if (row["id_produccion"], _plant(row["inicio"])) in windows]
     return rows
 
 
@@ -727,51 +789,31 @@ def _proof(root: Path) -> dict | None:
     return proof
 
 
+def _queue_revision(path: Path) -> tuple[int, int, int] | None:
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    # An empty queue is tiny. The legacy nonempty queue is only a hint,
+    # so migration must not load it or depend on its JSON size budget.
+    if info.st_size <= 128 and not read_json(path).get("jobs"):
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
 def _pending_block(root: Path) -> str | None:
     path = _archive(root) / "pending.json"
-    if path.is_file() and read_json(path).get("jobs"):
+    if _queue_revision(path):
+        return "PENDING"
+    cursor = _root_state(root)["cursor"]
+    if (
+        cursor.get("complete")
+        and cursor.get("publication_id")
+        and (root / "current.json").is_file()
+        and _manifest(root)["publication_id"] != cursor["publication_id"]
+    ):
         return "PENDING"
     return None
-
-
-def _drain_pending(root: Path, budget: int) -> dict:
-    """Drop a queued job only after its closures are stored."""
-    path = _archive(root) / "pending.json"
-    if not path.is_file():
-        return {"exported": 0, "pending": 0}
-    jobs = list(read_json(path).get("jobs") or [])
-    kept: list[dict] = []
-    exported = 0
-    for index, job in enumerate(jobs):
-        if exported >= budget:
-            kept.extend(jobs[index:])
-            break
-        ids = list(job.get("result_ids") or [])
-        hours = [
-            (item[0], datetime.fromisoformat(item[1]))
-            for item in job.get("hours") or []
-            if len(item) == 2
-        ]
-        if not ids and not hours:
-            continue
-        outcome = capture_operation(
-            root,
-            result_ids=ids or None,
-            hours=hours or None,
-            budget=max(1, budget - exported),
-        )
-        if outcome.get("status") == "DEFERRED":
-            kept.extend(jobs[index:])
-            break
-        done = set(outcome.get("persisted_ids") or [])
-        exported += int(outcome.get("exported") or 0)
-        left = [item for item in ids if item not in done]
-        if left:
-            kept.append({**job, "result_ids": left, "hours": []})
-            kept.extend(jobs[index + 1 :])
-            break
-    atomic_json(path, {"jobs": kept})
-    return {"exported": exported, "pending": len(kept)}
 
 
 def _open_after(record: dict, floor: datetime, end: datetime) -> bool:
@@ -1033,15 +1075,200 @@ def _result(record: dict):
     )
 
 
-def _publications(root: Path) -> list[str]:
-    folder = root / "publications"
-    if not folder.is_dir():
-        raise IntegrityError("Gold publication history is missing")
-    found = []
-    for path in folder.glob("*.json"):
-        manifest = read_json(path)
-        found.append((manifest.get("created_at", ""), path.stem))
-    return [identity for _, identity in sorted(found)]
+def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict) -> list:
+    """Resolve only the live publication chain, excluding unpromoted manifests."""
+    chain = []
+    current = _archive_manifest(head)
+    generation = pointer["generation"] - 1
+    resume = cursor.get("publication_id")
+    # The old completed cursor stored a count and no publication identity.
+    completed_generation = cursor.get("generation", 0) - 1 if cursor.get("complete") else -1
+    while generation >= 0:
+        identity = current["publication_id"]
+        if (
+            resume == identity or (not resume and generation == completed_generation)
+        ) and cursor.get("complete"):
+            break
+        parent = current.get("previous_publication_id")
+        previous = _archive_manifest(envelope(root, parent)[1]) if parent else None
+        chain.append((generation, previous, current))
+        if identity == resume or previous is None:
+            break
+        current = previous
+        generation -= 1
+    if resume and current["publication_id"] != resume:
+        raise IntegrityError("Archive cursor is outside the confirmed publication chain")
+    if not resume and cursor.get("complete") and generation != completed_generation:
+        raise IntegrityError("Legacy archive cursor is outside the confirmed publication chain")
+    return list(reversed(chain))
+
+
+def _archive_manifest(manifest: dict) -> dict:
+    return {
+        "publication_id": manifest["publication_id"],
+        "previous_publication_id": manifest.get("previous_publication_id"),
+        "tables": [ref for ref in manifest["tables"] if ref["name"] in NEEDED],
+    }
+
+
+def _affected_results(root: Path, previous: dict | None, manifest: dict) -> set[str]:
+    before = {table["name"]: table for table in previous["tables"]} if previous else {}
+    after = {table["name"]: table for table in manifest["tables"]}
+    affected: set[str] = set()
+    related: dict[str, set[str]] = defaultdict(set)
+    for name, key in CHANGE_KEYS.items():
+        old = before.get(name)
+        new = after.get(name)
+        if old == new:
+            continue
+        changed = _changed_keys(root, name, key, old, new)
+        if key in {"id_resultado", "scope_id"}:
+            affected.update(changed)
+        else:
+            related[key].update(changed)
+    if not any(related.values()):
+        return affected
+    # Reverse only changed dependency keys. New/removed scores and links are
+    # already candidates from their own tables, so the new snapshot suffices.
+    snap = Snapshot.open(root, publication_id=manifest["publication_id"], scoped=True)
+    if "quality_scores" in after:
+        for key in ("reference_id", "id_produccion"):
+            if related[key]:
+                affected.update(_linked_results(snap, "quality_scores", key, related[key]))
+    if "zc_score_details" in after and related["id_base_zc"]:
+        affected.update(
+            _linked_results(snap, "zc_score_details", "basis_reference", related["id_base_zc"])
+        )
+    return affected
+
+
+def _linked_results(snap: Snapshot, table: str, key: str, values: set[str]) -> set[str]:
+    keys = sorted(values)
+    expression = ds.field(key).cast("string").isin(keys)
+    pruning: list[tuple[str, str, Any]] = [(key, "in", keys)]
+    if table == "quality_scores":
+        floor = _floor()
+        expression = expression & (ds.field("fin") > pa.scalar(floor, type=pa.timestamp("us")))
+        expression = expression & (ds.field("tipo_ventana").cast("string") == "HOUR")
+        pruning.append(("fin", ">", floor))
+    return {
+        row["id_resultado"]
+        for row in snap.rows(
+            table,
+            columns=["id_resultado"],
+            expression=expression,
+            file_pruning_predicate=pruning,
+            pushdown=False,
+        )
+    }
+
+
+def _commit_actions(directory: Path, version: int, reference: dict | None):
+    path = directory / "_delta_log" / f"{version:020d}.json"
+    if not path.is_file():
+        raise IntegrityError(f"Archive Delta log gap at {directory.name} version {version}")
+    confirmed = reference is None
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            action = json.loads(line)
+            if reference and "commitInfo" in action:
+                confirmed = (
+                    action["commitInfo"].get(reference["operation_field"])
+                    == reference["operation_id"]
+                )
+            yield action
+    if not confirmed:
+        raise IntegrityError(f"Archive Delta commit is not confirmed: {directory.name} {version}")
+
+
+def _verify_receipt(root: Path, reference: dict) -> None:
+    receipt = read_json(within(root, reference["receipt_reference"]))
+    for key in ("operation_id", "table_id", "delta_version"):
+        if receipt.get(key) != reference[key]:
+            raise IntegrityError("Archive Delta receipt does not match publication")
+
+
+def _changed_keys(root: Path, name: str, key: str, old: dict | None, new: dict | None) -> set[str]:
+    if old and new and any(old[k] != new[k] for k in ("uri", "table_id", "schema_id")):
+        raise IntegrityError(f"{name}: archive Delta identity or schema changed")
+    if old and new and old["delta_version"] == new["delta_version"]:
+        raise IntegrityError(f"{name}: inconsistent receipt for the same archive Delta version")
+    for ref in (old, new):
+        if ref:
+            _verify_receipt(root, ref)
+    ref = new or old
+    assert ref is not None
+    directory = within(root, ref["uri"])
+    old_version = old["delta_version"] if old else -1
+    end = new["delta_version"] if new else old_version
+    if end < old_version:
+        raise IntegrityError(f"{name}: archive Delta version moved backwards")
+
+    removed: set[str] = set()
+    added: dict[str, dict] = {}
+    start = old_version + 1 if new else 0
+    if old and new:
+        # Re-accredit the old endpoint without reopening its entire Delta snapshot.
+        for _ in _commit_actions(directory, old_version, old):
+            pass
+    data_change = False
+    for version in range(start, end + 1):
+        for action in _commit_actions(directory, version, ref if version == end else None):
+            for kind in ("remove", "add"):
+                change = action.get(kind)
+                if change is None:
+                    continue
+                if change.get("deletionVector"):
+                    raise IntegrityError(f"{name}: unsupported deletion vector in archive Delta")
+                path = change["path"]
+                data_change |= change.get("dataChange", True)
+                if kind == "remove":
+                    if added.pop(path, None) is None:
+                        removed.add(path)
+                else:
+                    if path in removed:
+                        raise IntegrityError(f"{name}: Delta reused an immutable archive data path")
+                    added[path] = change.get("partitionValues", {})
+    if not data_change:
+        return set()
+    changes: dict[str, Counter[str]] = defaultdict(Counter)
+    plain = name in {
+        "productions",
+        "zc_window_bases",
+        "mia_reference_sets",
+        "mia_reference_members",
+        "mia_reference_values",
+    }
+    for files, sign in ((removed, -1), (added, 1 if new else -1)):
+        for path in files:
+            parquet = within(directory, unquote(path))
+            partitions = added.get(path)
+            if partitions is None:
+                partitions = dict(
+                    (column, unquote(value))
+                    for column, value in (
+                        part.split("=", 1) for part in unquote(path).split("/")[:-1] if "=" in part
+                    )
+                )
+            with pq.ParquetFile(parquet) as source:
+                for batch in source.iter_batches(batch_size=8192, use_threads=False):
+                    for row in batch.to_pylist():
+                        row.update(partitions)
+                        identity = row.get(key)
+                        if not isinstance(identity, str):
+                            raise IntegrityError(f"{name}: invalid archive change key {key}")
+                        if name == "publication_scope_status" and row["source"] != "quality_scores":
+                            continue
+                        if name == "quality_scores" and not _eligible({"quality_scores": [row]}):
+                            continue
+                        values = _plain(row) if plain else _semantic(row)
+                        # Parquet column order and Delta commit bookkeeping are not revisions.
+                        fingerprint = digest(values)
+                        counts = changes[identity]
+                        counts[fingerprint] += sign
+                        if not counts[fingerprint]:
+                            del counts[fingerprint]
+    return {identity for identity, counts in changes.items() if counts}
 
 
 def _root_state(root: Path) -> dict:
@@ -1057,17 +1284,8 @@ def _root_state(root: Path) -> dict:
     }
 
 
-def _resume(publications: list[str], cursor: dict) -> tuple[int, str | None]:
-    publication = cursor.get("publication_id")
-    if not publication:
-        return 0, None
-    try:
-        return publications.index(publication), cursor.get("after")
-    except ValueError:
-        raise IntegrityError("Archive cursor publication disappeared") from None
-
-
-def _save_cursor(root, state, publication, generation, after, *, complete: bool) -> None:
+def _save_cursor(root, publication, generation, after, *, complete: bool) -> None:
+    state = _root_state(root)
     state["cursor"] = {
         "publication_id": publication,
         "generation": generation,
