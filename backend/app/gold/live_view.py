@@ -130,6 +130,14 @@ class ActiveProduction(BaseModel):
     zf_ambiguous: bool = False
 
 
+class ProductionChange(BaseModel):
+    line: str
+    machine: int
+    zone: str
+    at: datetime
+    kind: str
+
+
 class LiveScores(BaseModel):
     publication_id: str
     published_at: datetime
@@ -137,6 +145,7 @@ class LiveScores(BaseModel):
     mia_provisional: bool = True
     stale: bool
     active_productions: list[ActiveProduction] = Field(default_factory=list)
+    production_changes: list[ProductionChange] = Field(default_factory=list)
 
 
 def valid_id(value):
@@ -300,6 +309,40 @@ def live_scores(settings, cache, *, moment=None, reads=None):
     return view.model_copy(update={"stale": (now - view.published_at).total_seconds() > 1200})
 
 
+def _production_changes(episodes, productions, start, end):
+    changes = []
+    for (line, machine, zone), intervals in episodes.items():
+        starts, stops = defaultdict(set), defaultdict(set)
+        for production, began, finished in intervals:
+            if start <= began <= end:
+                starts[began].add(production)
+            if finished is not None and start <= finished <= end:
+                stops[finished].add(production)
+        for at in starts.keys() & stops.keys():
+            if len(starts[at]) != 1 or len(stops[at]) != 1 or starts[at] == stops[at]:
+                continue
+            # A third production still present across the boundary makes this ambiguous.
+            if any(
+                began < at and (finished is None or finished > at)
+                for _, began, finished in intervals
+            ):
+                continue
+            before, after = (
+                productions.get(next(iter(values)), {}).get("codigo_modelo_botella")
+                for values in (stops[at], starts[at])
+            )
+            changes.append(
+                ProductionChange(
+                    line=line,
+                    machine=machine,
+                    zone=zone,
+                    at=at,
+                    kind="model" if before and after and before != after else "production",
+                )
+            )
+    return sorted(changes, key=lambda change: (change.at, change.line, change.machine, change.zone))
+
+
 def _project(
     q,
     open_hour,
@@ -314,6 +357,7 @@ def _project(
     field = ds.field
     published_at = datetime.fromisoformat(q.snapshot.manifest["created_at"])
     presence = defaultdict(set)
+    episodes = defaultdict(set)
     at = None
     if timezone is not None and archive_start is None:
         at = published_at.astimezone(timezone).replace(tzinfo=None)
@@ -321,7 +365,7 @@ def _project(
             q,
             "production_assignments",
             (field("vigente_desde") <= at)
-            & (field("vigente_hasta").is_null() | (field("vigente_hasta") > at)),
+            & (field("vigente_hasta").is_null() | (field("vigente_hasta") >= start)),
             [("vigente_desde", "<=", at), ("zona", "=", "ZC")],
             pushdown=True,
         ):
@@ -331,7 +375,11 @@ def _project(
                 and row["estado_asignacion"] == "CONFIRMED"
                 and row["id_maquina_fenix"] is not None
             ):
-                presence[row["linea"], row["id_maquina_fenix"]].add(row["id_produccion"])
+                position = row["linea"], row["id_maquina_fenix"]
+                episode = row["id_produccion"], row["vigente_desde"], row["vigente_hasta"]
+                episodes[*position, "ZC"].add(episode)
+                if episode[2] is None or episode[2] > at:
+                    presence[position].add(episode[0])
     horizon = (field("inicio") >= start) & (field("fin") <= open_hour)
     scores = _rows(
         q,
@@ -353,9 +401,13 @@ def _project(
             ("source", "=", "quality_scores"),
         ],
     )
-    active_ids = sorted({identity for values in presence.values() for identity in values})
-    window_productions = (field("fecha_inicio_zc") < open_hour) & (
-        field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > start)
+    active_ids = sorted({episode[0] for group in episodes.values() for episode in group})
+    before_window = (
+        ("fecha_inicio_zc", "<=", at) if at is not None else ("fecha_inicio_zc", "<", open_hour)
+    )
+    begins = field(before_window[0])
+    window_productions = (begins <= at if at is not None else begins < open_hour) & (
+        field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") >= start)
     )
     productions = _rows(
         q,
@@ -363,9 +415,8 @@ def _project(
         window_productions | field("id_produccion").cast("string").isin(active_ids)
         if active_ids
         else window_productions,
-        [("fecha_inicio_zc", "<", open_hour)]
-        if not active_ids
-        else [[("fecha_inicio_zc", "<", open_hour)], [("id_produccion", "in", active_ids)]],
+        [[before_window], [("id_produccion", "in", active_ids)]] if active_ids else [before_window],
+        pushdown=not active_ids,
     )
     by_id = {p["id_produccion"]: p for p in productions}
     cold = defaultdict(list)
@@ -377,9 +428,11 @@ def _project(
                 and p.get("id_maquina_fenix") is not None
                 and began is not None
                 and began <= at
-                and (ended is None or at < ended)
             ):
-                cold[p["linea"], p["id_maquina_fenix"]].append(p)
+                position = p["linea"], p["id_maquina_fenix"]
+                episodes[*position, "ZF"].add((p["id_produccion"], began, ended))
+                if ended is None or at < ended:
+                    cold[position].append(p)
     active = []
     for line, machine in sorted(presence.keys() | cold.keys()):
         identities = presence.get((line, machine), ())
@@ -487,6 +540,13 @@ def _project(
         hours=hours,
         stale=(now - published_at).total_seconds() > 1200,
         active_productions=active,
+        production_changes=(
+            _production_changes(
+                episodes, by_id, max(start, floor or start), min(at, open_hour + timedelta(hours=1))
+            )
+            if at is not None
+            else []
+        ),
     )
 
 
@@ -508,7 +568,7 @@ def detail(settings, publication, result, *, reads=None, moment=None):
 
     def load():
         score, scope = hourly_result(q, result, right, floor, left=right - timedelta(hours=7))
-        rows = result_details(q, result, reads=reads)
+        rows = result_details(q, result, score, reads=reads)
         rows["traceability"] = [
             {
                 **scope,
@@ -609,7 +669,7 @@ def ensure_hour_not_withdrawn(settings, pinned, result, *, reads=None):
         )
 
 
-def result_details(q, result, *, reads=None):
+def result_details(q, result, score, *, reads=None):
     tables = {
         name: _by_key(q, name, "id_resultado", result)
         for name in (
@@ -653,10 +713,29 @@ def result_details(q, result, *, reads=None):
                         defect_label=label or f"Defecto código {code}",
                         defect_label_confirmed=bool(label),
                     )
-    for row in tables["zc_score_details"]:
-        bases = _by_key(q, "zc_window_bases", "id_base_zc", row["basis_reference"])
-        # The persisted reference identifies one basis. Expose its counts only if it
-        # accounts for all samples scored, never substitute a partial counter total.
-        if len(bases) == 1 and bases[0]["muestras"] == row["muestras"]:
-            row.update(theoretical_count=bases[0]["teoricos"], actual_count=bases[0]["rueda"])
+    if tables["zc_score_details"]:
+        ids = sorted({row["basis_reference"] for row in tables["zc_score_details"]})
+        by_id = defaultdict(list)
+        for basis in _zc_detail_bases(q, score, ids):
+            by_id[basis["id_base_zc"]].append(basis)
+        for row in tables["zc_score_details"]:
+            bases = by_id[row["basis_reference"]]
+            # Counts are only meaningful when the referenced basis covers all samples.
+            if len(bases) == 1 and bases[0]["muestras"] == row["muestras"]:
+                row.update(theoretical_count=bases[0]["teoricos"], actual_count=bases[0]["rueda"])
     return tables
+
+
+def _zc_detail_bases(q, score, ids):
+    # zc_bases() writes the same Window as the score. The id remains the exact
+    # key; the independent window dimensions let Delta skip unrelated files.
+    dimensions = [
+        (key, "=", score[key]) for key in ("inicio", "fin", "corte", "tipo_ventana", "seleccion_id")
+    ]
+    expression = ds.field("id_base_zc").cast("string").isin(ids)
+    for key, _, value in dimensions:
+        field = ds.field(key)
+        expression = expression & (
+            (field.cast("string") if isinstance(value, str) else field) == value
+        )
+    return _rows(q, "zc_window_bases", expression, [*dimensions, ("id_base_zc", "in", ids)])

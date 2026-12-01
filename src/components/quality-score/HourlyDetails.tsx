@@ -10,12 +10,21 @@ const value = (row: Row, key: string, unit = "") =>
   typeof row[key] === "number" ? number.format(row[key]) + unit : "—";
 const count = (row: Row, key: string) =>
   typeof row[key] === "number" ? integer.format(row[key]) : "—";
-const label = (row: Row, fallback: string) => {
-  const code = row.defect_code ?? row[fallback];
-  if (code == null) return "—";
-  return typeof row.defect_label === "string" && row.defect_label_confirmed
-    ? `${row.defect_label} · código ${code}`
-    : `Defecto código ${code} · nombre no acreditado`;
+const defectCode = (row: Row, fallback: string) =>
+  String(row.defect_code ?? row[fallback] ?? "—");
+const defectName = (row: Row, fallback: string) => {
+  const code = defectCode(row, fallback);
+  if (code === "—") return "—";
+  if (typeof row.defect_label !== "string" || !row.defect_label_confirmed)
+    return "Nombre no acreditado";
+  const label = row.defect_label.trim();
+  if (!/^\d+$/.test(code)) return label;
+  return (
+    label
+      .replace(new RegExp(`^0*${code}\\s*[-–·:|]\\s*`), "")
+      .replace(new RegExp(`\\s*[-–·:|]\\s*código\\s+${code}$`, "i"), "")
+      .trim() || "Nombre no acreditado"
+  );
 };
 
 const aql = ["Critico", "Grave", "Mayor", "Menor", "Leve"];
@@ -30,7 +39,8 @@ const groups: {
     label: "MIA",
     components: ["MIA"],
     columns: [
-      ["Defecto", (r) => label(r, "codigo_defecto")],
+      ["Defecto", (r) => defectName(r, "codigo_defecto")],
+      ["Código", (r) => defectCode(r, "codigo_defecto")],
       ["Rechazos", (r) => count(r, "rechazos")],
       ["Actual (%)", (r) => value(r, "current_percent")],
       ["Histórico (%)", (r) => value(r, "historical_mean_percent")],
@@ -43,7 +53,8 @@ const groups: {
     components: aql,
     columns: [
       ["Categoría", (r) => String(r.categoria ?? "—")],
-      ["Defecto principal", (r) => label(r, "top_defect_code")],
+      ["Defecto principal", (r) => defectName(r, "top_defect_code")],
+      ["Código", (r) => defectCode(r, "top_defect_code")],
       ["Afectados (min·cavidad)", (r) => value(r, "affected_cavity_minutes")],
       ["Capacidad (min·cavidad)", (r) => value(r, "total_cavity_minutes")],
       ["Afectado (%)", (r) => value(r, "exposure_percent")],
@@ -110,7 +121,6 @@ export function HourlyDetails({
   const [shown, setShown] = useState<{
     key: string;
     row: LiveResult;
-    publication: string;
     data: Payload;
   }>();
   const [failedKey, setFailedKey] = useState<string>();
@@ -139,7 +149,7 @@ export function HourlyDetails({
       (data) => {
         if (!active) return;
         setCorrected(Boolean(shown));
-        setShown({ key, row, publication, data });
+        setShown({ key, row, data });
         setFailedKey(undefined);
         setRejectedKey(undefined);
       },
@@ -271,18 +281,6 @@ export function HourlyDetails({
             </details>
           );
         })}
-        <details className="border-t pt-2">
-          <summary className="cursor-pointer font-medium">
-            Información técnica avanzada
-          </summary>
-          <pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">
-            {JSON.stringify(
-              { publication: shown.publication, ...shown.data },
-              null,
-              2,
-            )}
-          </pre>
-        </details>
       </div>
     </div>
   );

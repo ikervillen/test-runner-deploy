@@ -6,11 +6,14 @@ import { HourlyDetails } from "./HourlyDetails";
 import { forgetViews, loadView, saveView } from "./lastValid";
 import {
   chartAxis,
+  chartAxisWidth,
   chartBottom,
   chartCeiling,
   chartGrid,
   chartHeight,
   chartInk,
+  chartLabelSize,
+  chartLabelWeight,
   chartTicks,
   chartTop,
   chartTrace,
@@ -106,7 +109,7 @@ function HourlyTrend({
   onSelect: (row: LiveResult) => void;
 }) {
   const { ref, width } = useChartWidth(280);
-  const left = 1;
+  const left = 32;
   const right = width - 10;
   const top = chartTop;
   const bottom = chartBottom;
@@ -149,27 +152,39 @@ function HourlyTrend({
         />
       ))}
       {chartTicks(ceiling).map((value) => (
-        <line
-          key={value}
-          x1={left}
-          x2={right}
-          y1={y(value)}
-          y2={y(value)}
-          stroke={chartGrid}
-        />
+        <g key={value}>
+          <line
+            x1={left}
+            x2={right}
+            y1={y(value)}
+            y2={y(value)}
+            stroke={chartGrid}
+          />
+          <text
+            x={left - 5}
+            y={y(value) + 4}
+            textAnchor="end"
+            fill={chartInk}
+            fontSize={chartLabelSize}
+            fontWeight={chartLabelWeight}
+          >
+            {number.format(value)}
+          </text>
+        </g>
       ))}
       <path
         d={`M${left},${top}V${bottom}H${right}V${top}`}
         fill="none"
         stroke={chartAxis}
+        strokeWidth={chartAxisWidth}
       />
       <text
         x={right}
         y={top - 10}
         textAnchor="end"
         fill={chartTrace}
-        fontSize="12"
-        fontWeight="600"
+        fontSize={chartLabelSize}
+        fontWeight={chartLabelWeight}
       >
         Actual
       </text>
@@ -181,7 +196,8 @@ function HourlyTrend({
               y={bottom + 21}
               textAnchor="middle"
               fill={chartInk}
-              fontSize="12"
+              fontSize={chartLabelSize}
+              fontWeight={chartLabelWeight}
             >
               {stamp(hour.end)}
             </text>
@@ -252,7 +268,8 @@ const accessDenied = (error: unknown) =>
   (error.status === 401 || error.status === 403);
 
 export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
-  const [savedArchive] = useState(() => loadView<LiveArchive>("archive"));
+  const archiveKey = historyOnly ? "archive" : "archive-trend";
+  const [savedArchive] = useState(() => loadView<LiveArchive>(archiveKey));
   const [archive, setArchive] = useState<LiveArchive | null>(
     savedArchive?.payload ?? null,
   );
@@ -265,10 +282,14 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
     let timer: ReturnType<typeof setTimeout>;
     async function refreshArchive() {
       try {
-        const data = await api.getLiveArchive(before, controller.signal);
+        const data = await api.getLiveArchive(
+          before,
+          controller.signal,
+          historyOnly ? undefined : 21,
+        );
         if (!controller.signal.aborted) {
           const stamp = Date.now();
-          if (!before) saveView("archive", data, stamp);
+          if (!before) saveView(archiveKey, data, stamp);
           setArchive(data);
           setArchiveAt(stamp);
           setArchiveCached(false);
@@ -293,7 +314,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [before, historyOnly]);
+  }, [archiveKey, before, historyOnly]);
   const [savedLive] = useState(() =>
     historyOnly ? null : loadView<LiveScores>("live"),
   );
@@ -303,11 +324,11 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
   const [viewAt, setViewAt] = useState(savedLive?.receivedAt);
   const [viewCached, setViewCached] = useState(Boolean(savedLive));
   const [error, setError] = useState(false);
-  const [chosen, setChosen] = useState<{
-    row: LiveResult;
-    hour: string;
-    component?: string;
-  } | null>(null);
+  const [chosenByPosition, setChosenByPosition] = useState<
+    Partial<
+      Record<string, { row: LiveResult; hour: string; component?: string }>
+    >
+  >({});
   useEffect(() => {
     if (historyOnly) return;
     const controller = new AbortController();
@@ -342,18 +363,6 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       clearTimeout(timer);
     };
   }, [historyOnly]);
-  const chosenHour = view?.hours.find((hour) => hour.start === chosen?.hour);
-  const currentRow = chosenHour?.results.find(
-    (row) =>
-      row.line === chosen?.row.line &&
-      row.machine === chosen.row.machine &&
-      row.production === chosen.row.production,
-  );
-  const unavailable = !chosenHour
-    ? "Este cierre ha salido de la ventana Live."
-    : !currentRow?.result_id
-      ? "Este resultado ha sido retirado o está pendiente de acreditación en Gold."
-      : undefined;
   const maximum = Math.max(
     0,
     ...(view?.hours.flatMap((hour) =>
@@ -448,6 +457,33 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       {view &&
         !historyOnly &&
         positions.map(([line, machine, label]) => {
+          const position = `${line}:${machine}`;
+          const chosen = chosenByPosition[position];
+          const chosenHour = view.hours.find(
+            (hour) => hour.start === chosen?.hour,
+          );
+          const currentRow = chosenHour?.results.find(
+            (row) =>
+              row.line === line &&
+              row.machine === machine &&
+              row.production === chosen?.row.production,
+          );
+          const unavailable = !chosenHour
+            ? "Este cierre ha salido de la ventana Live."
+            : !currentRow?.result_id
+              ? "Este resultado ha sido retirado o está pendiente de acreditación en Gold."
+              : undefined;
+          const changes = (view.production_changes ?? []).filter(
+            (change) =>
+              change.line === line &&
+              change.machine === machine &&
+              view.hours.some(
+                (hour) => change.at >= hour.start && change.at < hour.end,
+              ),
+          );
+          const latestChange = changes[changes.length - 1];
+          const changeLabel = (change: (typeof changes)[number]) =>
+            `(cambio ${change.kind === "model" ? "modelo" : "producción"} ${stamp(change.at)})`;
           const active = view.active_productions?.find(
             (item) => item.line === line && item.machine === machine,
           );
@@ -484,7 +520,10 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
           const select = (row: LiveResult, component?: string) => {
             const hour = view.hours.find((hour) => hour.results.includes(row));
             if (row.result_id && hour)
-              setChosen({ row, hour: hour.start, component });
+              setChosenByPosition((previous) => ({
+                ...previous,
+                [position]: { row, hour: hour.start, component },
+              }));
           };
           return (
             <section
@@ -503,6 +542,18 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                   >
                     {modelLabel}
                   </span>
+                  {latestChange && (
+                    <span
+                      className="shrink-0 text-xs font-semibold text-[#6b4d00]"
+                      title={changes
+                        .map(
+                          (change) => `${change.zone} ${changeLabel(change)}`,
+                        )
+                        .join(" · ")}
+                    >
+                      {changeLabel(latestChange)}
+                    </span>
+                  )}
                   <span className="sr-only">Máquina {machine}</span>
                 </h2>
                 <p
@@ -583,11 +634,24 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     <tbody>
                       {view.hours.map((hour, i) => {
                         const entries = rows[i];
+                        const handovers = changes.filter(
+                          (change) =>
+                            change.at >= hour.start && change.at < hour.end,
+                        );
+                        const changeTitle = handovers
+                          .map(
+                            (change) => `${change.zone} ${changeLabel(change)}`,
+                          )
+                          .join(" · ");
+                        const changeClass = handovers.length
+                          ? "bg-[#fff4cb]"
+                          : "";
                         if (!entries.length)
                           return (
                             <tr
                               key={hour.start}
-                              className={`h-[26px] border-t border-[#dce4e0] ${hour.state === "open" ? "bg-[#eaf2f6]" : ""}`}
+                              className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (hour.state === "open" ? "bg-[#eaf2f6]" : "")}`}
+                              title={changeTitle || undefined}
                             >
                               <th
                                 scope="row"
@@ -622,7 +686,8 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                             return (
                               <tr
                                 key={row.production + row.start}
-                                className={`h-[26px] border-t border-[#dce4e0] ${selected ? "bg-[#eaf2ef]" : ""}`}
+                                className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (selected ? "bg-[#eaf2ef]" : "")}`}
+                                title={changeTitle || undefined}
                               >
                                 <th
                                   scope="row"
@@ -630,6 +695,12 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                                   title={closureDescription(row)}
                                 >
                                   {stamp(hour.end)}
+                                  {changeTitle && (
+                                    <span className="sr-only">
+                                      {" "}
+                                      · {changeTitle}
+                                    </span>
+                                  )}
                                   {state && (
                                     <span className="block text-[11px] leading-tight text-[#53645d]">
                                       {state}
@@ -694,11 +765,19 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                   </table>
                 </div>
               </div>
-              {chosen?.row.line === line && chosen.row.machine === machine && (
+              {chosen && (
                 <section className="rounded-lg border bg-white p-4">
                   <div className="flex justify-between">
                     <h2 className="font-semibold">{chosen.row.production}</h2>
-                    <button type="button" onClick={() => setChosen(null)}>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChosenByPosition((previous) => ({
+                          ...previous,
+                          [position]: undefined,
+                        }))
+                      }
+                    >
                       Cerrar detalle
                     </button>
                   </div>

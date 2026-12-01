@@ -3,11 +3,14 @@ import type { LiveArchive, LiveResult } from "@/services/api";
 import { HourlyDetails } from "./HourlyDetails";
 import {
   chartAxis,
+  chartAxisWidth,
   chartBottom,
   chartCeiling,
   chartGrid,
   chartHeight,
   chartInk,
+  chartLabelSize,
+  chartLabelWeight,
   chartTicks,
   chartTop,
   chartTrace,
@@ -154,8 +157,9 @@ export function ArchivePosition({
                   x={left - 9}
                   y={y(tick) + 4}
                   textAnchor="end"
-                  fill="#53645d"
-                  fontSize="10"
+                  fill={chartInk}
+                  fontSize={chartLabelSize}
+                  fontWeight={chartLabelWeight}
                 >
                   {number.format(tick)}
                 </text>
@@ -165,6 +169,7 @@ export function ArchivePosition({
               d={`M${left},${top}V${bottom}H${right}`}
               fill="none"
               stroke={chartAxis}
+              strokeWidth={chartAxisWidth}
             />
             {days.map((day, i) => {
               const indexes = points.flatMap((point, index) =>
@@ -186,18 +191,24 @@ export function ArchivePosition({
                       strokeDasharray="3 6"
                     />
                   )}
-                  <text
-                    x={Math.max(
-                      left + 17,
-                      Math.min(right - 18, (x(start) + x(end)) / 2),
-                    )}
-                    y={bottom + 39}
-                    textAnchor="middle"
-                    fill={chartInk}
-                    fontSize="12"
-                  >
-                    {shiftLabel(day)}
-                  </text>
+                  {(i === 0 ||
+                    i === days.length - 1 ||
+                    (right - left) / days.length >= 39 ||
+                    i % 2 === 0) && (
+                    <text
+                      x={Math.max(
+                        left + 17,
+                        Math.min(right - 18, (x(start) + x(end)) / 2),
+                      )}
+                      y={bottom + 39}
+                      textAnchor="middle"
+                      fill={chartInk}
+                      fontSize={chartLabelSize}
+                      fontWeight={chartLabelWeight}
+                    >
+                      {shiftLabel(day)}
+                    </text>
+                  )}
                 </g>
               );
             })}
@@ -232,15 +243,19 @@ export function ArchivePosition({
                       </title>
                     </circle>
                   )}
-                  <text
-                    x={x(i)}
-                    y={bottom + 19}
-                    textAnchor="middle"
-                    fill="#53645d"
-                    fontSize="11"
-                  >
-                    {point.name[0]}
-                  </text>
+                  {(points.length < 2 ||
+                    (right - left) / points.length >= 13) && (
+                    <text
+                      x={x(i)}
+                      y={bottom + 19}
+                      textAnchor="middle"
+                      fill={chartInk}
+                      fontSize={chartLabelSize}
+                      fontWeight={chartLabelWeight}
+                    >
+                      {point.name[0]}
+                    </text>
+                  )}
                 </g>
               );
             })}

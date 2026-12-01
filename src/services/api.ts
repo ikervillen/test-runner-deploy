@@ -73,6 +73,13 @@ export type LiveScores = {
     zf_model?: string | null;
     zf_ambiguous?: boolean;
   }[];
+  production_changes?: {
+    line: string;
+    machine: number;
+    zone: "ZC" | "ZF";
+    at: string;
+    kind: "model" | "production";
+  }[];
   hours: { start: string; end: string; state: string; results: LiveResult[] }[];
 };
 
@@ -94,11 +101,15 @@ export type LiveArchive = {
 };
 
 export const api = {
-  getLiveArchive: (before: string | null, signal: AbortSignal) =>
-    request<LiveArchive>(
-      `/api/live/archive${before ? `?before=${encodeURIComponent(before)}` : ""}`,
+  getLiveArchive: (before: string | null, signal: AbortSignal, shifts?: 21) => {
+    const params = new URLSearchParams();
+    if (before) params.set("before", before);
+    if (shifts) params.set("shifts", String(shifts));
+    return request<LiveArchive>(
+      `/api/live/archive${params.size ? `?${params}` : ""}`,
       { signal },
-    ),
+    );
+  },
   getArchiveDetail: (publication: string, result: string) =>
     request<Record<string, unknown>>(
       `/api/live/archive/${encodeURIComponent(publication)}/${encodeURIComponent(result)}`,

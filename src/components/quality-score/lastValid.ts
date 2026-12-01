@@ -1,6 +1,8 @@
 export const MAX_VIEW_AGE = 30 * 60_000;
 const MAX_CHARS = 128 * 1024;
-type Key = "live" | "archive";
+type Key = "live" | "archive" | "archive-trend";
+const maxChars = (kind: Key) =>
+  kind === "archive-trend" ? 768 * 1024 : MAX_CHARS;
 
 export type SavedView<T> = { payload: T; receivedAt: number };
 
@@ -8,7 +10,7 @@ const keyFor = (kind: Key) => `fenix:last-view:v1:${kind}`;
 
 export function forgetViews() {
   try {
-    for (const kind of ["live", "archive"] as const) {
+    for (const kind of ["live", "archive", "archive-trend"] as const) {
       sessionStorage.removeItem(keyFor(kind));
     }
   } catch {
@@ -19,7 +21,7 @@ export function forgetViews() {
 export function loadView<T>(kind: Key): SavedView<T> | null {
   try {
     const raw = sessionStorage.getItem(keyFor(kind));
-    if (!raw || raw.length > MAX_CHARS) return null;
+    if (!raw || raw.length > maxChars(kind)) return null;
     const saved = JSON.parse(raw) as SavedView<T>;
     const timestamp = saved.receivedAt;
     const age = Date.now() - timestamp;
@@ -40,7 +42,7 @@ export function saveView<T>(kind: Key, payload: T, receivedAt: number) {
   try {
     const raw = JSON.stringify({ payload, receivedAt });
     // Do not retain the previous snapshot when the new authoritative one is too large.
-    if (raw.length > MAX_CHARS) sessionStorage.removeItem(keyFor(kind));
+    if (raw.length > maxChars(kind)) sessionStorage.removeItem(keyFor(kind));
     else sessionStorage.setItem(keyFor(kind), raw);
   } catch {
     try {

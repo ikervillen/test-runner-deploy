@@ -829,3 +829,32 @@ def inventory_with_lease(root, publication_id):
     finally:
         for path in readers.glob("*.json"):
             path.unlink()
+
+
+def test_compact_trend_only_reads_parquet_in_the_requested_shift_page(tmp_path, monkeypatch):
+    from app.gold import live_retention
+
+    root = tmp_path / "gold"
+    early, week, recent = AFTER, AFTER + timedelta(days=5), AFTER + timedelta(days=9)
+    scores = [
+        _score(key, stamp, 1.0, stamp)
+        for key, stamp in [("early", early), ("week", week), ("recent", recent)]
+    ]
+    _publish(root, "pub-1", scores, [], 1)
+    assert migrate(root)["status"] == "COMPLETE"
+    opened = []
+    read = live_retention.pq.read_table
+
+    def track(path, **kwargs):
+        opened.append(path.parent.name)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(live_retention.pq, "read_table", track)
+    end = recent + timedelta(hours=1)
+    trend = live_retention.compact_page(root, T0, end, end, require_ready=False, shift_count=21)
+    assert len(trend["shifts"]) == 21
+    assert opened == [week.date().isoformat(), recent.date().isoformat()]
+    opened.clear()
+    page = live_retention.compact_page(root, T0, end, end, require_ready=False)
+    assert len(page["shifts"]) == 6 and page["next_before"] > trend["next_before"]
+    assert opened == [recent.date().isoformat()]
