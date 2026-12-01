@@ -21,7 +21,7 @@ const defectName = (row: Row, fallback: string) => {
   if (!/^\d+$/.test(code)) return label;
   return (
     label
-      .replace(new RegExp(`^${code}\\s*[-–·:|]\\s*`), "")
+      .replace(new RegExp(`^0*${code}\\s*[-–·:|]\\s*`), "")
       .replace(new RegExp(`\\s*[-–·:|]\\s*código\\s+${code}$`, "i"), "")
       .trim() || "Nombre no acreditado"
   );

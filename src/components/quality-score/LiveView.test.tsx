@@ -520,90 +520,93 @@ it("keeps the selected detail and disclosure while polling, ignores obsolete rep
   ).toBeInTheDocument();
 });
 
-it("keeps details independently for both machines and sends one request per revision", async () => {
-  vi.useFakeTimers();
-  const a: LiveResult = {
-    production: "production-A",
-    line: "AV31",
-    machine: 7,
-    start: "2026-11-24T08:00:00",
-    cutoff: "2026-11-24T09:00:00",
-    state: "complete",
-    reason: null,
-    result_id: "result-A",
-    detail_revision: "rev-A",
-    total_penalty: 30,
-    normalized_score: 3,
-    classification: "good",
-    contributions: { Mayor: 30, MIA: 0 },
-  };
-  const b: LiveResult = {
-    ...a,
-    production: "production-B",
-    machine: 8,
-    result_id: "result-B",
-    detail_revision: "rev-B",
-    total_penalty: 18,
-  };
-  const live = {
-    publication_id: "first",
-    published_at: "2026-11-24T09:00:00Z",
-    stale: false,
-    mia_provisional: false,
-    hours: [
-      { start: a.start, end: a.cutoff!, state: "closed", results: [a, b] },
-    ],
-  };
-  const archive = vi
-    .spyOn(api, "getLiveArchive")
-    .mockRejectedValue(new Error("offline"));
-  vi.spyOn(api, "getLiveScores")
-    .mockResolvedValueOnce(live)
-    .mockResolvedValue({ ...live, publication_id: "refresh" });
-  const detail = vi
-    .spyOn(api, "getLiveDetail")
-    .mockImplementation(async (_, id) => ({
-      mia_score_details: [
-        {
-          defect_code: 11,
-          defect_label: id === "result-A" ? "MIA A" : "MIA B",
-          defect_label_confirmed: true,
-        },
+it.each(["220 - Claro", "0220:Claro"])(
+  "keeps independent details with AQL label %s",
+  async (defectLabel) => {
+    vi.useFakeTimers();
+    const a: LiveResult = {
+      production: "production-A",
+      line: "AV31",
+      machine: 7,
+      start: "2026-11-24T08:00:00",
+      cutoff: "2026-11-24T09:00:00",
+      state: "complete",
+      reason: null,
+      result_id: "result-A",
+      detail_revision: "rev-A",
+      total_penalty: 30,
+      normalized_score: 3,
+      classification: "good",
+      contributions: { Mayor: 30, MIA: 0 },
+    };
+    const b: LiveResult = {
+      ...a,
+      production: "production-B",
+      machine: 8,
+      result_id: "result-B",
+      detail_revision: "rev-B",
+      total_penalty: 18,
+    };
+    const live = {
+      publication_id: "first",
+      published_at: "2026-11-24T09:00:00Z",
+      stale: false,
+      mia_provisional: false,
+      hours: [
+        { start: a.start, end: a.cutoff!, state: "closed", results: [a, b] },
       ],
-      aql_score_details: [
-        {
-          categoria: "Mayor",
-          defect_code: 220,
-          defect_label: "220 - Claro",
-          defect_label_confirmed: true,
-        },
-      ],
-    }));
-  await act(async () => {
-    render(<LiveView />);
-  });
-  expect(archive).toHaveBeenCalledWith(null, expect.any(AbortSignal), 21);
-  const positionA = within(screen.getByRole("region", { name: "AV31A" }));
-  const positionB = within(screen.getByRole("region", { name: "AV31B" }));
-  await act(async () => {
-    fireEvent.click(positionA.getByRole("button", { name: /Detalle May/ }));
-    fireEvent.click(positionB.getByRole("button", { name: /Detalle MIA/ }));
-  });
-  const aql = within(positionA.getByRole("table", { name: "Detalle AQL" }));
-  expect(aql.getByRole("cell", { name: "Claro" })).toBeInTheDocument();
-  expect(aql.getByRole("cell", { name: "220" })).toBeInTheDocument();
-  const mia = within(positionB.getByRole("table", { name: "Detalle MIA" }));
-  expect(mia.getByRole("cell", { name: "MIA B" })).toBeInTheDocument();
-  expect(mia.getByRole("cell", { name: "11" })).toBeInTheDocument();
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(30_000);
-  });
-  expect(detail).toHaveBeenCalledTimes(2);
-  fireEvent.click(positionA.getByRole("button", { name: "Cerrar detalle" }));
-  expect(
-    positionB.getByRole("button", { name: "Cerrar detalle" }),
-  ).toBeInTheDocument();
-});
+    };
+    const archive = vi
+      .spyOn(api, "getLiveArchive")
+      .mockRejectedValue(new Error("offline"));
+    vi.spyOn(api, "getLiveScores")
+      .mockResolvedValueOnce(live)
+      .mockResolvedValue({ ...live, publication_id: "refresh" });
+    const detail = vi
+      .spyOn(api, "getLiveDetail")
+      .mockImplementation(async (_, id) => ({
+        mia_score_details: [
+          {
+            defect_code: 11,
+            defect_label: id === "result-A" ? "MIA A" : "MIA B",
+            defect_label_confirmed: true,
+          },
+        ],
+        aql_score_details: [
+          {
+            categoria: "Mayor",
+            defect_code: 220,
+            defect_label: defectLabel,
+            defect_label_confirmed: true,
+          },
+        ],
+      }));
+    await act(async () => {
+      render(<LiveView />);
+    });
+    expect(archive).toHaveBeenCalledWith(null, expect.any(AbortSignal), 21);
+    const positionA = within(screen.getByRole("region", { name: "AV31A" }));
+    const positionB = within(screen.getByRole("region", { name: "AV31B" }));
+    await act(async () => {
+      fireEvent.click(positionA.getByRole("button", { name: /Detalle May/ }));
+      fireEvent.click(positionB.getByRole("button", { name: /Detalle MIA/ }));
+    });
+    const aql = within(positionA.getByRole("table", { name: "Detalle AQL" }));
+    expect(aql.getByRole("cell", { name: "Claro" })).toBeInTheDocument();
+    expect(aql.getByRole("cell", { name: "220" })).toBeInTheDocument();
+    const mia = within(positionB.getByRole("table", { name: "Detalle MIA" }));
+    expect(mia.getByRole("cell", { name: "MIA B" })).toBeInTheDocument();
+    expect(mia.getByRole("cell", { name: "11" })).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(detail).toHaveBeenCalledTimes(2);
+    fireEvent.click(positionA.getByRole("button", { name: "Cerrar detalle" }));
+    expect(
+      positionB.getByRole("button", { name: "Cerrar detalle" }),
+    ).toBeInTheDocument();
+  },
+);
 
 it("marks actual ZC and ZF hours without scores and hides a change outside Live", async () => {
   const live = {
