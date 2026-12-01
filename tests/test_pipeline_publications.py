@@ -31,12 +31,19 @@ def test_immutable_publication_can_replay_a_processing_window(tmp_path):
     assert path.read_bytes() == original
 
 
-def test_ar_status_keeps_document_identity_and_accredits_the_same_delta_across_windows(
-    config, pipeline_config
+@pytest.mark.parametrize(
+    ("family", "initial", "conflict"),
+    [
+        ("SIP_DEFECTO", "1;400;Columpio;Columpio;0;", "1;400;Revision;Columpio;0;"),
+        ("SIP_DEFECTO_STATUS", "21;1;Tiempo Real;1;TR;2;1;", "21;1;Revision;1;TR;2;1;"),
+        ("SIP_DEFECTO_AR", "1;1;INSPECTION ZF;1;", "1;1;Revision ZF;1;"),
+    ],
+)
+def test_ar_dictionaries_keep_document_identity_and_accredit_the_same_delta_across_windows(
+    config, pipeline_config, family, initial, conflict
 ):
-    family = "SIP_DEFECTO_STATUS"
     path = config.sources[0][1] / f"{family}.csv"
-    path.write_text("21;1;Tiempo Real;1;TR;2;1;\n")
+    path.write_text(initial + "\n")
     worker = PipelineWorker(pipeline_config, "live", config)
     worker.prepare()
     with closing(
@@ -44,32 +51,34 @@ def test_ar_status_keeps_document_identity_and_accredits_the_same_delta_across_w
     ) as intake:
         worker.cycle(intake, phases=((family,),))
         first = SilverSnapshot.open(worker.storage)
-        bounds = ("2026-11-18T13:40:00", "2026-11-18T13:50:00")
-        second = publish_family(
-            replace(worker.source, processing_window=bounds),
-            worker.storage,
-            lane="live",
-            identity=worker.identity,
-            family=family,
-        )
-        latest = SilverSnapshot.open(worker.storage)
         first_control = first.control(family)
-        current_control = latest.control(family)
-        assert current_control["processing_window"] == list(bounds)
-        assert first_control["processing_window"] != current_control["processing_window"]
-        assert {k: v for k, v in first_control.items() if k != "processing_window"} == {
-            k: v for k, v in current_control.items() if k != "processing_window"
-        }
-        assert (
-            first.manifest["tables"][family]["version"] == second["tables"][family]["version"] == 0
-        )
-        assert first.manifest["publication_id"] != second["publication_id"]
-        assert ar_document_pin(first.manifest) != ar_document_pin(second)
-        assert ar_silver_pin(first.manifest) == ar_silver_pin(second)
+        start = datetime(2026, 11, 18, 13, 40)
+        previous = first.manifest
+        for offset in range(5):
+            window = start + timedelta(minutes=10 * offset)
+            bounds = (window.isoformat(), (window + timedelta(minutes=10)).isoformat())
+            current = publish_family(
+                replace(worker.source, processing_window=bounds),
+                worker.storage,
+                lane="live",
+                identity=worker.identity,
+                family=family,
+            )
+            latest = SilverSnapshot.open(worker.storage)
+            current_control = latest.control(family)
+            assert current_control["processing_window"] == list(bounds)
+            assert {k: v for k, v in first_control.items() if k != "processing_window"} == {
+                k: v for k, v in current_control.items() if k != "processing_window"
+            }
+            assert current["tables"][family]["version"] == 0
+            assert current["publication_id"] != previous["publication_id"]
+            assert ar_document_pin(current) != ar_document_pin(previous)
+            assert ar_silver_pin(current) == ar_silver_pin(first.manifest)
+            previous = current
         worker.ar_discovery = (datetime.now(UTC).isoformat(), set())
         worker.ar_result = ar_document_pin(first.manifest), ar_silver_pin(first.manifest), set()
         worker.publish_ar_intake(intake)
-        path.write_text("21;1;Revision discutida;1;TR;2;1;\n")
+        path.write_text(conflict + "\n")
         worker.cycle(intake, phases=((family,),))
         reviewed = SilverSnapshot.open(worker.storage)
         assert reviewed.control(family)["cases"]
@@ -79,7 +88,7 @@ def test_ar_status_keeps_document_identity_and_accredits_the_same_delta_across_w
 
     status = json.loads((worker.storage.exchange / "ar-intake.json").read_text())
     assert status["pin"] == ar_document_pin(first.manifest)
-    assert status["semantic_pin"] == ar_silver_pin(second)
+    assert status["semantic_pin"] == ar_silver_pin(current)
     assert ar_silver_pin(reviewed.manifest) != status["semantic_pin"]
 
 

@@ -26,7 +26,7 @@ def ar_reference_controls(manifest, *, documentary=False):
         ref = controls.get(family, {})
         result[family] = (
             ref.get("ar_semantic_hash", ref.get("hash"))
-            if family == "SIP_DEFECTO_STATUS" and not documentary
+            if family in CODE_FIELDS and not documentary
             else ref.get("hash")
         )
     return result
