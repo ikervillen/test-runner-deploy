@@ -36,6 +36,12 @@ def shift_start(stamp):
     )
 
 
+def shift_page_bounds(floor, end, shift_count=PAGE_SHIFTS):
+    last = shift_start(end - timedelta(microseconds=1))
+    first = max(shift_start(floor), last - timedelta(hours=SHIFT_HOURS * (shift_count - 1)))
+    return first, last
+
+
 def eligible_cutoff(settings, now):
     return (
         (now - ARCHIVE_AGE)
@@ -44,7 +50,16 @@ def eligible_cutoff(settings, now):
     )
 
 
-def archive(settings, cache, before=None, *, moment=None, publication_id=None, reads=None):
+def archive(
+    settings,
+    cache,
+    before=None,
+    *,
+    moment=None,
+    publication_id=None,
+    reads=None,
+    shift_count=PAGE_SHIFTS,
+):
     now = moment or datetime.now(UTC)
     floor = live_epoch()
     if floor is None:
@@ -52,12 +67,8 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None, r
             "LIVE_ARCHIVE_UNAVAILABLE", "T0 de Live no disponible.", status_code=503
         )
     cutoff = eligible_cutoff(settings, now)
-    end = min(cutoff, before) if before else cutoff
     from .live_retention import compact_page
 
-    compact = compact_page(Path(settings.resolved_gold_root), floor, end, cutoff)
-    if compact is not None and publication_id in {None, compact["publication"]}:
-        return compact
     if before is not None and (before.tzinfo is not None or before != shift_start(before)):
         raise ApplicationError(
             "INVALID_ARCHIVE_CURSOR", "Seleccione un inicio de turno.", status_code=422
@@ -66,6 +77,12 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None, r
         raise ApplicationError(
             "INVALID_ARCHIVE_PUBLICATION", "Publicación inválida.", status_code=422
         )
+    end = min(cutoff, before) if before else cutoff
+    compact = compact_page(
+        Path(settings.resolved_gold_root), floor, end, cutoff, shift_count=shift_count
+    )
+    if compact is not None and publication_id in {None, compact["publication"]}:
+        return compact
     latest = query_live(settings, reads=reads)
     q = (
         query_live(settings, publication_id, reads=reads)
@@ -85,8 +102,7 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None, r
                 next_before=None,
             )
         span = timedelta(hours=SHIFT_HOURS)
-        last = shift_start(end - timedelta(microseconds=1))
-        first = max(shift_start(floor), last - (PAGE_SHIFTS - 1) * span)
+        first, last = shift_page_bounds(floor, end, shift_count)
         withdrawals = (
             _rows(
                 latest,
@@ -99,7 +115,14 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None, r
             if q is not latest
             else None
         )
-        projected = _project(q, end, now, archive_start=first, withdrawals=withdrawals)
+        projected = _project(
+            q,
+            end,
+            now,
+            archive_start=first,
+            withdrawals=withdrawals,
+            include_contributions=shift_count == PAGE_SHIFTS,
+        )
         by_start = {hour.start: hour for hour in projected.hours}
         shifts = []
         start = first
@@ -131,7 +154,15 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None, r
         )
 
     return cache.get_or_compute(
-        ("archive", q.snapshot.publication_id, latest.snapshot.publication_id, end, cutoff, floor),
+        (
+            "archive",
+            q.snapshot.publication_id,
+            latest.snapshot.publication_id,
+            end,
+            cutoff,
+            floor,
+            shift_count,
+        ),
         page,
     )[0]
 
@@ -194,7 +225,7 @@ def _archive_detail(q, result, floor, cutoff, *, reads=None):
         and digest([configuration.get("score"), configuration.get("catalogs")]) != config
     ):
         configuration = None
-    details = result_details(q, result, reads=reads)
+    details = result_details(q, result, score, reads=reads)
     return presented_detail(
         q.snapshot.publication_id, score, scope, references, details, configuration
     )

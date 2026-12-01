@@ -378,7 +378,7 @@ def test_hourly_defect_labels_follow_the_pinned_namespace():
         max_rows=100,
         record_scan=lambda _: None,
     )
-    detail = result_details(q, "result")
+    detail = result_details(q, "result", {})
     mia, conflict = detail["mia_score_details"]
     ar, empty = detail["aql_score_details"]
     assert (mia["defect_code"], mia["defect_namespace"], mia["defect_label"]) == (
@@ -545,3 +545,192 @@ def test_archive_uses_existing_delta_pins_preserves_t0_and_applies_exact_age(
     assert (
         archived_result(settings, visible["publication"], row["result_id"], moment=moment) == result
     )
+
+
+def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, monkeypatch):
+    import json
+    from datetime import UTC, timedelta
+    from os import environ
+    from time import perf_counter
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from deltalake import CommitProperties, DeltaTable
+    from deltalake.transaction import AddAction
+
+    from app.gold import live_view
+    from app.gold.common import digest
+    from app.gold.publications import Snapshot, promote_cas, reference
+    from app.gold.schemas import SCHEMAS
+    from app.infrastructure.cache import LruCache
+
+    client, root = gold_api
+    settings = client.app.state.settings
+    moment = CUTOFF.replace(tzinfo=UTC) + timedelta(minutes=5)
+    live = live_view.live_scores(settings, LruCache(1), moment=moment)
+    result = next(row for hour in live.hours for row in hour.results if "ZC" in row.contributions)
+    assert result.result_id
+    snap = Snapshot.open(root, scoped=True)
+    ref = snap.ref("zc_window_bases")
+    location = root / ref["uri"]
+    delta = DeltaTable(location)
+    original_basis = snap.rows("zc_window_bases")[0]
+    actions = []
+    count = int(environ.get("FENIX_ZC_BENCH_FILES", "24"))
+    for i in range(count):
+        hour = original_basis["inicio"] - timedelta(days=8, hours=i)
+        times = {
+            "inicio": hour,
+            "fin": hour + timedelta(hours=1),
+            "corte": hour + timedelta(hours=1),
+        }
+        first, last = "0" + f"{i:063x}", "f" + f"{i:063x}"
+        path = location / f"historical-{i:04}.parquet"
+        pq.write_table(
+            pa.Table.from_pylist(
+                [dict(original_basis, **times, id_base_zc=identity) for identity in (first, last)],
+                schema=SCHEMAS["zc_window_bases"],
+            ),
+            path,
+        )
+        stats = {
+            "numRecords": 2,
+            "minValues": {"id_base_zc": first},
+            "maxValues": {"id_base_zc": last},
+            "nullCount": {},
+        }
+        for key, stamp in times.items():
+            for field in ("minValues", "maxValues"):
+                stats[field][key] = stamp.isoformat(timespec="microseconds")
+            stats["nullCount"][key] = 0
+        stats["nullCount"]["id_base_zc"] = 0
+        actions.append(AddAction(path.name, path.stat().st_size, {}, i, True, json.dumps(stats)))
+
+    operation = digest(["synthetic-history", count])
+    delta.create_write_transaction(
+        actions,
+        "append",
+        delta.schema(),
+        commit_properties=CommitProperties(custom_metadata={"gold_operation_id": operation}),
+    )
+    delta.update_incremental()
+    changed = reference(root, "zc_window_bases", ref["uri"], delta.version(), operation)
+    promote_cas(
+        root,
+        [changed],
+        environment="test",
+        plant="AV",
+        input_id=None,
+        operation_id=operation,
+        coverage=[],
+        contract=snap.manifest["contract"],
+    )
+    original = live_view._zc_detail_bases
+    observations = []
+    load = live_view.LiveReadCache.load
+
+    def trace(self, key, q, factory, *args):
+        data = load(self, key, q, factory, *args)
+        observations.append(list(q.timings))
+        return data
+
+    monkeypatch.setattr(live_view.LiveReadCache, "load", trace)
+
+    def request(method):
+        monkeypatch.setattr(live_view, "_zc_detail_bases", method)
+        reads = live_view.LiveReadCache()
+        started = perf_counter()
+        payload = live_view.detail(
+            settings, operation, result.result_id, reads=reads, moment=moment
+        )
+        elapsed = (perf_counter() - started) * 1000
+        started = perf_counter()
+        assert (
+            live_view.detail(settings, operation, result.result_id, reads=reads, moment=moment)
+            == payload
+        )
+        warm = (perf_counter() - started) * 1000
+        telemetry = next(row for row in observations[-2] if row["table"] == "zc_window_bases")
+        return payload, elapsed, warm, telemetry
+
+    def former_lookup(q, _score, ids):
+        return [
+            r for key in ids for r in live_view._by_key(q, "zc_window_bases", "id_base_zc", key)
+        ]
+
+    old, cold_before, warm_before, before = request(former_lookup)
+    new, cold_after, warm_after, after = request(original)
+    print(f"ZC before {before}, cold={cold_before:.1f} ms, reopen={warm_before:.1f} ms")
+    print(f"ZC after {after}, cold={cold_after:.1f} ms, reopen={warm_after:.1f} ms")
+    assert old == new
+    assert new["zc_score_details"][0]["theoretical_count"] > 0
+    assert before["candidate_files"] >= count
+    assert after["candidate_files"] < before["candidate_files"]
+    assert before["decoded"] - after["decoded"] >= 2 * count
+    assert not observations[-1]
+
+
+def test_zc_zf_handovers_use_distinct_confirmed_boundaries_and_keep_position():
+    from datetime import timedelta
+
+    from app.gold.live_view import _production_changes
+
+    start = CUTOFF
+    hot, cold, other = (start + timedelta(minutes=offset) for offset in (10, 65, 80))
+    old = start - timedelta(hours=2)
+    episodes = {
+        ("AV31", 7, "ZC"): {("out", old, hot), ("in", hot, None)},
+        ("AV31", 7, "ZF"): {("out", old, cold), ("in", cold, None)},
+        ("AV31", 8, "ZC"): {("same-a", old, other), ("same-b", other, None)},
+        ("AV32", 9, "ZF"): {("open", old, None), ("same-a", old, other), ("same-b", other, None)},
+    }
+    models = {
+        key: {"codigo_modelo_botella": model}
+        for key, model in [("out", "A"), ("in", "B"), ("same-a", "C"), ("same-b", "C")]
+    }
+    changes = _production_changes(episodes, models, start, start + timedelta(hours=2))
+    assert [(row.line, row.machine, row.zone, row.at, row.kind) for row in changes] == [
+        ("AV31", 7, "ZC", hot, "model"),
+        ("AV31", 7, "ZF", cold, "model"),
+        ("AV31", 8, "ZC", other, "production"),
+    ]
+    assert _production_changes(episodes, models, cold, other) == changes[1:]
+
+
+def test_archive_trend_measures_21_shifts_without_widening_history_page(gold_api, monkeypatch):
+    from datetime import UTC, timedelta
+    from time import perf_counter
+
+    from app.gold import live_archive
+    from app.infrastructure.cache import LruCache
+
+    client, _ = gold_api
+    settings = client.app.state.settings
+    moment = (CUTOFF + timedelta(hours=8)).replace(tzinfo=UTC)
+    monkeypatch.setattr(live_archive, "live_epoch", lambda: CUTOFF - timedelta(days=18))
+    monkeypatch.setattr("app.gold.live_view.live_epoch", lambda: CUTOFF - timedelta(days=18))
+    query = live_archive.query_live
+    telemetry = []
+
+    def tracked(*args, **kwargs):
+        q = query(*args, **kwargs)
+        q.timings = []
+        telemetry.append(q.timings)
+        return q
+
+    monkeypatch.setattr(live_archive, "query_live", tracked)
+    cache = LruCache(4)
+
+    def page(size):
+        began = perf_counter()
+        data = live_archive.archive(settings, cache, moment=moment, shift_count=size)
+        print(f"Archive {size} shifts: {(perf_counter() - began) * 1000:.1f} ms {telemetry[-1]}")
+        return data
+
+    six, trend = page(6), page(21)
+    assert len(six["shifts"]) == 6 and len(trend["shifts"]) == 21
+    assert six["shifts"][-1]["start"] == trend["shifts"][-1]["start"]
+    assert all(row["table"] != "quality_score_components" for row in telemetry[-1])
+    earlier = live_archive.archive(settings, cache, before=six["next_before"], moment=moment)
+    assert earlier["shifts"][-1]["start"] < six["shifts"][0]["start"]
+    assert client.get("/api/live/archive?shifts=22").status_code == 422

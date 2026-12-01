@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import FastAPI, Request
@@ -115,11 +115,18 @@ def create_gold_app(settings: Settings) -> FastAPI:
 
     @app.get("/api/live/archive")
     async def live_archive(
-        before: datetime | None = None, publication: str | None = None
+        before: datetime | None = None,
+        publication: str | None = None,
+        shifts: Literal["6", "21"] = "6",
     ) -> dict[str, Any]:
         return await app.state.score_query_executor.execute(
             lambda: archive(
-                settings, archive_cache, before, publication_id=publication, reads=live_reads
+                settings,
+                archive_cache,
+                before,
+                publication_id=publication,
+                reads=live_reads,
+                shift_count=int(shifts),
             )
         )
 

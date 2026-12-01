@@ -941,19 +941,60 @@ def _uncertain(root: Path, now: datetime) -> str | None:
 
 
 def compact_page(
-    root: Path, floor: datetime, end: datetime, cutoff: datetime, *, require_ready: bool = True
+    root: Path,
+    floor: datetime,
+    end: datetime,
+    cutoff: datetime,
+    *,
+    require_ready: bool = True,
+    shift_count: int | None = None,
 ):
     """History page from the compact archive. None keeps the Delta reader."""
+    from .live_archive import PAGE_SHIFTS, shift_page_bounds
+
     if require_ready and not reader_ready(root):
         return None
-    records = [record for record in _archive_records(root) if _open_after(record, floor, end)]
-    return _page(root, records, floor, end, cutoff)
+    shift_count = shift_count if shift_count is not None else PAGE_SHIFTS
+    records: list[dict] = []
+    if end > floor:
+        first, last = shift_page_bounds(floor, end, shift_count)
+        archive = root / "live-archive"
+        day = first.date()
+        while day <= last.date():
+            rows = _day_index(root, day.isoformat())["revisions"]
+            grouped = defaultdict(set)
+            for row in rows:
+                if row["official"] and first <= datetime.fromisoformat(row["hour"]) < end:
+                    grouped[row["fragment"]].add(row["revision"])
+            for fragment, revisions in grouped.items():
+                table = pq.read_table(within(archive, fragment), columns=["revision", "payload"])
+                selected = table.filter(ds.field("revision").isin(sorted(revisions)))
+                if (
+                    selected.num_rows != len(revisions)
+                    or set(selected["revision"].to_pylist()) != revisions
+                ):
+                    raise IntegrityError("Archive fragment does not contain its revision")
+                records.extend(
+                    record
+                    for payload in selected["payload"].to_pylist()
+                    if _open_after(record := json.loads(payload), floor, end)
+                )
+            day += timedelta(days=1)
+    return _page(root, records, floor, end, cutoff, shift_count=shift_count)
 
 
-def _page(root: Path, records: list[dict], floor: datetime, end: datetime, cutoff: datetime):
+def _page(
+    root: Path,
+    records: list[dict],
+    floor: datetime,
+    end: datetime,
+    cutoff: datetime,
+    *,
+    shift_count: int | None = None,
+):
     from app.domain.shifts import SHIFT_STARTS
 
-    from .live_archive import HOUR, PAGE_SHIFTS, shift_start
+    from .live_archive import HOUR, PAGE_SHIFTS, shift_page_bounds, shift_start
     from .live_view import Hour
 
     if end <= floor:
@@ -961,8 +1002,9 @@ def _page(root: Path, records: list[dict], floor: datetime, end: datetime, cutof
         first = None
     else:
         span = timedelta(hours=8)
-        last = shift_start(end - timedelta(microseconds=1))
-        first = max(shift_start(floor), last - (PAGE_SHIFTS - 1) * span)
+        first, last = shift_page_bounds(
+            floor, end, shift_count if shift_count is not None else PAGE_SHIFTS
+        )
         by_hour: dict[datetime, list[dict]] = defaultdict(list)
         for record in records:
             by_hour[datetime.fromisoformat(record["hour"])].append(record)
