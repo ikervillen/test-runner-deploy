@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { api, ApiRequestError, type LiveResult } from "@/services/api";
 
+import { detailKey, type LiveDetails } from "./liveDetails";
+
 type Row = Record<string, unknown>;
 type Payload = Record<string, unknown>;
 type Column = [string, (row: Row) => string];
@@ -107,17 +109,17 @@ export function HourlyDetails({
   kind,
   component,
   unavailable,
+  liveDetails,
 }: {
   row: LiveResult;
   publication: string;
   kind: "live" | "archive";
   component?: string;
   unavailable?: string;
+  liveDetails?: LiveDetails;
 }) {
   const key =
-    row.result_id && !unavailable
-      ? `${row.result_id}:${row.detail_revision ?? publication}`
-      : null;
+    row.result_id && !unavailable ? detailKey(row, publication) : null;
   const [shown, setShown] = useState<{
     key: string;
     row: LiveResult;
@@ -132,18 +134,22 @@ export function HourlyDetails({
   useEffect(() => {
     if (!id || !key || shown?.key === key) return;
     let active = true;
-    let pending = requests.current.get(key);
+    let pending: Promise<Payload> | undefined = liveDetails?.open(
+      publication,
+      row,
+    );
     if (!pending) {
-      pending =
-        kind === "live"
-          ? api.getLiveDetail(publication, id)
-          : api.getArchiveDetail(publication, id);
-      const tracked = pending;
-      requests.current.set(key, tracked);
-      const remove = () => {
-        if (requests.current.get(key) === tracked) requests.current.delete(key);
-      };
-      void tracked.then(remove, remove);
+      pending = requests.current.get(key);
+      if (!pending) {
+        const tracked = api.getArchiveDetail(publication, id);
+        requests.current.set(key, tracked);
+        const remove = () => {
+          if (requests.current.get(key) === tracked)
+            requests.current.delete(key);
+        };
+        void tracked.then(remove, remove);
+        pending = tracked;
+      }
     }
     void pending.then(
       (data) => {
@@ -157,7 +163,7 @@ export function HourlyDetails({
         if (!active) return;
         if (
           error instanceof ApiRequestError &&
-          [401, 403, 404].includes(error.status)
+          [401, 403, 404, 410].includes(error.status)
         )
           setRejectedKey(key);
         setFailedKey(key);
@@ -168,7 +174,7 @@ export function HourlyDetails({
     };
     // New objects from polling can represent the same immutable detail.
     // The revision is the identity of the request, while publication permits a retry.
-  }, [id, key, kind, publication, shown]);
+  }, [id, key, liveDetails, publication, shown]);
 
   useEffect(() => {
     if (!component) return;

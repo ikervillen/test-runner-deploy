@@ -118,9 +118,10 @@ export const api = {
   getHistoryCatalog: () => request<Catalog>("/api/history/catalog"),
   getLiveScores: (signal: AbortSignal) =>
     request<LiveScores>("/api/live/scores", { signal }),
-  getLiveDetail: (publication: string, result: string) =>
+  getLiveDetail: (publication: string, result: string, signal?: AbortSignal) =>
     request<Record<string, Record<string, unknown>[]>>(
       `/api/live/scores/${encodeURIComponent(publication)}/${encodeURIComponent(result)}`,
+      { signal, cache: "no-store" },
     ),
   queryHistoryScore: (payload: ProductionQualityScoreQuery) =>
     request<ProductionQualityScoreResponse>(

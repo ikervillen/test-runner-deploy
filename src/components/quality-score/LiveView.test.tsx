@@ -9,7 +9,7 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 
 import { LiveView } from "./LiveView";
-import { api, type LiveResult } from "@/services/api";
+import { api, ApiRequestError, type LiveResult } from "@/services/api";
 
 afterEach(() => {
   cleanup();
@@ -204,7 +204,11 @@ it("shows zero for a closed result, excludes the open score and pins detail", as
   expect(detail).not.toHaveBeenCalled();
   fireEvent.click(grave);
   expect(await screen.findByText(/Score normalizado 0/)).toBeInTheDocument();
-  expect(detail).toHaveBeenCalledWith("publication", "result");
+  expect(detail).toHaveBeenCalledWith(
+    "publication",
+    "result",
+    expect.any(AbortSignal),
+  );
   expect(result).toHaveAttribute("aria-pressed", "true");
   vi.restoreAllMocks();
 });
@@ -670,4 +674,72 @@ it("marks actual ZC and ZF hours without scores and hides a change outside Live"
   expect(rows[1]).toHaveAttribute("title", "ZC (cambio modelo 08:08)");
   expect(rows[2]).toHaveAttribute("title", "ZF (cambio modelo 09:14)");
   expect(b.queryByText(/cambio producción/)).not.toBeInTheDocument();
+});
+
+it("opens a prefetched Live detail without fetching again and hides it on denied access", async () => {
+  vi.useFakeTimers();
+  const result: LiveResult = {
+    production: "p1",
+    line: "AV21",
+    machine: 4,
+    start: "2026-11-24T14:00:00",
+    cutoff: "2026-11-24T15:00:00",
+    state: "complete",
+    reason: null,
+    result_id: "result",
+    detail_revision: "v1",
+    total_penalty: 50,
+    normalized_score: 10,
+    classification: "bad",
+    contributions: { MIA: 50 },
+  };
+  const view = {
+    publication_id: "publication",
+    published_at: "2026-11-24T15:01:00Z",
+    stale: false,
+    mia_provisional: false,
+    hours: [
+      {
+        start: result.start,
+        end: result.cutoff!,
+        state: "closed",
+        results: [result],
+      },
+    ],
+  };
+  vi.spyOn(api, "getLiveArchive").mockRejectedValue(new Error("offline"));
+  vi.spyOn(api, "getLiveScores").mockResolvedValue(view);
+  const detail = vi.spyOn(api, "getLiveDetail").mockResolvedValueOnce({
+    mia_score_details: [
+      { defect_code: 220, defect_label: "Claro", defect_label_confirmed: true },
+    ],
+  });
+
+  await act(async () => {
+    render(<LiveView />);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(100);
+  });
+  expect(detail).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: /Detalle MIA.*50/ }));
+  });
+  expect(screen.getByRole("table", { name: "Detalle MIA" })).toHaveTextContent(
+    "Claro",
+  );
+  expect(detail).toHaveBeenCalledTimes(1);
+
+  vi.mocked(api.getLiveScores).mockRejectedValue(
+    new ApiRequestError("denied", 403),
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(
+    screen.queryByRole("table", { name: "Detalle MIA" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Gold Live no disponible",
+  );
 });

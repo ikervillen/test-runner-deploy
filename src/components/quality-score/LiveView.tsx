@@ -20,6 +20,8 @@ import {
   useChartWidth,
 } from "./liveChart";
 
+import { LiveDetails } from "./liveDetails";
+
 const labels: Record<string, string> = {
   partial: "Parcial",
   pending: "Pendiente",
@@ -277,44 +279,6 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
   const [archiveCached, setArchiveCached] = useState(Boolean(savedArchive));
   const [archiveError, setArchiveError] = useState(false);
   const [before, setBefore] = useState<string | null>(null);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function refreshArchive() {
-      try {
-        const data = await api.getLiveArchive(
-          before,
-          controller.signal,
-          historyOnly ? undefined : 21,
-        );
-        if (!controller.signal.aborted) {
-          const stamp = Date.now();
-          if (!before) saveView(archiveKey, data, stamp);
-          setArchive(data);
-          setArchiveAt(stamp);
-          setArchiveCached(false);
-          setArchiveError(false);
-        }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          if (accessDenied(error)) {
-            forgetViews();
-            setArchive(null);
-            setView(null);
-          }
-          setArchiveError(true);
-        }
-      } finally {
-        if (!controller.signal.aborted && (!before || historyOnly))
-          timer = setTimeout(refreshArchive, 300000);
-      }
-    }
-    void refreshArchive();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
-  }, [archiveKey, before, historyOnly]);
   const [savedLive] = useState(() =>
     historyOnly ? null : loadView<LiveScores>("live"),
   );
@@ -329,15 +293,71 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       Record<string, { row: LiveResult; hour: string; component?: string }>
     >
   >({});
+  const [details] = useState(
+    () =>
+      new LiveDetails(() => {
+        forgetViews();
+        setArchive(null);
+        setView(null);
+        setChosenByPosition({});
+        setError(true);
+      }),
+  );
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    async function refreshArchive() {
+      const authorization = details.authorization;
+      try {
+        const data = await api.getLiveArchive(
+          before,
+          controller.signal,
+          historyOnly ? undefined : 21,
+        );
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          const stamp = Date.now();
+          if (!before) saveView(archiveKey, data, stamp);
+          setArchive(data);
+          setArchiveAt(stamp);
+          setArchiveCached(false);
+          setArchiveError(false);
+        }
+      } catch (error) {
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          if (accessDenied(error)) details.deny();
+          setArchiveError(true);
+        }
+      } finally {
+        if (!controller.signal.aborted && (!before || historyOnly))
+          timer = setTimeout(refreshArchive, 300000);
+      }
+    }
+    void refreshArchive();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [archiveKey, before, details, historyOnly]);
   useEffect(() => {
     if (historyOnly) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
+      const authorization = details.authorization;
       try {
         const data = await api.getLiveScores(controller.signal);
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
           const stamp = Date.now();
+          details.observe(data);
           saveView("live", data, stamp);
           setView(data);
           setViewAt(stamp);
@@ -345,12 +365,11 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
           setError(false);
         }
       } catch (error) {
-        if (!controller.signal.aborted) {
-          if (accessDenied(error)) {
-            forgetViews();
-            setArchive(null);
-            setView(null);
-          }
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          if (accessDenied(error)) details.deny();
           setError(true);
         }
       } finally {
@@ -361,8 +380,9 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
     return () => {
       controller.abort();
       clearTimeout(timer);
+      details.clear();
     };
-  }, [historyOnly]);
+  }, [details, historyOnly]);
   const maximum = Math.max(
     0,
     ...(view?.hours.flatMap((hour) =>
@@ -786,6 +806,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     row={currentRow ?? chosen.row}
                     publication={view.publication_id}
                     kind="live"
+                    liveDetails={details}
                     component={chosen.component}
                     unavailable={unavailable}
                   />
