@@ -9,6 +9,7 @@ from collections import defaultdict, deque
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 from .common import CaptureError, IntegrityError, canonical, digest, now
@@ -230,7 +231,7 @@ class Intake:
                 (identity, str(path), reason, stamp, stamp),
             )
 
-    def pending(self, family, limit, *, window=None, include_untimed=True):
+    def pending(self, family, limit, *, window=None, include_untimed=True, oldest_before=None):
         query = "SELECT input_id FROM inputs AS selected WHERE state='CAPTURED' AND family=?"
         params = [family]
         if self.lane == "live":
@@ -249,6 +250,9 @@ class Intake:
                 " AND NOT EXISTS (SELECT 1 FROM live_imports AS imported "
                 "WHERE imported.input_id=selected.input_id AND imported.eligible=0)"
             )
+        if oldest_before is not None:
+            query += " AND producer_time<? AND length(producer_time)=19"
+            params.append(oldest_before.isoformat())
         if window is not None:
             timed = "(producer_time>=? AND producer_time<?)"
             if include_untimed:
@@ -267,7 +271,11 @@ class Intake:
                 "WHERE ri.input_id=selected.input_id) THEN 0 ELSE 1 END,producer_time ASC"
             )
             return tuple(r[0] for r in self.db.execute(query + " LIMIT ?", [*params, limit]))
-        query += " ORDER BY producer_time " + ("DESC" if self.lane == "live" else "ASC")
+        query += (
+            " ORDER BY producer_time ASC, rowid ASC"
+            if oldest_before is not None
+            else " ORDER BY producer_time DESC"
+        )
         return tuple(r[0] for r in self.db.execute(query + " LIMIT ?", [*params, limit]))
 
     @staticmethod
@@ -294,11 +302,26 @@ class Intake:
             "WHERE i.rowid>? AND i.rowid<=? AND i.family=? ORDER BY i.rowid",
             (max(0, head - 2048), head, family),
         )
+        # A recently handled old lot may be outside the Bronze sequence ring.
+        # Read only its existing lot members so an older revision cannot win.
+        late_rows = (
+            self.db.execute(
+                "SELECT i.rowid,i.input_id,i.origin,i.producer_time,i.state,r.result,i.descriptor "
+                "FROM lot_inputs l JOIN inputs i USING(input_id) "
+                "LEFT JOIN receipts r ON r.receipt_id=i.result "
+                "WHERE l.lot_id IN (SELECT m.lot_id FROM lot_inputs m JOIN inputs selected "
+                "USING(input_id) WHERE selected.input_id IN (SELECT value FROM json_each(?)) "
+                "AND selected.rowid<=?) AND i.family=? AND i.rowid<=?",
+                (canonical(ids), max(0, head - 2048), family, head),
+            )
+            if ids
+            else ()
+        )
         applied = set(ids) if self.accepted_result(result) else set()
         latest = {}
         from .common import slot_stamp
 
-        for sequence, identity, origin, stamp, state, receipt, descriptor in rows:
+        for sequence, identity, origin, stamp, state, receipt, descriptor in chain(rows, late_rows):
             slot = slot_stamp(stamp)
             if slot is None:
                 continue
@@ -307,7 +330,9 @@ class Intake:
                 identity in applied
                 or (state == "HANDLED" and receipt and self.accepted_result(json.loads(receipt)))
             )
-            latest[origin, slot] = [sequence, identity, origin, stamp, bool(accepted)]
+            previous = latest.get((origin, slot))
+            if previous is None or sequence > previous[0]:
+                latest[origin, slot] = [sequence, identity, origin, stamp, bool(accepted)]
         return list(latest.values())
 
     def acknowledge(self, ids, result, *, published_at):
