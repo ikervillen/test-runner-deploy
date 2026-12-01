@@ -371,11 +371,13 @@ it("shows the archived shift and opens the original score on its Gold publicatio
   await act(async () => {
     fireEvent.click(within(table).getByRole("button", { name: "5" }));
   });
-  const advanced = screen
-    .getByText("Información técnica avanzada")
+  expect(
+    screen.queryByText("Información técnica avanzada"),
+  ).not.toBeInTheDocument();
+  const panel = screen
+    .getByText("Rendimiento ZC · Pendiente")
     .closest("details")!;
-  advanced.open = true;
-  expect(screen.getByText(/"version": "official"/)).toBeInTheDocument();
+  panel.open = true;
   expect(detail).toHaveBeenCalledWith(
     "archived-publication",
     "archived-result",
@@ -388,9 +390,9 @@ it("shows the archived shift and opens the original score on its Gold publicatio
   await poll();
   expect(detail).toHaveBeenCalledTimes(1);
   expect(
-    screen.getByText("Información técnica avanzada").closest("details"),
-  ).toBe(advanced);
-  expect(advanced.open).toBe(true);
+    screen.getByText("Rendimiento ZC · Pendiente").closest("details"),
+  ).toBe(panel);
+  expect(panel.open).toBe(true);
   archive.mockResolvedValue({
     ...page,
     publication: "rolled-archive",
@@ -485,7 +487,7 @@ it("keeps the selected detail and disclosure while polling, ignores obsolete rep
   expect(within(table).getAllByRole("row")[1]).toHaveTextContent(
     "Nombre original",
   );
-  expect(within(table).getByText(/Defecto código 999/)).toBeInTheDocument();
+  expect(within(table).getByRole("cell", { name: "999" })).toBeInTheDocument();
   const scroll = table.parentElement!;
   scroll.scrollLeft = 70;
   const poll = () =>
@@ -516,4 +518,153 @@ it("keeps the selected detail and disclosure while polling, ignores obsolete rep
   expect(
     screen.getByRole("button", { name: "Cerrar detalle" }),
   ).toBeInTheDocument();
+});
+
+it("keeps details independently for both machines and sends one request per revision", async () => {
+  vi.useFakeTimers();
+  const a: LiveResult = {
+    production: "production-A",
+    line: "AV31",
+    machine: 7,
+    start: "2026-11-24T08:00:00",
+    cutoff: "2026-11-24T09:00:00",
+    state: "complete",
+    reason: null,
+    result_id: "result-A",
+    detail_revision: "rev-A",
+    total_penalty: 30,
+    normalized_score: 3,
+    classification: "good",
+    contributions: { Mayor: 30, MIA: 0 },
+  };
+  const b: LiveResult = {
+    ...a,
+    production: "production-B",
+    machine: 8,
+    result_id: "result-B",
+    detail_revision: "rev-B",
+    total_penalty: 18,
+  };
+  const live = {
+    publication_id: "first",
+    published_at: "2026-11-24T09:00:00Z",
+    stale: false,
+    mia_provisional: false,
+    hours: [
+      { start: a.start, end: a.cutoff!, state: "closed", results: [a, b] },
+    ],
+  };
+  const archive = vi
+    .spyOn(api, "getLiveArchive")
+    .mockRejectedValue(new Error("offline"));
+  vi.spyOn(api, "getLiveScores")
+    .mockResolvedValueOnce(live)
+    .mockResolvedValue({ ...live, publication_id: "refresh" });
+  const detail = vi
+    .spyOn(api, "getLiveDetail")
+    .mockImplementation(async (_, id) => ({
+      mia_score_details: [
+        {
+          defect_code: 11,
+          defect_label: id === "result-A" ? "MIA A" : "MIA B",
+          defect_label_confirmed: true,
+        },
+      ],
+      aql_score_details: [
+        {
+          categoria: "Mayor",
+          defect_code: 220,
+          defect_label: "220 - Claro",
+          defect_label_confirmed: true,
+        },
+      ],
+    }));
+  await act(async () => {
+    render(<LiveView />);
+  });
+  expect(archive).toHaveBeenCalledWith(null, expect.any(AbortSignal), 21);
+  const positionA = within(screen.getByRole("region", { name: "AV31A" }));
+  const positionB = within(screen.getByRole("region", { name: "AV31B" }));
+  await act(async () => {
+    fireEvent.click(positionA.getByRole("button", { name: /Detalle May/ }));
+    fireEvent.click(positionB.getByRole("button", { name: /Detalle MIA/ }));
+  });
+  const aql = within(positionA.getByRole("table", { name: "Detalle AQL" }));
+  expect(aql.getByRole("cell", { name: "Claro" })).toBeInTheDocument();
+  expect(aql.getByRole("cell", { name: "220" })).toBeInTheDocument();
+  const mia = within(positionB.getByRole("table", { name: "Detalle MIA" }));
+  expect(mia.getByRole("cell", { name: "MIA B" })).toBeInTheDocument();
+  expect(mia.getByRole("cell", { name: "11" })).toBeInTheDocument();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(detail).toHaveBeenCalledTimes(2);
+  fireEvent.click(positionA.getByRole("button", { name: "Cerrar detalle" }));
+  expect(
+    positionB.getByRole("button", { name: "Cerrar detalle" }),
+  ).toBeInTheDocument();
+});
+
+it("marks actual ZC and ZF hours without scores and hides a change outside Live", async () => {
+  const live = {
+    publication_id: "handover",
+    published_at: "2026-11-24T09:55:00Z",
+    stale: false,
+    mia_provisional: false,
+    hours: [
+      {
+        start: "2026-11-24T08:00:00",
+        end: "2026-11-24T09:00:00",
+        state: "closed",
+        results: [],
+      },
+      {
+        start: "2026-11-24T09:00:00",
+        end: "2026-11-24T10:00:00",
+        state: "open",
+        results: [],
+      },
+    ],
+    production_changes: [
+      {
+        line: "AV32",
+        machine: 9,
+        zone: "ZC" as const,
+        kind: "model" as const,
+        at: "2026-11-24T08:08:42",
+      },
+      {
+        line: "AV32",
+        machine: 9,
+        zone: "ZF" as const,
+        kind: "model" as const,
+        at: "2026-11-24T09:14:00",
+      },
+      {
+        line: "AV32",
+        machine: 10,
+        zone: "ZF" as const,
+        kind: "production" as const,
+        at: "2026-11-24T07:50:00",
+      },
+    ],
+  };
+  vi.spyOn(api, "getLiveArchive").mockRejectedValue(new Error("offline"));
+  vi.spyOn(api, "getLiveScores").mockResolvedValue(live);
+  await act(async () => {
+    render(<LiveView />);
+  });
+  const a = within(screen.getByRole("region", { name: "AV32A" }));
+  const b = within(screen.getByRole("region", { name: "AV32B" }));
+  expect(
+    a.getByRole("heading", { name: /cambio modelo 09:14/ }),
+  ).toBeInTheDocument();
+  const rows = within(
+    a.getByRole("table", { name: "Desglose horario de AV32A" }),
+  ).getAllByRole("row");
+  expect(rows[1]).toHaveClass("bg-[#fff4cb]");
+  expect(rows[2]).toHaveClass("bg-[#fff4cb]");
+  expect(rows[1]).toHaveAttribute("title", "ZC (cambio modelo 08:08)");
+  expect(rows[2]).toHaveAttribute("title", "ZF (cambio modelo 09:14)");
+  expect(b.queryByText(/cambio producción/)).not.toBeInTheDocument();
 });
