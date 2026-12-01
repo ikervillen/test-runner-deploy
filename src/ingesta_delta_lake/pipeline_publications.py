@@ -10,7 +10,7 @@ import portalocker
 import pyarrow as pa
 from deltalake import DeltaTable
 
-from .common import IntegrityError, canonical, digest, now
+from .common import IntegrityError, canonical, digest, now, slot_stamp
 from .lista_ar import CODE_FIELDS
 from .runtime import atomic_json
 
@@ -104,6 +104,13 @@ class SilverSnapshot:
             .scanner(filter=expression, batch_size=batch_size, use_threads=False)
             .to_batches()
         )
+
+
+def _carry_slot_receipts(recent, previous):
+    """Keep acknowledged late receipts across a newer publication of the family."""
+    covered = {(row[2], slot_stamp(row[3])) for row in recent}
+    carried = [row for row in previous if row[4] and (row[2], slot_stamp(row[3])) not in covered]
+    return [*carried[-128:], *recent]
 
 
 def publish_family(config, storage, *, lane, identity, family, captured_ids=(), slot_receipts=None):
@@ -232,7 +239,9 @@ def _publish_family(
             **horizons,
         }
         if slot_receipts is not None:
-            refs[family]["slot_receipts"] = slot_receipts
+            refs[family]["slot_receipts"] = _carry_slot_receipts(
+                slot_receipts, previous_ref.get("slot_receipts", ())
+            )
         elif "slot_receipts" in previous_ref:
             refs[family]["slot_receipts"] = previous_ref["slot_receipts"]
     if (

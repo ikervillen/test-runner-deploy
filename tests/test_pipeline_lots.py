@@ -352,3 +352,99 @@ def test_running_live_unit_is_not_transferred_mid_transaction(config, pipeline_c
         live.capture(intake, active_ids=cfg.intake_ids)
         assert intake.db.execute("SELECT state FROM lots").fetchone()[0] == "PROCESSING"
         assert intake.pending("SIP_MODELO", 10)
+
+
+def test_continuous_live_drains_old_windows_after_restart(config, pipeline_config, clock):
+    from ingesta_delta_lake.service import run
+
+    config = replace(config, timestamp_policy="local_naive_test_v1")
+    root = config.sources[0][1]
+    families = ("SIP_MODELO", "LISTA_DEFECTOS")
+    start = datetime(2026, 11, 18, 9, 20)
+
+    def arrive(index):
+        slot = start + timedelta(minutes=10 * index)
+        filename = slot.strftime("%d%m%Y_%H%M%S")
+        (root / f"{filename}_SIP_MODELO.csv").write_text(f"{index + 1};MODEL{index};1;\n")
+        observation = (slot - timedelta(minutes=1)).strftime("%d/%m/%Y %H:%M:%S")
+        (root / f"{filename}_LISTA_DEFECTOS.csv").write_text(line(date=observation))
+        clock.value = (slot - timedelta(minutes=55)).replace(tzinfo=UTC)
+        return slot.isoformat()
+
+    first = PipelineWorker(pipeline_config, "live", config)
+    first.prepare()
+    with open_intake(first) as intake:
+        oldest = arrive(0)
+        first.capture(intake)
+        second = arrive(1)
+        first.capture(intake)
+        assert all(len(intake.pending(family, 10)) == 2 for family in families)
+
+    live = PipelineWorker(pipeline_config, "live", config)
+    live.prepare()
+    live.policy = replace(live.policy, poll_seconds=1)
+    original_capture = live.capture
+    next_index = 2
+    latest = arrive(next_index)
+    dispatches = []
+    observed_handled = set()
+    paths = {}
+
+    def capture(intake, **kwargs):
+        nonlocal next_index
+        observed_handled.update(
+            tuple(row)
+            for row in intake.db.execute(
+                "SELECT family,producer_time FROM inputs WHERE state='HANDLED' "
+                "AND producer_time IN (?,?)",
+                (oldest, second),
+            )
+        )
+        if len(observed_handled) == 4 or next_index >= 50:
+            live.stop.set()
+            return original_capture(intake, **kwargs)
+        arrive(next_index)
+        next_index += 1
+        return original_capture(intake, **kwargs)
+
+    def execute(_config, phase, _stop, _stop_file, callback, *, configs, lane, **_):
+        (family,) = phase
+        cfg = configs[family]
+        if cfg.intake_ids:
+            dispatches.append((family, cfg.processing_window[0]))
+            paths[family] = cfg.table_path
+        callback(family, run(cfg, runtime_owner=True, lane=lane), 0)
+
+    live.capture = capture
+    with open_intake(live) as intake:
+        live.continuous(intake, phases=(families,), executor=execute)
+        assert observed_handled == {
+            (family, slot) for family in families for slot in (oldest, second)
+        }
+        assert dispatches[0][1] == latest
+        for family in families:
+            assert [slot for f, slot in dispatches if f == family and slot in {oldest, second}] == [
+                oldest,
+                second,
+            ]
+        assert len(dispatches) == len(set(dispatches))
+        assert all(DeltaTable(str(paths[family])).count() >= 3 for family in families)
+
+
+def test_late_slot_receipt_survives_the_recent_capture_ring(config, pipeline_config, clock):
+    from ingesta_delta_lake.pipeline_publications import _carry_slot_receipts
+
+    root = config.sources[0][1]
+    (root / "18112026_092000_LISTA_DEFECTOS.csv").write_text("")
+    live = PipelineWorker(pipeline_config, "live", config)
+    live.prepare()
+    with open_intake(live) as intake:
+        live.capture(intake)
+        (old_id,) = intake.pending("LISTA_DEFECTOS", 10)
+        intake.set("published_capture_sequence", "4096")
+        assert intake.slot_receipts("LISTA_DEFECTOS", (), {}) == []
+        (receipt,) = intake.slot_receipts("LISTA_DEFECTOS", (old_id,), {"status": "APPLIED"})
+        assert receipt[1:] == [old_id, "AV21", "2026-11-18T09:20:00", True]
+        assert _carry_slot_receipts([], [receipt]) == [receipt]
+        pending_review = [4096, "new-revision", "AV21", "2026-11-18T09:20:01", False]
+        assert _carry_slot_receipts([pending_review], [receipt]) == [pending_review]
