@@ -168,6 +168,10 @@ def test_event_source_accepts_silence_but_rejects_actual_intake_and_review_gaps(
     assert _coverage_ready(evidence, prod, hour, [], {family})
     row["ar_review_intervals"] = [((START - STEP).isoformat(), None)]
     assert not _coverage_ready(evidence, prod, hour, [], {family})
+    row["ar_review_intervals"] = [(START.isoformat(), end.isoformat())]
+    assert not _coverage_ready(evidence, prod, hour, [], {family})
+    next_hour = Window("p", "HOUR", end, end + 6 * STEP, end + 6 * STEP)
+    assert _coverage_ready(evidence, prod, next_hour, [], {family})
     row["ar_review_intervals"] = []
     row.update(estado="WAITING_INPUT", reason_code="AR_INGESTION_PENDING")
     assert not _coverage_ready(evidence, prod, hour, [], {family})
@@ -195,3 +199,69 @@ def test_event_intake_health_uses_discovery_age_and_silver_pin_not_csv_age(tmp_p
     assert ar_blocked_origins(storage, manifest, config, 300, now=clock + STEP) == ["AV21", "AV23"]
     manifest["tables"]["LISTA_AR"]["version"] = 231
     assert ar_blocked_origins(storage, manifest, config, 300, now=clock) == ["AV21", "AV23"]
+
+
+def test_semantic_intake_requires_exact_reference_state_and_keeps_discovery_guard(tmp_path):
+    from copy import deepcopy
+    from datetime import UTC
+    from types import SimpleNamespace
+
+    import pytest
+
+    from app.gold.common import atomic_json
+    from app.gold.independent_inputs import ar_blocked_origins, ar_reference_controls
+    from app.gold.live_hours import ar_pin
+
+    ar = pytest.importorskip("ingesta_delta_lake.ar_storage")
+    if not hasattr(ar, "ar_document_pin"):
+        pytest.skip("semantic pin requires the matching Ingesta checkout")
+    storage = SimpleNamespace(exchange=tmp_path)
+    config = SimpleNamespace(sources=[("AV21", None), ("AV23", None)])
+    status_ref = {"hash": "first-window", "ar_semantic_hash": "accepted-control"}
+    manifest = {
+        "identity": "worker",
+        "tables": {
+            "LISTA_AR": {"table_id": "ar", "version": 230},
+            "SIP_DEFECTO_STATUS": {"table_id": "status", "version": 0, "schema_id": "dict"},
+        },
+        "controls": {"SIP_DEFECTO_STATUS": status_ref, "LISTA_AR": {"hash": "event-scope"}},
+    }
+    clock = START.replace(tzinfo=UTC)
+    source = tmp_path / "ar-intake.json"
+    legacy = {
+        "identity": "worker",
+        "pin": ar.ar_document_pin(manifest),
+        "discovered_at": clock.isoformat(),
+        "blocked_origins": ["AV23"],
+    }
+    atomic_json(source, legacy)
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
+    semantic = dict(legacy, semantic_pin=ar.ar_silver_pin(manifest))
+    doc = {
+        "ar_semantic_pin": semantic["semantic_pin"],
+        "ar_reference_controls": ar_reference_controls(manifest),
+        "bundle": {"cases": {}, "catalog_composition": {}},
+        "registry": {},
+        "association_cases": [],
+    }
+    previous_pin = ar_pin(doc, {})
+    status_ref["hash"] = "next-window"
+    doc["ar_reference_controls"] = ar_reference_controls(manifest)
+    doc["ar_semantic_pin"] = ar.ar_silver_pin(manifest)
+    assert ar_pin(doc, {}) == previous_pin
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV21", "AV23"]
+    atomic_json(source, semantic)
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock + STEP) == ["AV21", "AV23"]
+
+    for field in ("version", "schema_id", "table_id"):
+        revised = deepcopy(manifest)
+        revised["tables"]["SIP_DEFECTO_STATUS"][field] = "changed"
+        assert ar_blocked_origins(storage, revised, config, 600, now=clock) == ["AV21", "AV23"]
+
+    status_ref["ar_semantic_hash"] = "reference-review"
+    atomic_json(source, dict(semantic, pin=ar.ar_document_pin(manifest)))
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV21", "AV23"]
+    status_ref["ar_semantic_hash"] = "accepted-control"
+    manifest["controls"]["LISTA_AR"]["hash"] = "consecutive-event-scope"
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV21", "AV23"]

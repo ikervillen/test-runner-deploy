@@ -58,25 +58,29 @@ def ar_reference_controls(manifest):
     }
 
 
-def ar_blocked_origins(storage, manifest, config, latency, *, now=None):
+def ar_blocked_origins(storage, manifest, config, latency, semantic_pin=None, *, now=None):
+    from ingesta_delta_lake import ar_storage
+
     from .common import read_json
 
     origins = sorted(dict(config.sources))
     try:
         status = read_json(storage.exchange / "ar-intake.json")
-        table = manifest["tables"].get("LISTA_AR", {})
-        pin = digest(
-            [
-                table.get("table_id"),
-                table.get("version"),
-                list(ar_reference_controls(manifest).values()),
-            ]
-        )
+        if "semantic_pin" in status:
+            expected = (
+                semantic_pin if semantic_pin is not None else ar_storage.ar_silver_pin(manifest)
+            )
+            pin_matches = status["semantic_pin"] == expected
+        else:
+            # An in-flight status from the previous Ingesta revision must still
+            # match the exact documentary pin. A semantic mismatch never falls back.
+            document_pin = getattr(ar_storage, "ar_document_pin", ar_storage.ar_silver_pin)
+            pin_matches = status["pin"] == document_pin(manifest)
         age = (now or datetime.now(UTC)) - datetime.fromisoformat(status["discovered_at"])
         blocked = status["blocked_origins"]
         if (
             status["identity"] == manifest["identity"]
-            and status["pin"] == pin
+            and pin_matches
             and isinstance(blocked, list)
             and all(origin in origins for origin in blocked)
             and 0 <= age.total_seconds() < latency
@@ -171,6 +175,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     storage, policy = getattr(pipelines, lane), pipelines.policy
     own = SilverSnapshot.open(storage)
     ar_attribution_rule = getattr(native, "AR_ATTRIBUTION_RULE", None)
+    from ingesta_delta_lake.ar_storage import ar_silver_pin
     from ingesta_delta_lake.common import IntegrityError as NativeIntegrityError
 
     from .common import atomic_json, immutable_json, live_epoch, read_json
@@ -188,6 +193,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
             active = pinned
             own = SilverSnapshot.open(storage, publication_id=active["target"])
     ar_controls = ar_reference_controls(own.manifest)
+    semantic_ar_pin = ar_silver_pin(own.manifest) if lane == "live" else None
 
     archive = None
     cached_archive = storage.gold / "checkpoint" / "archive-reference.json"
@@ -227,7 +233,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     if active is not None:
         historical_gold = active["history"]
     ar_blocked = (
-        ar_blocked_origins(storage, own.manifest, config, policy.latency_seconds)
+        ar_blocked_origins(storage, own.manifest, config, policy.latency_seconds, semantic_ar_pin)
         if lane == "live"
         else None
     )
@@ -247,6 +253,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
             previous.document.get("source_vector") == vector
             and previous.document.get("ar_attribution_rule") == ar_attribution_rule
             and previous.document.get("ar_reference_controls") == ar_controls
+            and previous.document.get("ar_semantic_pin") == semantic_ar_pin
         ) and (
             lane != "live"
             or (
@@ -562,6 +569,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     window = None
     scopes = None
     if lane == "live":
+        doc["ar_semantic_pin"] = semantic_ar_pin
         doc["ar_unit_rule"] = AR_UNIT_RULE
         doc["score_config_id"] = score_config_id
         full_families = OPERATIONS - incremental_families
