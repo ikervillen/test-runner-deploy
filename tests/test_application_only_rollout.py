@@ -10,7 +10,9 @@ import pytest
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Uses Windows PowerShell 5.1")
-@pytest.mark.parametrize("difference", [None, "image", "t0", "volume", "bind", "writable"])
+@pytest.mark.parametrize(
+    "difference", [None, "desktop-alias", "image", "t0", "volume", "bind", "drive", "writable"]
+)
 def test_application_only_accredits_effective_mount_identity_and_rolls_back(tmp_path, difference):
     script = Path("scripts/update_independent_workers.ps1").resolve()
     project = "fenix-aiala-independent"
@@ -19,6 +21,9 @@ def test_application_only_accredits_effective_mount_identity_and_rolls_back(tmp_
     old_image, new_image, frontend_image = ("sha256:" + digit * 64 for digit in "234")
     t0 = "FENIX_LIVE_T0=2026-11-24T10:20:00"
     volume = "fenix-gold-current"
+    config_path = "Users/rdtiv001/AppData/Local/FenixIngesta/independent/87ede4b"
+    bind_host = f"C:/{config_path}"
+    bind_desktop = f"/run/desktop/mnt/host/c/{config_path}"
     compose = tmp_path / "compose.json"
     compose.write_text(
         json.dumps(
@@ -69,7 +74,7 @@ def test_application_only_accredits_effective_mount_identity_and_rolls_back(tmp_
             "Destination": "/gold",
             "RW": False,
         },
-        {"Type": "bind", "Source": "/host/config", "Destination": "/configuration", "RW": False},
+        {"Type": "bind", "Source": bind_host, "Destination": "/configuration", "RW": False},
     ]
     new_mounts = [
         {
@@ -78,7 +83,14 @@ def test_application_only_accredits_effective_mount_identity_and_rolls_back(tmp_
             "Name": "foreign-volume" if difference == "volume" else volume,
             "RW": difference == "writable",
         },
-        {**old_mounts[1], "Source": "/host/other" if difference == "bind" else "/host/config"},
+        {
+            **old_mounts[1],
+            "Source": {
+                "desktop-alias": bind_desktop,
+                "bind": f"{bind_desktop}-other",
+                "drive": f"/run/desktop/mnt/host/d/{config_path}",
+            }.get(difference, bind_host),
+        },
     ]
     (tmp_path / "fixture.json").write_text(
         json.dumps(
@@ -187,7 +199,7 @@ function docker {
         check=False,
         timeout=30,
     )
-    if difference is None:
+    if difference in (None, "desktop-alias"):
         assert result.returncode == 0, result.stdout + result.stderr
         assert "fixture update frontend" in result.stdout
         assert "127.0.0.1:8011:8080" in result.stdout

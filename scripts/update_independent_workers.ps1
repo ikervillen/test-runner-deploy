@@ -131,6 +131,14 @@ function Get-BackendMounts($Backend) {
     foreach ($mount in $Backend.Mounts | Sort-Object Destination) {
         # A named volume's Docker identity is Name. Source is a daemon/driver path.
         $identity = if ($mount.Type -ceq 'volume') { $mount.Name } else { $mount.Source }
+        if ($mount.Type -ceq 'bind') {
+            # Docker Desktop can report the same Windows bind in either namespace.
+            if ($identity -cmatch '^([A-Za-z]):[/\\](.*)\z') {
+                $identity = '/run/desktop/mnt/host/{0}/{1}' -f $Matches[1].ToLowerInvariant(), $Matches[2].Replace('\', '/')
+            } elseif ($identity -cmatch '^/run/desktop/mnt/host/([A-Za-z])/(.*)\z') {
+                $identity = '/run/desktop/mnt/host/{0}/{1}' -f $Matches[1].ToLowerInvariant(), $Matches[2]
+            }
+        }
         [pscustomobject]@{
             type = $mount.Type
             identity = $identity
