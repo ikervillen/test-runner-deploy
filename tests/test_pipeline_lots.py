@@ -448,3 +448,95 @@ def test_late_slot_receipt_survives_the_recent_capture_ring(config, pipeline_con
         assert _carry_slot_receipts([], [receipt]) == [receipt]
         pending_review = [4096, "new-revision", "AV21", "2026-11-18T09:20:01", False]
         assert _carry_slot_receipts([pending_review], [receipt]) == [pending_review]
+
+
+def test_lot_index_migration_and_restart_reuse_legacy_records(config, pipeline_config, clock):
+    from ingesta_delta_lake import pipeline_lots
+
+    config = replace(config, timestamp_policy="local_naive_test_v1")
+    root = config.sources[0][1]
+    (root / "18112026_092000_LISTA_DEFECTOS.csv").write_text(line())
+    live, _ = worker_pair(config, pipeline_config)
+    exchange = live.storage.exchange / "lots"
+    with open_intake(live) as intake:
+        live.capture(intake)
+        original = read_manifest(live.storage, "lots")
+        old_id = pipeline_lots.publish(
+            live.storage, "lots", {key: original[key] for key in ("owner", "frontier", "lots")}
+        )
+        records = set((exchange / "records").glob("*.json"))
+        old_path = exchange / (old_id + ".json")
+        old_bytes = old_path.read_bytes()
+        assert read_manifest(live.storage, "lots")["schema_id"] == "fenix-lots-v1"
+
+    with open_intake(live) as intake:
+        identity = intake.lots.publish(live.storage)
+        migrated = read_manifest(live.storage, "lots")
+        assert migrated["schema_id"] == "fenix-lots-v2"
+        assert migrated["legacy_publication"] == old_id
+        assert migrated["lots"] == original["lots"]
+        assert (
+            read_manifest(live.storage, "lots", publication_id=old_id)["lots"] == original["lots"]
+        )
+        assert old_path.read_bytes() == old_bytes
+        assert set((exchange / "records").glob("*.json")) == records
+        assert intake.lots.publish(live.storage) == identity
+
+
+def test_lot_index_replays_after_pointer_commit(config, pipeline_config, clock, monkeypatch):
+    from ingesta_delta_lake import pipeline_lots
+
+    root = config.sources[0][1]
+    (root / "18112026_092000_LISTA_DEFECTOS.csv").write_text(line())
+    live, _ = worker_pair(config, pipeline_config)
+    with open_intake(live) as intake:
+        window, _ = live.capture(intake)
+        selected = live.selected_config(intake, "LISTA_DEFECTOS", window)
+        intake.lots.claim(selected.intake_ids, live.policy, clock.value)
+        promote = pipeline_lots.atomic_json
+
+        def publish_then_fail(path, value):
+            promote(path, value)
+            raise OSError("crash after pointer")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pipeline_lots, "atomic_json", publish_then_fail)
+            with pytest.raises(OSError, match="after pointer"):
+                intake.lots.publish(live.storage)
+        exchange = live.storage.exchange / "lots"
+        pointer = json.loads((exchange / "current.json").read_text())
+        written = set(exchange.rglob("*.json"))
+        assert intake.db.execute("SELECT count(*) FROM lot_publication_changes").fetchone()[0] == 1
+
+    with open_intake(live) as intake:
+        assert intake.lots.publish(live.storage) == pointer["publication_id"]
+        assert set(exchange.rglob("*.json")) == written
+        assert read_manifest(live.storage, "lots")["lots"][0]["state"] == "PROCESSING"
+        assert intake.db.execute("SELECT count(*) FROM lot_publication_changes").fetchone()[0] == 0
+
+
+def test_lot_index_reuses_pages_and_reads_only_transfers(tmp_path, monkeypatch):
+    from ingesta_delta_lake import pipeline_lot_index as storage
+    from ingesta_delta_lake.common import digest
+
+    index = storage.LotIndex(tmp_path / "pages")
+    entries = {digest(i): [digest(f"record-{i}"), False] for i in range(600)}
+    old = index.update(None, entries)
+    first_pages = set(index.directory.glob("*.json"))
+    lot_id = next(iter(entries))
+    replacement = [digest("new"), True]
+    new = index.update(old, {lot_id: replacement})
+    added = set(index.directory.glob("*.json")) - first_pages
+    assert 2 <= len(added) <= 4
+    assert dict((key, [identity, flag]) for key, identity, flag in index.records(old)) == entries
+    checked = storage.checked_json
+    reads = []
+
+    def track(directory, identity):
+        reads.append(identity)
+        return checked(directory, identity)
+
+    monkeypatch.setattr(storage, "checked_json", track)
+    assert list(index.records(new, transferred_only=True)) == [(lot_id, *replacement)]
+    assert len(reads) == len(added)
+    assert list(index.records(index.update(new, {lot_id: None}), transferred_only=True)) == []

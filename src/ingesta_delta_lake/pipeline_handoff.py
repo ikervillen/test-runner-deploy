@@ -31,13 +31,12 @@ class BronzeHandoff:
         if not pointer.exists():
             return {"imported": 0, "deferred": 0}
         feed = BronzeFeed(self.live_storage)
-        ownership = read_manifest(self.live_storage, "lots")
+        ownership = read_manifest(self.live_storage, "lots", transferred_only=True)
         strict = ownership is not None and ownership["frontier"] is not None
         transferred = (
             {
                 unit["input_id"]
                 for lot in ownership["lots"]
-                if lot["state"] == "TRANSFERRED_FOR_REVIEW"
                 for unit in lot["inputs"]
                 if unit["state"] != "HANDLED"
             }
