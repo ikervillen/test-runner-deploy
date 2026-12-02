@@ -21,7 +21,7 @@ from app.gold.score_policy import (
     store_configuration,
     window_configuration,
 )
-from app.gold.score_simulation import simulate
+from app.gold.score_simulation import SimulationRange, simulate, simulate_range
 
 from .test_api import gold_api as gold_api
 from .test_independent import industrial_evidence
@@ -167,6 +167,56 @@ def test_simulation_uses_original_references_and_exact_delta_bases(gold_api, mon
     assert changed["simulated"]["evaluated_weight"] == same["official"]["evaluated_weight"] + 1
     assert outputs == {path.relative_to(root) for path in root.rglob("*")}
     assert read_json(root / "current.json")["publication_id"] == snap.publication_id
+
+
+def test_interval_simulation_filters_canonical_delta_results_and_preserves_gold(
+    gold_api, monkeypatch
+):
+    client, root = gold_api
+    settings = client.app.state.settings
+    snap, score, _ = base_score(root)
+    production = next(
+        row for row in snap.rows("productions") if row["id_produccion"] == score["id_produccion"]
+    )
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-01T00:00:00")
+    moment = CUTOFF.replace(tzinfo=UTC) + timedelta(hours=10)
+    request = SimulationRange(
+        start=score["inicio"],
+        end=score["fin"],
+        changes={},
+        line=production["linea"],
+        machine=production["id_maquina_fenix"],
+        model=production["codigo_modelo_botella"],
+        production=production["id_produccion"],
+    )
+    before = {path.relative_to(root) for path in root.rglob("*")}
+    comparison = simulate_range(settings, request, moment=moment)
+    assert comparison["publication"] == snap.publication_id
+    assert comparison["complete"] == 1
+    assert comparison["incomplete"] == comparison["unavailable"] == 0
+    (row,) = comparison["results"]
+    assert row["result_id"] == score["id_resultado"]
+    assert row["official"] == row["simulated"]
+    assert row["official"]["total_penalty"] == score["total_penalty"]
+    assert row["machine"] == production["id_maquina_fenix"]
+    other = request.model_copy(update={"machine": 999})
+    assert simulate_range(settings, other, moment=moment)["results"] == []
+    with pytest.raises(ApplicationError, match="actualizado"):
+        simulate_range(
+            settings, request.model_copy(update={"publication": "0" * 64}), moment=moment
+        )
+    invalid = {
+        **request.model_dump(mode="json"),
+        "end": (request.start + timedelta(days=8)).isoformat(),
+    }
+    assert client.post("/api/live/configuration/simulate", json=invalid).status_code == 422
+    assert (
+        client.post(
+            "/api/live/configuration/simulate", json=request.model_dump(mode="json")
+        ).status_code
+        == 200
+    )
+    assert before == {path.relative_to(root) for path in root.rglob("*")}
 
 
 @pytest.mark.skipif(os.name != "posix", reason="production control uses a POSIX Unix socket")

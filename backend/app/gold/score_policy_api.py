@@ -1,14 +1,18 @@
 """Application routes for viewing, simulating and requesting a Gold score policy."""
 
+from datetime import UTC, datetime, timedelta
 from hmac import compare_digest
 from itertools import islice
+from threading import Lock
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from app.config import Settings
 
-from .common import IntegrityError
+from .common import IntegrityError, digest
+from .live_archive import eligible_cutoff
 from .score_control import command_path, send_proposal
 from .score_policy import (
     EDITABLE,
@@ -20,11 +24,26 @@ from .score_policy import (
     event_history,
     policy_head,
 )
-from .score_simulation import simulate
+from .score_simulation import SimulationRange, simulate, simulate_range
+
+
+def next_hour(cutoff, zone, now):
+    plant = now.astimezone(zone).replace(tzinfo=None)
+    if cutoff:
+        plant = max(plant, datetime.fromisoformat(cutoff))
+    candidate = plant.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    while (
+        candidate.replace(tzinfo=zone, fold=0).utcoffset()
+        != candidate.replace(tzinfo=zone, fold=1).utcoffset()
+    ):
+        candidate += timedelta(hours=1)
+    return candidate
 
 
 def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
     root = settings.resolved_gold_root
+    timezone = ZoneInfo(settings.gold_live_timezone)
+    simulation_lock = Lock()
 
     def manager(request):
         principal = getattr(request.state, "principal", None)
@@ -57,10 +76,13 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
                 raise conflict(
                     "Gold no acredita una configuración para la publicación actual.", status=503
                 ) from exc
+            now = datetime.now(UTC)
             return {
                 "effective": version,
                 "score": config["score"],
                 "head": head,
+                "next_hour": next_hour(version["cutoff"], timezone, now).isoformat(),
+                "history_until": eligible_cutoff(settings, now).isoformat(),
                 "editable": list(EDITABLE),
                 "can_activate": bool(
                     can_manage and version["cutoff"] and command_path(root).is_socket()
@@ -92,10 +114,32 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
 
     @app.post("/api/live/configuration/simulate/{publication}/{result}")
     async def compare(publication: str, result: str, payload: Changes):
-        from .common import digest
-
         return await delivery.run(
             ("score-simulation", publication, result, digest(payload.changes)),
             lambda: simulate(settings, publication, result, payload.changes, reads=reads),
             low_priority=True,
+        )
+
+    @app.post("/api/live/configuration/simulate")
+    async def compare_range(payload: SimulationRange):
+        payload.check_range()
+        key = ("score-simulation-range", digest(payload.model_dump(mode="json")))
+        busy = "Hay otra consulta de calidad en curso. Inténtalo en unos segundos."
+        if key not in delivery.inflight and (
+            not delivery.executor.can_prefetch
+            or any(active[0] == key[0] for active in delivery.inflight)
+        ):
+            raise conflict(busy, status=429)
+
+        def compare_page():
+            if not simulation_lock.acquire(blocking=False):
+                raise conflict(busy, status=429)
+            try:
+                return simulate_range(settings, payload, reads=reads)
+            finally:
+                simulation_lock.release()
+
+        return JSONResponse(
+            await delivery.run(key, compare_page, low_priority=True),
+            headers={"Cache-Control": "no-store"},
         )

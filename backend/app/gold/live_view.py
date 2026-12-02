@@ -282,6 +282,7 @@ def _read_error(exc):
 
 def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
     timings = getattr(q, "timings", None)
+    budget = getattr(q, "physical_budget", None)
     started = perf_counter() if timings is not None else 0
     decoded = 0
     candidates = 0
@@ -289,10 +290,14 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
     def count(rows):
         nonlocal decoded
         decoded += rows
+        if budget is not None:
+            budget(rows=rows)
 
     def candidate_count(files):
         nonlocal candidates
         candidates = files
+        if budget is not None:
+            budget(files=files)
 
     try:
         return q.snapshot.rows(
@@ -304,7 +309,7 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
             pushdown=pushdown,
             **(
                 {"on_decode": count, "on_candidates": candidate_count}
-                if timings is not None
+                if timings is not None or budget is not None
                 else {}
             ),
             **(
