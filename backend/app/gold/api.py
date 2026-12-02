@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Literal
 
 import structlog
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.api.auth import require_role
 from app.api.errors import register_exception_handlers
@@ -27,6 +28,7 @@ from app.schemas.customer_score import CustomerScoreRequest, CustomerScoreRespon
 
 from .coverage import coverage_status
 from .live_archive import archive, archived_result
+from .live_delivery import LiveDelivery
 from .live_view import LiveReadCache, LiveScores, detail, live_scores
 from .service import GoldService
 
@@ -37,12 +39,20 @@ class ScoreUseCase:
 
 
 def create_gold_app(settings: Settings) -> FastAPI:
+    @asynccontextmanager
+    async def gold_lifespan(application):
+        async with lifespan(application):
+            try:
+                yield
+            finally:
+                await delivery.close()
+
     app = FastAPI(
         title="Calidad de producción API",
         version="0.2.0",
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
-        lifespan=lifespan,
+        lifespan=gold_lifespan,
     )
     app.state.settings = settings
     app.state.logger = structlog.get_logger()
@@ -58,6 +68,24 @@ def create_gold_app(settings: Settings) -> FastAPI:
     live_cache: LruCache[tuple, LiveScores] = LruCache(8)
     archive_cache: LruCache[tuple, dict] = LruCache(16)
     live_reads = LiveReadCache()
+    delivery = LiveDelivery(app.state.score_query_executor, settings, live_reads)
+
+    def load_detail(publication, result):
+        return detail(settings, publication, result, reads=live_reads)
+
+    @app.get("/api/live/events")
+    async def live_events():
+        return StreamingResponse(
+            delivery.events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/live/version")
+    async def live_version():
+        delivery.start_observer()
+        return JSONResponse({"revision": delivery.version}, headers={"Cache-Control": "no-store"})
+
     app.state.gold_service = service
     app.state.calculate_customer_score = ScoreUseCase(service)
     app.add_middleware(AuthenticationMiddleware)
@@ -103,14 +131,16 @@ def create_gold_app(settings: Settings) -> FastAPI:
 
     @app.get("/api/live/scores", response_model=LiveScores)
     async def read_live() -> LiveScores:
-        return await app.state.score_query_executor.execute(
-            lambda: live_scores(settings, live_cache, reads=live_reads)
+        panel = await delivery.run(
+            ("panel",), lambda: live_scores(settings, live_cache, reads=live_reads)
         )
+        delivery.offer(panel, load_detail)
+        return panel
 
     @app.get("/api/live/scores/{publication}/{result}")
     async def read_detail(publication: str, result: str) -> dict[str, Any]:
-        return await app.state.score_query_executor.execute(
-            lambda: detail(settings, publication, result, reads=live_reads)
+        return await delivery.run(
+            ("detail", publication, result), lambda: load_detail(publication, result)
         )
 
     @app.get("/api/live/archive")
@@ -119,7 +149,8 @@ def create_gold_app(settings: Settings) -> FastAPI:
         publication: str | None = None,
         shifts: Literal["6", "21"] = "6",
     ) -> dict[str, Any]:
-        return await app.state.score_query_executor.execute(
+        return await delivery.run(
+            ("archive", before, publication, shifts),
             lambda: archive(
                 settings,
                 archive_cache,
@@ -127,13 +158,15 @@ def create_gold_app(settings: Settings) -> FastAPI:
                 publication_id=publication,
                 reads=live_reads,
                 shift_count=int(shifts),
-            )
+            ),
+            low_priority=True,
         )
 
     @app.get("/api/live/archive/{publication}/{result}")
     async def live_archive_detail(publication: str, result: str) -> dict[str, Any]:
-        return await app.state.score_query_executor.execute(
-            lambda: archived_result(settings, publication, result, reads=live_reads)
+        return await delivery.run(
+            ("archive-detail", publication, result),
+            lambda: archived_result(settings, publication, result, reads=live_reads),
         )
 
     @app.get("/api/history/catalog", response_model=CatalogResponse)

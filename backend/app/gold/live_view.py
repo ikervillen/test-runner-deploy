@@ -69,6 +69,9 @@ def presented_result(score, scope, production, *, floor, left, right, manifest, 
         else None
     )
     official = matched is not None and has_official_total(matched.get("formula_version"))
+    revision = _revision(matched, scope or {}, manifest) if matched else None
+    if revision and not archive:
+        revision = digest([revision, _detail_operations(manifest)])
     return Result(
         production=production["id_produccion"],
         line=production.get("linea") or "",
@@ -85,7 +88,7 @@ def presented_result(score, scope, production, *, floor, left, right, manifest, 
         model=production.get("codigo_modelo_botella"),
         reason=reason,
         result_id=matched["id_resultado"] if matched else None,
-        detail_revision=_revision(matched, scope or {}, manifest) if matched else None,
+        detail_revision=revision,
         total_penalty=matched["total_penalty"] if matched and official else None,
         normalized_score=matched["normalized_score"] if matched and official else None,
         partial_subtotal=matched["total_penalty"] if matched and not official else None,
@@ -154,12 +157,33 @@ def valid_id(value):
     )
 
 
+_DETAIL_TABLES = (
+    "quality_score_components",
+    "mia_score_details",
+    "aql_score_details",
+    "dar_score_details",
+    "zc_score_details",
+    "zc_window_bases",
+    "defect_catalog",
+)
+
+
+def _detail_operations(manifest):
+    return sorted(
+        (ref["name"], ref["operation_id"])
+        for ref in manifest["tables"]
+        if ref["name"] in _DETAIL_TABLES
+    )
+
+
 class LiveReadCache:
     def __init__(self):
         self.snapshots = LruCache(3)
         self.details = LruCache(32)
         self.withdrawals = LruCache(96)
         self.labels = LruCache(4)
+        self.certificates = LruCache(8)
+        self.eligibility = LruCache(64)
 
     def snapshot(self, root, publication):
         try:
@@ -203,7 +227,7 @@ class LiveReadCache:
             raise IntegrityError("Pointer and immutable manifest differ")
         return snapshot
 
-    def load(self, key, q, factory, kind, opened, pinned_at):
+    def load(self, key, q, factory, kind, opened, pinned_at, *, proof=None):
         start = perf_counter()
         hit = False
 
@@ -212,7 +236,7 @@ class LiveReadCache:
 
         try:
             (value, files), hit = self.details.get_or_compute(
-                (q.snapshot.root, q.snapshot.manifest["manifest_hash"], *key),
+                (q.snapshot.root, proof or q.snapshot.manifest["manifest_hash"], *key),
                 read,
                 cache_if=lambda item: len(item[1]) <= 512 and len(canonical(item[0])) <= 512 * 1024,
             )
@@ -230,6 +254,7 @@ class LiveReadCache:
                 withdrawal_ms=round((start - pinned_at) * 1000, 2),
                 projection_ms=round((perf_counter() - start) * 1000, 2),
                 tables=q.timings,
+                candidate_files=sum(row["candidate_files"] for row in q.timings),
             )
 
 
@@ -255,7 +280,7 @@ def _read_error(exc):
     )
 
 
-def _rows(q, name, expression, pruning, *, pushdown=False):
+def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
     timings = getattr(q, "timings", None)
     started = perf_counter() if timings is not None else 0
     decoded = 0
@@ -278,7 +303,14 @@ def _rows(q, name, expression, pruning, *, pushdown=False):
             on_scan=q.record_scan,
             pushdown=pushdown,
             **(
-                {"on_decode": count, "on_candidates": candidate_count, "on_files": q.files.update}
+                {"on_decode": count, "on_candidates": candidate_count}
+                if timings is not None
+                else {}
+            ),
+            **(
+                {"on_files": files.update}
+                if files is not None
+                else {"on_files": q.files.update}
                 if timings is not None
                 else {}
             ),
@@ -302,10 +334,25 @@ def live_scores(settings, cache, *, moment=None, reads=None):
     local = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(tzinfo=None)
     open_hour = local.replace(minute=0, second=0, microsecond=0)
     q = query_live(settings, reads=reads)
-    view = cache.get_or_compute(
-        (q.snapshot.publication_id, open_hour),
-        lambda: _project(q, open_hour, now, timezone=ZoneInfo(settings.gold_live_timezone)),
-    )[0]
+
+    def project():
+        certificates, authorization_files = {}, set()
+        view = _project(
+            q,
+            open_hour,
+            now,
+            timezone=ZoneInfo(settings.gold_live_timezone),
+            certificates=certificates if reads else None,
+            authorization_files=authorization_files if reads else None,
+        )
+        if reads:
+            reads.certificates.set(
+                (q.snapshot.root, q.snapshot.manifest["manifest_hash"], open_hour),
+                (certificates, tuple(authorization_files)),
+            )
+        return view
+
+    view = cache.get_or_compute((q.snapshot.manifest["manifest_hash"], open_hour), project)[0]
     return view.model_copy(update={"stale": (now - view.published_at).total_seconds() > 1200})
 
 
@@ -352,6 +399,8 @@ def _project(
     archive_start=None,
     timezone=None,
     withdrawals=None,
+    certificates=None,
+    authorization_files=None,
 ):
     start = archive_start if archive_start is not None else open_hour - timedelta(hours=7)
     field = ds.field
@@ -388,6 +437,7 @@ def _project(
         & (field("tipo_ventana").cast("string") == "HOUR")
         & (field("seleccion_id").cast("string") == "all"),
         [("inicio", ">=", start), ("fin", "<=", open_hour), ("tipo_ventana", "=", "HOUR")],
+        files=authorization_files,
     )
     scopes = _rows(
         q,
@@ -400,6 +450,7 @@ def _project(
             ("period_start", "<", open_hour),
             ("source", "=", "quality_scores"),
         ],
+        files=authorization_files,
     )
     active_ids = sorted({episode[0] for group in episodes.values() for episode in group})
     before_window = (
@@ -417,6 +468,7 @@ def _project(
         else window_productions,
         [[before_window], [("id_produccion", "in", active_ids)]] if active_ids else [before_window],
         pushdown=not active_ids,
+        files=authorization_files,
     )
     by_id = {p["id_produccion"]: p for p in productions}
     cold = defaultdict(list)
@@ -476,18 +528,20 @@ def _project(
             cutoff = min(right, finished) if finished else right
             if began is None or began >= right or cutoff <= left:
                 continue
-            results.append(
-                presented_result(
-                    lookup.get(Window(identity, "HOUR", left, right, cutoff).identity),
-                    states.get(Window(identity, "HOUR", left, right, cutoff).identity, {}),
-                    production,
-                    floor=floor,
-                    left=left,
-                    right=right,
-                    manifest=q.snapshot.manifest,
-                    archive=archive_start is not None,
-                )
+            key = Window(identity, "HOUR", left, right, cutoff).identity
+            projected = presented_result(
+                lookup.get(key),
+                states.get(key, {}),
+                production,
+                floor=floor,
+                left=left,
+                right=right,
+                manifest=q.snapshot.manifest,
+                archive=archive_start is not None,
             )
+            results.append(projected)
+            if certificates is not None and projected.result_id:
+                certificates[key] = (lookup[key], states[key], [])
         for (line, machine), candidates in ambiguous.items():
             results.append(
                 Result(
@@ -526,11 +580,15 @@ def _project(
                 "quality_score_components",
                 field("id_resultado").cast("string").isin(result_ids),
                 [("id_resultado", "in", result_ids)],
+                files=authorization_files,
             )
             for component in components:
-                results[component["id_resultado"]].contributions[component["componente"]] = (
-                    component["contribucion"]
-                )
+                result_id = component["id_resultado"]
+                results[result_id].contributions[component["componente"]] = component[
+                    "contribucion"
+                ]
+                if certificates is not None:
+                    certificates[result_id][2].append(component)
         for hour in hours:
             for row in hour.results:
                 row.component_states = evaluation_states(row.contributions, row.reason)
@@ -559,16 +617,75 @@ def detail(settings, publication, result, *, reads=None, moment=None):
     q = query_live(settings, publication, reads=reads)
     q.timings = []
     pinned_at = perf_counter()
-    ensure_hour_not_withdrawn(settings, q, result, reads=reads)
     now = moment or datetime.now(UTC)
     right = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(
-        tzinfo=None, minute=0, second=0, microsecond=0
+        tzinfo=None,
+        minute=0,
+        second=0,
+        microsecond=0,
     )
     floor = live_epoch()
+    left = right - timedelta(hours=7)
+
+    def authorized(query):
+        identity = (query.snapshot.root, query.snapshot.manifest["manifest_hash"], right)
+        if reads is None:
+            score, scope = hourly_result(query, result, right, floor, left=left)
+            return score, scope, None
+        panel = reads.certificates.get(identity)
+        if panel is not None:
+            certificates, files = panel
+            certificate = certificates.get(result)
+            if certificate is None:
+                raise _result_unavailable()
+            score, scope, components = certificate
+            if floor is not None and score["fin"] <= floor:
+                raise _result_unavailable()
+            query.files.update(files)
+            return score, scope, components
+
+        def verify():
+            score, scope = hourly_result(query, result, right, floor, left=left)
+            return score, scope, tuple(query.files)
+
+        (score, scope, files), _ = reads.eligibility.get_or_compute(
+            (*identity, floor, result),
+            verify,
+            cache_if=lambda item: len(item[2]) <= 512,
+        )
+        query.files.update(files)
+        return score, scope, None
+
+    score, scope, components = authorized(q)
+    revision = _revision(score, scope, q.snapshot.manifest)
+    latest = query_live(settings, reads=reads)
+    if latest.snapshot.publication_id != q.snapshot.publication_id:
+        latest.timings = []
+        current, current_scope, current_components = authorized(latest)
+        current_revision = _revision(current, current_scope, latest.snapshot.manifest)
+        if current != score or current_revision != revision:
+            raise _result_unavailable()
+        q, scope, components = latest, current_scope, current_components
+    try:
+        q.snapshot._verify_files("hourly scope", q.files)
+    except (OSError, IntegrityError, DeltaError) as exc:
+        raise _read_error(exc) from exc
+    # The revision authenticates the projected result. Pin the detail tables as
+    # well: a changed detail-only commit must never re-use an older payload.
+    proof = (
+        digest(
+            [
+                revision,
+                scope,
+                _detail_operations(q.snapshot.manifest),
+            ]
+        )
+        if revision
+        else None
+    )
 
     def load():
-        score, scope = hourly_result(q, result, right, floor, left=right - timedelta(hours=7))
-        rows = result_details(q, result, score, reads=reads)
+        rows = result_details(q, result, score, reads=reads, components=components)
         rows["traceability"] = [
             {
                 **scope,
@@ -581,7 +698,9 @@ def detail(settings, publication, result, *, reads=None, moment=None):
 
     if reads is None:
         return load()
-    return reads.load(("live", result, right, floor), q, load, "live", opened, pinned_at)
+    return reads.load(
+        ("live", result, right, floor), q, load, "live", opened, pinned_at, proof=proof
+    )
 
 
 def _result_unavailable():
@@ -593,7 +712,15 @@ def _by_key(q, name, field, value):
 
 
 def hourly_result(q, result, right, floor, *, left=None):
-    scopes = _by_key(q, "publication_scope_status", "scope_id", result)
+    field = ds.field
+    scope_filter = (field("scope_id").cast("string") == result) & (
+        field("source").cast("string") == "quality_scores"
+    )
+    dimensions = [("scope_id", "=", result), ("source", "=", "quality_scores")]
+    if left is not None:
+        scope_filter &= (field("period_start") >= left) & (field("period_start") < right)
+        dimensions.extend([("period_start", ">=", left), ("period_start", "<", right)])
+    scopes = _rows(q, "publication_scope_status", scope_filter, dimensions)
     if (
         len(scopes) != 1
         or scopes[0]["source"] != "quality_scores"
@@ -602,13 +729,20 @@ def hourly_result(q, result, right, floor, *, left=None):
         raise _result_unavailable()
     scope = scopes[0]
     production_id = scope["id_produccion"]
-    field = ds.field
+    cutoff = scope["period_end"]
+    if cutoff is None:
+        raise _result_unavailable()
     scores = _rows(
         q,
         "quality_scores",
         (field("id_resultado").cast("string") == result)
-        & (field("id_produccion").cast("string") == production_id),
-        [("id_produccion", "=", production_id), ("id_resultado", "=", result)],
+        & (field("id_produccion").cast("string") == production_id)
+        & (field("corte") == cutoff),
+        [
+            ("id_produccion", "=", production_id),
+            ("id_resultado", "=", result),
+            ("corte", "=", cutoff),
+        ],
     )
     if len(scores) != 1:
         raise _result_unavailable()
@@ -669,17 +803,23 @@ def ensure_hour_not_withdrawn(settings, pinned, result, *, reads=None):
         )
 
 
-def result_details(q, result, score, *, reads=None):
-    tables = {
-        name: _by_key(q, name, "id_resultado", result)
-        for name in (
-            "quality_score_components",
-            "mia_score_details",
-            "aql_score_details",
-            "dar_score_details",
-            "zc_score_details",
+def result_details(q, result, score, *, reads=None, components=None):
+    parts = (
+        _by_key(q, "quality_score_components", "id_resultado", result)
+        if components is None
+        else components
+    )
+    active = {row["componente"] for row in parts}
+    tables = {"quality_score_components": parts}
+    for name, codes in (
+        ("mia_score_details", {"MIA"}),
+        ("aql_score_details", {"Critico", "Grave", "Mayor", "Menor", "Leve"}),
+        ("dar_score_details", {"DAR"}),
+        ("zc_score_details", {"ZC"}),
+    ):
+        tables[name] = (
+            _by_key(q, name, "id_resultado", result) if components is None or active & codes else []
         )
-    }
 
     def labels():
         by_code = defaultdict(set)

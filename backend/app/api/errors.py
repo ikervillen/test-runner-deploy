@@ -40,7 +40,10 @@ def _error_response(
             request_id=getattr(request.state, "request_id", "unknown"),
         )
     )
-    return JSONResponse(status_code=status_code, content=payload.model_dump(mode="json"))
+    retry = {"Retry-After": "1"} if status_code == status.HTTP_429_TOO_MANY_REQUESTS else None
+    return JSONResponse(
+        status_code=status_code, content=payload.model_dump(mode="json"), headers=retry
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:

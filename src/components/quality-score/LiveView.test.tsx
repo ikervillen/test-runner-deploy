@@ -676,7 +676,7 @@ it("marks actual ZC and ZF hours without scores and hides a change outside Live"
   expect(b.queryByText(/cambio producción/)).not.toBeInTheDocument();
 });
 
-it("opens a prefetched Live detail without fetching again and hides it on denied access", async () => {
+it("fetches a Live detail on demand and hides it on denied access", async () => {
   vi.useFakeTimers();
   const result: LiveResult = {
     production: "p1",
@@ -721,7 +721,7 @@ it("opens a prefetched Live detail without fetching again and hides it on denied
   await act(async () => {
     await vi.advanceTimersByTimeAsync(100);
   });
-  expect(detail).toHaveBeenCalledTimes(1);
+  expect(detail).not.toHaveBeenCalled();
   await act(async () => {
     fireEvent.click(screen.getByRole("button", { name: /Detalle MIA.*50/ }));
   });

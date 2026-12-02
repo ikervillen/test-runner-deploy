@@ -12,6 +12,7 @@ export class ApiRequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly retryAfter?: string | null,
   ) {
     super(message);
   }
@@ -30,10 +31,51 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiRequestError(
       `${body.error?.message ?? `Error HTTP ${response.status}`}${requestId}`,
       response.status,
+      response.headers?.get("Retry-After"),
     );
   }
   return (await response.json()) as T;
 }
+
+async function readLive<T>(path: string, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request<T>(path, { signal, cache: "no-store" });
+    } catch (error) {
+      const retryable =
+        error instanceof ApiRequestError
+          ? [429, 502, 503, 504].includes(error.status)
+          : error instanceof TypeError;
+      if (!retryable || signal?.aborted || attempt >= 2) throw error;
+      const after = error instanceof ApiRequestError && error.retryAfter;
+      const delay =
+        Math.min(
+          1500,
+          Math.max(
+            0,
+            after && /^\d+$/.test(after)
+              ? Number(after) * 1000
+              : 250 * 2 ** attempt,
+          ),
+        ) +
+        Math.random() * 150;
+      await new Promise<void>((resolve, reject) => {
+        const cancel = () => {
+          clearTimeout(timer);
+          reject(signal?.reason);
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", cancel);
+          resolve();
+        }, delay);
+        signal?.addEventListener("abort", cancel, { once: true });
+        if (signal?.aborted) cancel();
+      });
+    }
+  }
+}
+
+export type LiveRevision = { live: string; archive: string };
 
 export type LiveResult = {
   production: string;
@@ -105,23 +147,28 @@ export const api = {
     const params = new URLSearchParams();
     if (before) params.set("before", before);
     if (shifts) params.set("shifts", String(shifts));
-    return request<LiveArchive>(
+    return readLive<LiveArchive>(
       `/api/live/archive${params.size ? `?${params}` : ""}`,
-      { signal },
+      signal,
     );
   },
   getArchiveDetail: (publication: string, result: string) =>
-    request<Record<string, unknown>>(
+    readLive<Record<string, unknown>>(
       `/api/live/archive/${encodeURIComponent(publication)}/${encodeURIComponent(result)}`,
     ),
 
   getHistoryCatalog: () => request<Catalog>("/api/history/catalog"),
   getLiveScores: (signal: AbortSignal) =>
-    request<LiveScores>("/api/live/scores", { signal }),
+    readLive<LiveScores>("/api/live/scores", signal),
+  getLiveRevision: (signal: AbortSignal) =>
+    request<{ revision: LiveRevision | null }>("/api/live/version", {
+      signal,
+      cache: "no-store",
+    }),
   getLiveDetail: (publication: string, result: string, signal?: AbortSignal) =>
-    request<Record<string, Record<string, unknown>[]>>(
+    readLive<Record<string, Record<string, unknown>[]>>(
       `/api/live/scores/${encodeURIComponent(publication)}/${encodeURIComponent(result)}`,
-      { signal, cache: "no-store" },
+      signal,
     ),
   queryHistoryScore: (payload: ProductionQualityScoreQuery) =>
     request<ProductionQualityScoreResponse>(

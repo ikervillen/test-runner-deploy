@@ -32,6 +32,32 @@ describe("api", () => {
     );
   });
 
+  it("retries a transient read and preserves a real withdrawal", async () => {
+    vi.useFakeTimers();
+    try {
+      const bad = (status: number) => ({
+        ok: false,
+        status,
+        headers: new Headers({ "Retry-After": "1" }),
+        json: async () => ({}),
+      });
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(bad(429))
+        .mockResolvedValueOnce(bad(503))
+        .mockResolvedValueOnce(bad(404));
+      vi.stubGlobal("fetch", fetchMock);
+      const outcome = expect(
+        api.getLiveDetail("pin", "result"),
+      ).rejects.toMatchObject({ status: 404 });
+      await vi.advanceTimersByTimeAsync(3000);
+      await outcome;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("posts production quality score requests to the dedicated endpoint", async () => {
     const fetchMock = vi
       .fn()

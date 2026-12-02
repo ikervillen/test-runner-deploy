@@ -25,14 +25,35 @@ class ScoreQueryExecutor:
         execution_timeout_seconds: float,
         metrics: OperationalMetrics,
     ) -> None:
-        self._semaphore = asyncio.BoundedSemaphore(max_concurrency)
+        self._max_concurrency = max_concurrency
+        self._active = 0
+        self._interactive = 0
+        self._available = asyncio.Event()
         self._queue_timeout_seconds = queue_timeout_seconds
         self._execution_timeout_seconds = execution_timeout_seconds
         self._metrics = metrics
 
-    async def execute(self, operation: Callable[[], T]) -> T:
+    @property
+    def can_prefetch(self) -> bool:
+        return not self._interactive and self._active < self._max_concurrency - 1
+
+    async def _acquire(self, *, low_priority: bool) -> None:
+        if not low_priority:
+            self._interactive += 1
         try:
-            await asyncio.wait_for(self._semaphore.acquire(), timeout=self._queue_timeout_seconds)
+            async with asyncio.timeout(self._queue_timeout_seconds):
+                while self._active >= self._max_concurrency or (low_priority and self._interactive):
+                    self._available.clear()
+                    await self._available.wait()
+                self._active += 1
+        finally:
+            if not low_priority:
+                self._interactive -= 1
+                self._available.set()
+
+    async def execute(self, operation: Callable[[], T], *, low_priority: bool = False) -> T:
+        try:
+            await self._acquire(low_priority=low_priority)
         except TimeoutError as error:
             self._metrics.score_query_rejected("capacity_rejected")
             raise ApplicationError(
@@ -82,4 +103,5 @@ class ScoreQueryExecutor:
         self._metrics.score_query_finished(outcome)
 
     def _release(self) -> None:
-        self._semaphore.release()
+        self._active -= 1
+        self._available.set()
