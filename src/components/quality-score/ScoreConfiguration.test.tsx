@@ -21,6 +21,8 @@ const policy = {
   editable: ["weights.mia_defect"],
   events: [],
   can_activate: false,
+  next_hour: "2026-12-02T12:00",
+  history_until: "2026-12-01T22:00",
 };
 afterEach(() => {
   cleanup();
@@ -37,12 +39,12 @@ it("adds the third tab and shows only accredited values with activation disabled
   );
   expect(nav.getAllByRole("button")).toHaveLength(3);
   fireEvent.click(nav.getByRole("button", { name: "Configuración" }));
-  expect(await screen.findByText("hash-Gold-verificado")).toBeInTheDocument();
+  expect(await screen.findByTitle("hash-Gold-verificado")).toBeInTheDocument();
   expect(screen.getByLabelText("MIA por defecto")).toHaveValue(7.25);
   expect(screen.getAllByRole("spinbutton")).toHaveLength(1);
-  expect(screen.getByText(/"fixed": 0.05/)).toBeInTheDocument();
+  expect(screen.queryByText(/Configuración completa/)).not.toBeInTheDocument();
   expect(
-    screen.getByRole("button", { name: "Confirmar activación desde el corte" }),
+    screen.getByRole("button", { name: "Revisar activación" }),
   ).toBeDisabled();
 });
 
@@ -62,14 +64,18 @@ it("requires a cut and audit reason for explicit activation with the read config
   render(<ScoreConfiguration />);
   const weight = await screen.findByLabelText("MIA por defecto");
   fireEvent.change(weight, { target: { value: "2.5" } });
-  fireEvent.change(screen.getByLabelText("Corte futuro en hora de planta"), {
-    target: { value: "2026-12-02T12:00" },
-  });
-  fireEvent.change(screen.getByLabelText("Motivo de auditoría"), {
+  expect(screen.getByText("Modificado")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Motivo de la modificación"), {
     target: { value: "Ajuste autorizado" },
   });
+  fireEvent.click(screen.getByRole("button", { name: "Revisar activación" }));
+  const summary = await screen.findByRole("region", {
+    name: "Resumen de activación",
+  });
+  expect(summary).toHaveTextContent("7,25 → 2,5");
+  expect(activate).not.toHaveBeenCalled();
   fireEvent.click(
-    screen.getByRole("button", { name: "Confirmar activación desde el corte" }),
+    within(summary).getByRole("button", { name: "Confirmar activación" }),
   );
   expect(await screen.findByText(/Cambio programado/)).toBeInTheDocument();
   expect(activate).toHaveBeenCalledWith({
@@ -80,4 +86,76 @@ it("requires a cut and audit reason for explicit activation with the read config
     reason: "Ajuste autorizado",
     restore: null,
   });
+});
+
+it("runs filtered historical simulations on demand and retains filters when restoring weights", async () => {
+  vi.spyOn(api, "getScorePolicy").mockResolvedValue(policy);
+  const run = vi.spyOn(api, "simulateScoreRange").mockResolvedValue({
+    publication: "pin",
+    complete: 1,
+    incomplete: 1,
+    unavailable: 0,
+    next_offset: null,
+    results: [
+      {
+        result_id: "result",
+        hour: "2026-12-01T21:00:00",
+        cutoff: "2026-12-01T21:00:00",
+        line: "AV31",
+        machine: 7,
+        model: "2042/477",
+        production: "production",
+        official: {
+          total_penalty: 30,
+          normalized_score: 9,
+          estado_interpretacion: "good",
+        },
+        simulated: {
+          total_penalty: 60,
+          normalized_score: 8,
+          estado_interpretacion: "observed",
+        },
+      },
+    ],
+  });
+  render(<ScoreConfiguration />);
+  const weight = await screen.findByLabelText("MIA por defecto");
+  fireEvent.change(weight, { target: { value: "8" } });
+  fireEvent.change(screen.getByLabelText("Desde"), {
+    target: { value: "2026-12-01T18:00" },
+  });
+  fireEvent.change(screen.getByLabelText("Línea"), {
+    target: { value: "AV31" },
+  });
+  fireEvent.change(screen.getByLabelText("Posición"), {
+    target: { value: "7" },
+  });
+  fireEvent.change(screen.getByLabelText("Código de modelo"), {
+    target: { value: "2042/477" },
+  });
+  expect(run).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Simular intervalo" }));
+  expect(
+    await screen.findByRole("img", { name: /Penalización oficial y simulada/ }),
+  ).toBeVisible();
+  expect(screen.getByText("Distribución del semáforo")).toBeVisible();
+  expect(run).toHaveBeenCalledWith(
+    {
+      start: "2026-12-01T18:00",
+      end: "2026-12-01T22:00",
+      line: "AV31",
+      machine: 7,
+      model: "2042/477",
+      production: null,
+    },
+    { "weights.mia_defect": 8 },
+    null,
+    0,
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Restablecer valores vigentes" }),
+  );
+  expect(weight).toHaveValue(7.25);
+  expect(screen.getByLabelText("Posición")).toHaveValue("7");
+  expect(screen.queryByRole("img")).not.toBeInTheDocument();
 });

@@ -151,6 +151,7 @@ type ScorePolicyEvent = {
   config_id: string;
   base: string;
   effective_from: string;
+  requested_at?: string;
   restore?: string | null;
   actor?: string;
   reason?: string;
@@ -160,8 +161,11 @@ export type ScorePolicyView = {
     config_id: string;
     publication_id: string;
     cutoff: string | null;
+    activation?: string | null;
   };
   head: string | null;
+  next_hour?: string;
+  history_until?: string;
   score: Record<string, unknown>;
   editable: string[];
   can_activate: boolean;
@@ -188,8 +192,46 @@ type ScoreProposal = {
   reason: string;
   restore: string | null;
 };
+export type SimulationFilters = {
+  start: string;
+  end: string;
+  line: string | null;
+  machine: number | null;
+  model: string | null;
+  production: string | null;
+};
+export type SimulationPoint = {
+  result_id: string;
+  hour: string;
+  cutoff: string | null;
+  line: string;
+  machine: number | null;
+  model: string | null;
+  production: string;
+  official: ComparedScore;
+  simulated: ComparedScore;
+};
+export type SimulationPage = {
+  publication: string;
+  results: SimulationPoint[];
+  complete: number;
+  incomplete: number;
+  unavailable: number;
+  next_offset: number | null;
+};
 
 export const api = {
+  simulateScoreRange: (
+    filters: SimulationFilters,
+    changes: Record<string, number>,
+    publication: string | null,
+    offset: number,
+  ) =>
+    request<SimulationPage>("/api/live/configuration/simulate", {
+      method: "POST",
+      cache: "no-store",
+      body: JSON.stringify({ ...filters, changes, publication, offset }),
+    }),
   getScorePolicy: (signal?: AbortSignal) =>
     request<ScorePolicyView>("/api/live/configuration", {
       signal,
