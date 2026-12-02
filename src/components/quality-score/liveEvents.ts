@@ -9,13 +9,15 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
       if (current?.archive !== revision?.archive)
         events.dispatchEvent(new Event("archive"));
     }
+    if (current?.configuration !== revision?.configuration)
+      events.dispatchEvent(new Event("configuration"));
     revision = current;
   };
   if (typeof EventSource === "undefined") {
-    const live = setInterval(
-      () => events.dispatchEvent(new Event("live")),
-      30_000,
-    );
+    const live = setInterval(() => {
+      events.dispatchEvent(new Event("live"));
+      events.dispatchEvent(new Event("configuration"));
+    }, 30_000);
     const archive = setInterval(
       () => events.dispatchEvent(new Event("archive")),
       300_000,
@@ -53,6 +55,7 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
       // A server without SSE/version support can still serve the existing reads.
       events.dispatchEvent(new Event("live"));
       events.dispatchEvent(new Event("archive"));
+      events.dispatchEvent(new Event("configuration"));
     } finally {
       if (!controller.signal.aborted && !connected)
         timer = setTimeout(fallback, 60_000);

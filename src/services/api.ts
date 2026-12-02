@@ -75,7 +75,11 @@ async function readLive<T>(path: string, signal?: AbortSignal): Promise<T> {
   }
 }
 
-export type LiveRevision = { live: string; archive: string };
+export type LiveRevision = {
+  live: string;
+  archive: string;
+  configuration?: string;
+};
 
 export type LiveResult = {
   production: string;
@@ -142,7 +146,69 @@ export type LiveArchive = {
   next_before: string | null;
 };
 
+type ScorePolicyEvent = {
+  id: string;
+  config_id: string;
+  base: string;
+  effective_from: string;
+  restore?: string | null;
+  actor?: string;
+  reason?: string;
+};
+export type ScorePolicyView = {
+  effective: {
+    config_id: string;
+    publication_id: string;
+    cutoff: string | null;
+  };
+  head: string | null;
+  score: Record<string, unknown>;
+  editable: string[];
+  can_activate: boolean;
+  events: ScorePolicyEvent[];
+};
+type ComparedScore = {
+  total_penalty: number;
+  normalized_score: number;
+  estado_interpretacion: string;
+};
+type ComparedComponent = { componente: string; contribucion: number };
+export type ScoreComparison = {
+  original_config_id: string;
+  official: ComparedScore;
+  simulated: ComparedScore;
+  official_components: ComparedComponent[];
+  simulated_components: ComparedComponent[];
+};
+type ScoreProposal = {
+  base: string;
+  head: string | null;
+  changes: Record<string, number>;
+  effective_from: string;
+  reason: string;
+  restore: string | null;
+};
+
 export const api = {
+  getScorePolicy: (signal?: AbortSignal) =>
+    request<ScorePolicyView>("/api/live/configuration", {
+      signal,
+      cache: "no-store",
+    }),
+  activateScorePolicy: (proposal: ScoreProposal) =>
+    request<{ event: ScorePolicyEvent }>("/api/live/configuration/activate", {
+      method: "POST",
+      body: JSON.stringify(proposal),
+    }),
+  simulateScorePolicy: (
+    publication: string,
+    result: string,
+    changes: Record<string, number>,
+  ) =>
+    request<ScoreComparison>(
+      `/api/live/configuration/simulate/${encodeURIComponent(publication)}/${encodeURIComponent(result)}`,
+      { method: "POST", body: JSON.stringify({ changes }) },
+    ),
   getLiveArchive: (before: string | null, signal: AbortSignal, shifts?: 21) => {
     const params = new URLSearchParams();
     if (before) params.set("before", before);
