@@ -127,6 +127,38 @@ function Get-Worker([string]$Service, [switch]$AllowStopped, [switch]$AllowMissi
     return @($items)[0]
 }
 
+function Get-BackendMounts($Backend) {
+    foreach ($mount in $Backend.Mounts | Sort-Object Destination) {
+        # A named volume's Docker identity is Name. Source is a daemon/driver path.
+        $identity = if ($mount.Type -ceq 'volume') { $mount.Name } else { $mount.Source }
+        [pscustomobject]@{
+            type = $mount.Type
+            identity = $identity
+            target = $mount.Destination
+            writable = $mount.RW
+        }
+    }
+}
+
+function Assert-ApplicationBackend($Before, $After, [string]$ImageId) {
+    $expectedT0 = @($Before.Config.Env | Where-Object { $_ -clike 'FENIX_LIVE_T0=*' })
+    $actualT0 = @($After.Config.Env | Where-Object { $_ -clike 'FENIX_LIVE_T0=*' })
+    $expectedMounts = @(Get-BackendMounts $Before)
+    $actualMounts = @(Get-BackendMounts $After)
+    $expectedJson = ConvertTo-Json -InputObject $expectedMounts -Compress
+    $actualJson = ConvertTo-Json -InputObject $actualMounts -Compress
+    if ($After.Image -cne $ImageId -or $expectedT0.Count -ne 1 -or $actualT0.Count -ne 1 -or
+        $actualT0[0] -cne $expectedT0[0] -or $expectedJson -cne $actualJson -or
+        $After.Config.Env -cnotcontains 'APP_GOLD_HISTORY_ENABLED=false') {
+        Write-Warning "Backend image expected=$ImageId actual=$($After.Image)"
+        Write-Warning "Backend T0 expected=[$($expectedT0 -join ', ')] actual=[$($actualT0 -join ', ')]"
+        Write-Warning "Backend mounts expected=$expectedJson actual=$actualJson"
+        Write-Warning "Backend mount paths expected=[$($Before.Mounts.Source -join ', ')] actual=[$($After.Mounts.Source -join ', ')]"
+        Write-Warning "Backend History disabled=$($After.Config.Env -ccontains 'APP_GOLD_HISTORY_ENABLED=false')"
+        throw 'El backend actualizado difiere de la imagen, T0, montajes o modo Live aprobados.'
+    }
+}
+
 function Find-SavedCompose {
     $directory = Join-Path $env:LOCALAPPDATA 'FenixIngesta/independent'
     if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
@@ -323,11 +355,19 @@ if ($FrontendOnly -or $ApplicationOnly) {
             throw 'La configuración efectiva del backend no coincide con la aplicación Live.'
         }
         $t0 = @($oldBackend.Config.Env | Where-Object { $_ -clike 'FENIX_LIVE_T0=*' })
-        $mounts = @($oldBackend.Mounts | ForEach-Object {
-            "$($_.Type):$($_.Source):$($_.Destination):$($_.RW)"
-        } | Sort-Object)
         if ($t0.Count -ne 1 -or @($oldBackend.Mounts | Where-Object RW).Count) {
             throw 'El backend debe conservar T0 y los montajes de solo lectura.'
+        }
+        foreach ($mount in @($backend.volumes | Where-Object Type -ceq 'volume')) {
+            $source = $mount.source
+            $name = $oldCompose.volumes.$source.name
+            $runtimeMount = @($oldBackend.Mounts | Where-Object {
+                $_.Type -ceq 'volume' -and $_.Destination -ceq $mount.target
+            })
+            if (-not $name -or $runtimeMount.Count -ne 1 -or $runtimeMount[0].Name -cne $name -or
+                $compose.volumes.$source.name -cne $name) {
+                throw "Volumen backend $source en $($mount.target): esperado=$name, activo=$($runtimeMount.Name), candidato=$($compose.volumes.$source.name)."
+            }
         }
         $backend.image = $tag
         $compose.services.backend = $backend
@@ -335,19 +375,14 @@ if ($FrontendOnly -or $ApplicationOnly) {
     $candidate = Join-Path (Split-Path -Parent $activeFile) "compose.$($Revision.Substring(0, 12)).json"
     [IO.File]::WriteAllText($candidate, ($compose | ConvertTo-Json -Depth 40), [Text.UTF8Encoding]::new($false))
     Invoke-Docker compose -p $project -f $candidate config --quiet
+    $frontendAttempted = $false
     try {
         if ($ApplicationOnly) {
             Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
                 --wait --wait-timeout 90 backend
-            $actual = Get-Worker 'backend'
-            $actualMounts = @($actual.Mounts | ForEach-Object {
-                "$($_.Type):$($_.Source):$($_.Destination):$($_.RW)"
-            } | Sort-Object)
-            if ($actual.Image -cne $proof.image_id -or $actual.Config.Env -cnotcontains $t0[0] -or
-                ($mounts -join ';') -cne ($actualMounts -join ';')) {
-                throw 'El backend actualizado difiere de la imagen, T0 o montajes aprobados.'
-            }
+            Assert-ApplicationBackend $oldBackend (Get-Worker 'backend') $proof.image_id
         }
+        $frontendAttempted = $true
         Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
             --wait --wait-timeout 90 frontend
         if ((Get-Worker 'frontend').Image -cne $frontendId) {
@@ -358,7 +393,9 @@ if ($FrontendOnly -or $ApplicationOnly) {
             Invoke-Docker compose -p $project -f $rollbackBackend up -d --no-deps --no-build --pull never `
                 --wait --wait-timeout 90 backend
         }
-        Invoke-Docker compose -p $project -f $activeFile up -d --no-deps --no-build --pull never --force-recreate frontend
+        if ($frontendAttempted) {
+            Invoke-Docker compose -p $project -f $activeFile up -d --no-deps --no-build --pull never --force-recreate frontend
+        }
         throw
     }
     Write-Output "Frontend activo: $frontendTag | puerto: $($frontend.ports[0]) | rollback: $activeFile"
