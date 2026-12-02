@@ -24,7 +24,7 @@ from .score_policy import (
     event_history,
     policy_head,
 )
-from .score_simulation import SimulationRange, simulate, simulate_range
+from .score_simulation import SimulationRange, simulate, simulate_range, simulation_floor
 
 
 def next_hour(cutoff, zone, now):
@@ -77,12 +77,14 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
                     "Gold no acredita una configuración para la publicación actual.", status=503
                 ) from exc
             now = datetime.now(UTC)
+            floor = simulation_floor()
             return {
                 "effective": version,
                 "score": config["score"],
                 "head": head,
                 "next_hour": next_hour(version["cutoff"], timezone, now).isoformat(),
                 "history_until": eligible_cutoff(settings, now).isoformat(),
+                "history_from": floor.isoformat() if floor else None,
                 "editable": list(EDITABLE),
                 "can_activate": bool(
                     can_manage and version["cutoff"] and command_path(root).is_socket()

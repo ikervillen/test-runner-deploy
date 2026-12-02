@@ -207,7 +207,7 @@ def test_interval_simulation_filters_canonical_delta_results_and_preserves_gold(
         )
     invalid = {
         **request.model_dump(mode="json"),
-        "end": (request.start + timedelta(days=8)).isoformat(),
+        "end": (request.start + timedelta(minutes=10)).isoformat(),
     }
     assert client.post("/api/live/configuration/simulate", json=invalid).status_code == 422
     assert (
@@ -217,6 +217,69 @@ def test_interval_simulation_filters_canonical_delta_results_and_preserves_gold(
         == 200
     )
     assert before == {path.relative_to(root) for path in root.rglob("*")}
+
+
+def test_long_simulation_uses_bounded_slices_and_retains_the_original_pin(gold_api, monkeypatch):
+    from dataclasses import replace
+
+    from app.gold import score_simulation
+
+    client, root = gold_api
+    settings = client.app.state.settings
+    snap, score, _ = base_score(root)
+    start = score["inicio"]
+    monkeypatch.setenv("FENIX_LIVE_T0", start.isoformat())
+    request = SimulationRange(start=start, end=start + timedelta(days=14), changes={})
+    moment = request.end.replace(tzinfo=UTC) + timedelta(hours=10)
+    original_project = score_simulation._project
+    reads = []
+
+    def bounded(q, stop, now, *, archive_start, **kwargs):
+        reads.append((archive_start, stop))
+        assert stop - archive_start <= timedelta(hours=4)
+        return original_project(q, stop, now, archive_start=archive_start, **kwargs)
+
+    monkeypatch.setattr(score_simulation, "_project", bounded)
+    first = simulate_range(settings, request, moment=moment)
+    assert first["next_start"] == (start + timedelta(hours=4)).isoformat()
+    assert first["publication"] == snap.publication_id
+
+    original_query = score_simulation.query_live
+
+    def newer_pin(settings, publication=None, **kwargs):
+        result = original_query(settings, publication, **kwargs)
+        if publication is None:
+            result.snapshot = replace(
+                result.snapshot,
+                manifest={**result.snapshot.manifest, "publication_id": "b" * 64},
+            )
+        return result
+
+    monkeypatch.setattr(score_simulation, "query_live", newer_pin)
+    resume = request.model_copy(
+        update={
+            "publication": first["publication"],
+            "cursor": datetime.fromisoformat(first["next_start"]),
+            "offset": first["next_offset"],
+        }
+    )
+    second = simulate_range(settings, resume, moment=moment)
+    assert second["publication"] == first["publication"]
+    assert second["through"] == (start + timedelta(hours=8)).isoformat()
+    assert {row["result_id"] for row in first["results"]}.isdisjoint(
+        row["result_id"] for row in second["results"]
+    )
+    assert len(reads) == 3
+
+    original_slice = score_simulation._slice
+
+    def revised(q, *args):
+        hours = original_slice(q, *args)
+        return hours[:-1] if q.snapshot.publication_id == "b" * 64 else hours
+
+    monkeypatch.setattr(score_simulation, "_slice", revised)
+    with pytest.raises(ApplicationError, match="actualizado"):
+        simulate_range(settings, resume, moment=moment)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="production control uses a POSIX Unix socket")

@@ -27,7 +27,8 @@ from .score_policy import EDITABLE, Changes, amend, configuration, conflict
 from .scoring import SCORE_COMPONENTS, calculate
 
 PAGE_SIZE = 16
-MAX_DAYS = 7
+SLICE = timedelta(hours=4)
+HOUR = timedelta(hours=1)
 
 
 class SimulationRange(Changes):
@@ -38,40 +39,108 @@ class SimulationRange(Changes):
     model: str | None = Field(default=None, max_length=120)
     production: str | None = Field(default=None, max_length=256)
     publication: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
-    offset: int = Field(default=0, ge=0, le=MAX_DAYS * 24 * 7)
+    cursor: datetime | None = None
+    offset: int = Field(default=0, ge=0)
 
     def check_range(self):
         if (
             any(
                 t.tzinfo is not None or t.minute or t.second or t.microsecond
-                for t in (self.start, self.end)
+                for t in (self.start, self.end, self.cursor)
+                if t is not None
             )
-            or not timedelta(0) < self.end - self.start <= timedelta(days=MAX_DAYS)
-            or (self.offset and not self.publication)
+            or self.start >= self.end
+            or (self.cursor is not None and not self.start <= self.cursor < self.end)
+            or ((self.offset or self.cursor is not None) and not self.publication)
         ):
             raise conflict(
-                "Selecciona hasta siete días entre horas cerradas de planta.", status=422
+                "Selecciona un intervalo válido entre horas enteras de planta.", status=422
             )
+
+
+def simulation_floor():
+    floor = live_epoch()
+    return floor.replace(minute=0, second=0, microsecond=0) if floor else None
+
+
+def _slice(q, request, left, right, now):
+    certificates = {}
+    panel = _project(
+        q, right, now, archive_start=left, include_contributions=False, certificates=certificates
+    )
+    return [
+        (
+            hour.start,
+            [
+                (row, certificates.get(row.result_id))
+                for row in sorted(
+                    hour.results, key=lambda row: (row.line, row.machine or 0, row.production)
+                )
+                if (request.line is None or row.line.casefold() == request.line.casefold())
+                and (request.machine is None or row.machine == request.machine)
+                and (
+                    request.model is None
+                    or (row.model or "").casefold() == request.model.casefold()
+                )
+                and (request.production is None or row.production == request.production)
+            ],
+        )
+        for hour in panel.hours
+    ]
+
+
+def _slice_identity(hours):
+    return [
+        (
+            hour,
+            [
+                (
+                    row.line,
+                    row.machine,
+                    row.production,
+                    row.model,
+                    row.state,
+                    row.reason,
+                    row.cutoff,
+                    certificate,
+                )
+                for row, certificate in rows
+            ],
+        )
+        for hour, rows in hours
+    ]
 
 
 def simulate_range(settings, request, *, reads=None, moment=None):
-    """Compare pages from one current Gold publication, with a shared physical read budget."""
+    """Reproduce one bounded slice on the same immutable pin across the report."""
     request.check_range()
     now = moment or datetime.now(UTC)
-    floor = live_epoch()
+    floor = simulation_floor()
     right = eligible_cutoff(settings, now)
     if floor is None:
         raise _result_unavailable()
-    if request.end > right or request.end <= floor:
+    if request.end > right or request.start < floor:
         raise conflict(
             "El intervalo debe contener cierres históricos posteriores a T0.", status=422
         )
     if not request.changes.keys() <= EDITABLE.keys():
         raise conflict("Solo se pueden modificar los pesos y umbrales autorizados.", status=422)
-    q = query_live(settings, reads=reads)
+    left = request.cursor or request.start
+    stop = min(left + SLICE, request.end)
+    latest = query_live(settings, reads=reads)
+    q = latest
+    stale = (
+        "Gold ha actualizado el Histórico o la publicación ya no está disponible. "
+        "Ejecuta de nuevo la comparación."
+    )
+    if request.publication and request.publication != latest.snapshot.publication_id:
+        try:
+            q = query_live(settings, request.publication, reads=reads)
+        except (ApplicationError, IntegrityError) as error:
+            raise conflict(stale) from error
     publication = q.snapshot.publication_id
     if request.publication and request.publication != publication:
-        raise conflict("Gold ha actualizado el Histórico. Ejecuta de nuevo la comparación.")
+        raise conflict(stale)
     deadline = monotonic() + min(settings.score_query_timeout_seconds, 12)
     decoded = candidates = 0
 
@@ -85,68 +154,65 @@ def simulate_range(settings, request, *, reads=None, moment=None):
                 status=413,
             )
 
-    q.physical_budget = physical_budget
-    certificates = {}
-    projected = _project(
-        q,
-        request.end,
-        now,
-        archive_start=max(request.start, floor.replace(minute=0, second=0, microsecond=0)),
-        include_contributions=False,
-        certificates=certificates,
-    )
-    selected = [
-        (hour, row)
-        for hour in projected.hours
-        for row in sorted(
-            hour.results, key=lambda row: (row.line, row.machine or 0, row.production)
-        )
-        if (request.line is None or row.line.casefold() == request.line.casefold())
-        and (request.machine is None or row.machine == request.machine)
-        and (request.model is None or (row.model or "").casefold() == request.model.casefold())
-        and (request.production is None or row.production == request.production)
-    ]
-    full = [(hour, row) for hour, row in selected if row.state == "complete" and row.result_id]
-    results = []
-    skipped = 0
+    q.physical_budget = latest.physical_budget = physical_budget
+    hours = _slice(q, request, left, stop, now)
+    if latest is not q and _slice_identity(hours) != _slice_identity(
+        _slice(latest, request, left, stop, now)
+    ):
+        raise conflict(stale)
+    if request.offset and (not hours or request.offset >= len(hours[0][1])):
+        raise conflict("El cursor no corresponde a una hora de la selección.", status=422)
+    results: list[dict] = []
+    complete = incomplete = unavailable = 0
     lookup = cache(lambda name, field, value: _by_key(q, name, field, value))
     config = cache(lambda key: configuration(q.snapshot.root, key))
-    page = full[request.offset : request.offset + PAGE_SIZE]
-    following = request.offset
-    for hour, row in page:
-        score, scope, _ = certificates[row.result_id]
-        try:
-            physical_budget()
-            compared = _simulate(q, row.result_id, score, scope, request.changes, lookup, config)
-        except ApplicationError as error:
-            if error.status_code == 413 and following > request.offset:
-                break
-            if error.status_code not in (404, 409):
-                raise
-            skipped += 1
-        else:
-            results.append(
-                {
-                    "hour": hour.end.isoformat(),
-                    "cutoff": row.cutoff.isoformat() if row.cutoff else None,
-                    "line": row.line,
-                    "machine": row.machine,
-                    "model": row.model,
-                    "production": row.production,
-                    **{key: compared[key] for key in ("result_id", "official", "simulated")},
-                }
-            )
-        following += 1
-    if query_live(settings, reads=reads).snapshot.publication_id != publication:
-        raise conflict("Gold ha actualizado el Histórico. Ejecuta de nuevo la comparación.")
-    return {
-        "publication": publication,
-        "results": results,
-        "complete": len(full),
-        "incomplete": len(selected) - len(full),
-        "unavailable": skipped,
-        "next_offset": following if following < len(full) else None,
-    }
+
+    def page(hour, offset=0):
+        return {
+            "publication": publication,
+            "results": results,
+            "complete": complete,
+            "incomplete": incomplete,
+            "unavailable": unavailable,
+            "through": hour.isoformat(),
+            "next_start": hour.isoformat() if hour < request.end else None,
+            "next_offset": offset if hour < request.end else None,
+        }
+
+    for hour, rows in hours:
+        offset = request.offset if hour == left else 0
+        for index, (row, certificate) in enumerate(rows[offset:], offset):
+            if row.state != "complete" or certificate is None:
+                incomplete += 1
+                continue
+            if complete >= PAGE_SIZE:
+                return page(hour, index)
+            score, scope, _ = certificate
+            try:
+                physical_budget()
+                compared = _simulate(
+                    q, row.result_id, score, scope, request.changes, lookup, config
+                )
+            except ApplicationError as error:
+                if error.status_code == 413 and (hour > left or index > offset):
+                    return page(hour, index)
+                if error.status_code not in (404, 409):
+                    raise
+                unavailable += 1
+            else:
+                results.append(
+                    {
+                        "hour": (hour + HOUR).isoformat(),
+                        "cutoff": row.cutoff.isoformat() if row.cutoff else None,
+                        "line": row.line,
+                        "machine": row.machine,
+                        "model": row.model,
+                        "production": row.production,
+                        **{key: compared[key] for key in ("result_id", "official", "simulated")},
+                    }
+                )
+            complete += 1
+    return page(stop)
 
 
 def _window_rows(q, table, keys):
