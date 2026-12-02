@@ -24,6 +24,7 @@ const policy = {
   can_activate: false,
   next_hour: "2026-12-02T12:00",
   history_until: "2026-12-01T22:00",
+  history_from: "2026-11-24T10:00",
 };
 afterEach(() => {
   cleanup();
@@ -134,6 +135,8 @@ it("runs filtered historical simulations on demand and retains filters when rest
     complete: 1,
     incomplete: 1,
     unavailable: 0,
+    through: "2026-12-01T22:00:00",
+    next_start: null,
     next_offset: null,
     results: [
       {
@@ -160,8 +163,11 @@ it("runs filtered historical simulations on demand and retains filters when rest
   render(<ScoreConfiguration />);
   const weight = await screen.findByLabelText("MIA por defecto");
   fireEvent.change(weight, { target: { value: "8" } });
-  fireEvent.change(screen.getByLabelText("Desde"), {
-    target: { value: "2026-12-01T18:00" },
+  fireEvent.change(screen.getByLabelText("Fecha de inicio"), {
+    target: { value: "2026-12-01" },
+  });
+  fireEvent.change(screen.getByLabelText("Hora de inicio"), {
+    target: { value: "18:00" },
   });
   fireEvent.change(screen.getByLabelText("Línea"), {
     target: { value: "AV31" },
@@ -190,6 +196,8 @@ it("runs filtered historical simulations on demand and retains filters when rest
     { "weights.mia_defect": 8 },
     null,
     0,
+    null,
+    expect.any(AbortSignal),
   );
   fireEvent.click(
     screen.getByRole("button", { name: "Restablecer valores vigentes" }),
@@ -197,4 +205,64 @@ it("runs filtered historical simulations on demand and retains filters when rest
   expect(weight).toHaveValue(7.25);
   expect(screen.getByLabelText("Posición")).toHaveValue("7");
   expect(screen.queryByRole("img")).not.toBeInTheDocument();
+});
+
+it("validates the endpoints and processes historical shortcuts through one publication", async () => {
+  vi.spyOn(api, "getScorePolicy").mockResolvedValue(policy);
+  const partial = {
+    publication: "pin",
+    complete: 0,
+    incomplete: 1,
+    unavailable: 0,
+    results: [],
+    through: "2026-11-30T02:00:00",
+    next_start: "2026-11-30T02:00:00",
+    next_offset: 0,
+  };
+  let finish: (
+    value:
+      | typeof partial
+      | (Omit<typeof partial, "next_start" | "next_offset"> & {
+          next_start: null;
+          next_offset: null;
+        }),
+  ) => void = () => {};
+  const waiting = new Promise<
+    Awaited<ReturnType<typeof api.simulateScoreRange>>
+  >((resolve) => {
+    finish = resolve;
+  });
+  const run = vi
+    .spyOn(api, "simulateScoreRange")
+    .mockResolvedValueOnce(partial)
+    .mockReturnValueOnce(waiting);
+  render(<ScoreConfiguration />);
+  const begin = await screen.findByLabelText("Fecha de inicio");
+  fireEvent.change(begin, { target: { value: "2026-12-01" } });
+  fireEvent.change(screen.getByLabelText("Hora de inicio"), {
+    target: { value: "22:00" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Simular intervalo" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "El inicio debe ser anterior al fin",
+  );
+  expect(run).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Último turno cerrado" }));
+  expect(screen.getByLabelText("Hora de inicio")).toHaveValue("14:00");
+  fireEvent.click(screen.getByRole("button", { name: "7 días" }));
+  expect(begin).toHaveValue("2026-11-24");
+  expect(screen.getByLabelText("Hora de inicio")).toHaveValue("22:00");
+  fireEvent.click(screen.getByRole("button", { name: "2 días" }));
+  expect(begin).toHaveValue("2026-11-29");
+  fireEvent.click(screen.getByRole("button", { name: "Simular intervalo" }));
+  await waitFor(() => expect(run).toHaveBeenCalledTimes(2));
+  expect(run.mock.calls[1].slice(2, 5)).toEqual(["pin", 0, partial.next_start]);
+  expect(screen.getByRole("progressbar")).toHaveAttribute("value", "4");
+  finish({
+    ...partial,
+    through: policy.history_until,
+    next_start: null,
+    next_offset: null,
+  });
+  expect(await screen.findByText(/2 incompletos/)).toBeVisible();
 });
