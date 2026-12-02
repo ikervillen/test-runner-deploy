@@ -676,7 +676,7 @@ def test_worker_recovers_original_input_before_exporting_new_silver(
 
     plan = SimpleNamespace(
         lane=lambda _: SimpleNamespace(gold=root),
-        policy=SimpleNamespace(read_max_rows=100000, window_seconds=600),
+        policy=SimpleNamespace(read_max_rows=100000, window_seconds=600, timezone="Europe/Madrid"),
     )
     source = SimpleNamespace(environment="test", plant="AV")
     worker = runtime.Worker(plan, "live", source, score=config, catalogs=catalogs)
