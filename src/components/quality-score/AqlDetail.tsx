@@ -43,7 +43,9 @@ export function AqlDetail({ rows }: { rows: AqlCategoryScore[] }) {
                 </td>
                 <td className="max-w-[220px] px-2 py-1.5 text-gray-600 break-words">
                   {row.top_defect_code != null
-                    ? `${row.top_defect_code} - ${row.top_defect_label ?? ""}`
+                    ? row.top_defect_label
+                      ? `${row.top_defect_label} · código ${row.top_defect_code}`
+                      : `Defecto código ${row.top_defect_code}`
                     : "-"}
                 </td>
               </tr>

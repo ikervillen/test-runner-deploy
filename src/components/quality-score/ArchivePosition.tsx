@@ -1,12 +1,16 @@
-import { useEffect, useState } from "react";
-import { api, type LiveArchive, type LiveResult } from "@/services/api";
+import { useState } from "react";
+import type { LiveArchive, LiveResult } from "@/services/api";
+import { HourlyDetails } from "./HourlyDetails";
 import {
   chartAxis,
+  chartAxisWidth,
   chartBottom,
   chartCeiling,
   chartGrid,
   chartHeight,
   chartInk,
+  chartLabelSize,
+  chartLabelWeight,
   chartTicks,
   chartTop,
   chartTrace,
@@ -34,12 +38,20 @@ export function archivePoints(
   line: string,
   machine: number,
 ) {
-  return (archive?.shifts ?? []).map((shift) => {
+  return weightedShifts(
+    archive?.shifts ?? [],
+    (row) => row.line === line && row.machine === machine,
+  );
+}
+
+export function weightedShifts(
+  shifts: LiveArchive["shifts"],
+  include: (row: LiveResult) => boolean,
+) {
+  return shifts.map((shift) => {
     const hours = shift.hours.map((hour) => ({
       ...hour,
-      results: hour.results.filter(
-        (row) => row.line === line && row.machine === machine,
-      ),
+      results: hour.results.filter(include),
     }));
     // Handovers are weighted by the duration of each official result. The resulting
     // indicator is descriptive and must never acquire an official classification.
@@ -68,6 +80,8 @@ export function ArchivePosition({
   components,
   ceiling,
   compact = false,
+  livePoints,
+  active = false,
 }: {
   archive: LiveArchive | null;
   error: boolean;
@@ -76,29 +90,22 @@ export function ArchivePosition({
   components: ReadonlyArray<readonly [string, string, string]>;
   ceiling?: number;
   compact?: boolean;
+  livePoints?: ReturnType<typeof weightedShifts>;
+  active?: boolean;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
-  const [result, setResult] = useState<LiveResult | null>(null);
-  const [detail, setDetail] = useState<Record<string, unknown> | null>(null);
-  const [detailError, setDetailError] = useState(false);
-  const publication = archive?.publication;
-  useEffect(() => {
-    if (!publication || !result?.result_id) return;
-    let active = true;
-    void api
-      .getArchiveDetail(publication, result.result_id)
-      .then((data) => {
-        if (active) setDetail(data);
-      })
-      .catch(() => {
-        if (active) setDetailError(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [publication, result]);
-  const points = archivePoints(archive, line, machine);
+  const [result, setResult] = useState<{
+    hour: string;
+    row: LiveResult;
+  } | null>(null);
+  const points = livePoints ?? archivePoints(archive, line, machine);
   const current = points.find((point) => point.start === selected);
+  const currentHour = current?.hours.find(
+    (hour) => hour.start === result?.hour,
+  );
+  const currentResult = currentHour?.results.find(
+    (row) => row.production === result?.row.production,
+  );
   const { ref, width } = useChartWidth(640);
   const ymax =
     ceiling ?? chartCeiling(Math.max(0, ...points.map((p) => p.value ?? 0)));
@@ -115,8 +122,6 @@ export function ArchivePosition({
   const pick = (start: string) => {
     setSelected(start);
     setResult(null);
-    setDetail(null);
-    setDetailError(false);
   };
   return (
     <div className="relative min-w-0">
@@ -130,13 +135,18 @@ export function ArchivePosition({
           Histórico acumulado no disponible
         </p>
       )}
-      {archive && points.every((p) => p.value === null) && (
-        <p
-          className={`text-sm text-[#53645d] ${compact ? "absolute top-0" : ""}`}
-        >
-          Sin scores archivados para esta posición
-        </p>
-      )}
+      {(compact ? !error : archive) &&
+        points.every((p) => p.value === null) && (
+          <p
+            className={`text-sm text-[#53645d] ${compact ? "absolute top-0" : ""}`}
+          >
+            {compact
+              ? active
+                ? "Sin scores de la producción activa"
+                : "Sin producción activa acreditada"
+              : "Sin scores archivados para esta posición"}
+          </p>
+        )}
       {(points.length > 0 || compact) && (
         <>
           {!compact && (
@@ -149,7 +159,11 @@ export function ArchivePosition({
             className="block h-[260px] w-full"
             viewBox={`0 0 ${width} ${chartHeight}`}
             role="img"
-            aria-label="Tendencia provisional por turno"
+            aria-label={
+              compact
+                ? "Tendencia provisional por turno de la producción activa"
+                : "Tendencia provisional por turno"
+            }
           >
             {chartTicks(ymax).map((tick) => (
               <g key={tick}>
@@ -164,8 +178,9 @@ export function ArchivePosition({
                   x={left - 9}
                   y={y(tick) + 4}
                   textAnchor="end"
-                  fill="#53645d"
-                  fontSize="10"
+                  fill={chartInk}
+                  fontSize={chartLabelSize}
+                  fontWeight={chartLabelWeight}
                 >
                   {number.format(tick)}
                 </text>
@@ -175,6 +190,7 @@ export function ArchivePosition({
               d={`M${left},${top}V${bottom}H${right}`}
               fill="none"
               stroke={chartAxis}
+              strokeWidth={chartAxisWidth}
             />
             {days.map((day, i) => {
               const indexes = points.flatMap((point, index) =>
@@ -196,18 +212,24 @@ export function ArchivePosition({
                       strokeDasharray="3 6"
                     />
                   )}
-                  <text
-                    x={Math.max(
-                      left + 17,
-                      Math.min(right - 18, (x(start) + x(end)) / 2),
-                    )}
-                    y={bottom + 39}
-                    textAnchor="middle"
-                    fill={chartInk}
-                    fontSize="12"
-                  >
-                    {shiftLabel(day)}
-                  </text>
+                  {(i === 0 ||
+                    i === days.length - 1 ||
+                    (right - left) / days.length >= 39 ||
+                    i % 2 === 0) && (
+                    <text
+                      x={Math.max(
+                        left + 17,
+                        Math.min(right - 18, (x(start) + x(end)) / 2),
+                      )}
+                      y={bottom + 39}
+                      textAnchor="middle"
+                      fill={chartInk}
+                      fontSize={chartLabelSize}
+                      fontWeight={chartLabelWeight}
+                    >
+                      {shiftLabel(day)}
+                    </text>
+                  )}
                 </g>
               );
             })}
@@ -215,16 +237,18 @@ export function ArchivePosition({
               const previous = points[i - 1]?.value;
               return (
                 <g key={point.start}>
-                  {point.value !== null && previous != null && (
-                    <line
-                      x1={x(i - 1)}
-                      x2={x(i)}
-                      y1={y(previous)}
-                      y2={y(point.value)}
-                      stroke={chartTrace}
-                      strokeWidth="2.3"
-                    />
-                  )}
+                  {point.value !== null &&
+                    previous != null &&
+                    (!compact || points[i - 1].end === point.start) && (
+                      <line
+                        x1={x(i - 1)}
+                        x2={x(i)}
+                        y1={y(previous)}
+                        y2={y(point.value)}
+                        stroke={chartTrace}
+                        strokeWidth="2.3"
+                      />
+                    )}
                   {point.value !== null && (
                     <circle
                       cx={x(i)}
@@ -242,15 +266,19 @@ export function ArchivePosition({
                       </title>
                     </circle>
                   )}
-                  <text
-                    x={x(i)}
-                    y={bottom + 19}
-                    textAnchor="middle"
-                    fill="#53645d"
-                    fontSize="11"
-                  >
-                    {point.name[0]}
-                  </text>
+                  {(points.length < 2 ||
+                    (right - left) / points.length >= 13) && (
+                    <text
+                      x={x(i)}
+                      y={bottom + 19}
+                      textAnchor="middle"
+                      fill={chartInk}
+                      fontSize={chartLabelSize}
+                      fontWeight={chartLabelWeight}
+                    >
+                      {point.name[0]}
+                    </text>
+                  )}
                 </g>
               );
             })}
@@ -345,22 +373,19 @@ export function ArchivePosition({
                           </td>
                         ))}
                         <td>
-                          {row.total_penalty === null ? (
-                            "—"
-                          ) : row.result_id ? (
+                          {row.result_id ? (
                             <button
                               type="button"
                               className="underline"
-                              onClick={() => {
-                                setDetail(null);
-                                setDetailError(false);
-                                setResult(row);
-                              }}
+                              aria-pressed={currentResult === row}
+                              onClick={() => setResult({ hour: h.start, row })}
                             >
-                              {number.format(row.total_penalty)}
+                              {row.total_penalty === null
+                                ? "Ver parcial"
+                                : number.format(row.total_penalty)}
                             </button>
                           ) : (
-                            number.format(row.total_penalty)
+                            "—"
                           )}
                         </td>
                       </tr>
@@ -380,40 +405,29 @@ export function ArchivePosition({
               )}
             </tbody>
           </table>
-          {result && (
-            <div className="mt-2 text-xs">
-              <p>
-                {result.production} · {result.model} · {line} / máquina{" "}
-                {machine}
-              </p>
-              {detailError && (
-                <p role="alert">Detalle de archivo no disponible.</p>
-              )}
-              {!detail && !detailError && (
-                <p role="status">Cargando detalle…</p>
-              )}
-              {detail &&
-                Object.entries(detail).map(([key, value]) => (
-                  <details key={key} className="border-t py-1">
-                    <summary>
-                      {{
-                        score: "Score y fórmula",
-                        coverage: "Cobertura",
-                        configuration: "Configuración efectiva",
-                        mia_references: "Referencias MIA",
-                        details: "Detalle de componentes",
-                        missing: "Trazabilidad no disponible",
-                      }[key] ?? key}
-                    </summary>
-                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap">
-                      {value === null
-                        ? "No disponible en la publicación"
-                        : JSON.stringify(value, null, 2)}
-                    </pre>
-                  </details>
-                ))}
-            </div>
-          )}
+        </div>
+      )}
+      {!compact && result && archive && (
+        <div className="mt-2 text-sm">
+          <p>
+            {result.row.production} · {line} / máquina {machine}
+          </p>
+          <button type="button" onClick={() => setResult(null)}>
+            Cerrar detalle
+          </button>
+          <HourlyDetails
+            key={result.hour + result.row.production}
+            row={currentResult ?? result.row}
+            publication={archive.publication}
+            kind="archive"
+            unavailable={
+              !current
+                ? "El turno seleccionado ya no está en esta página del Histórico."
+                : currentResult?.result_id
+                  ? undefined
+                  : "Este resultado archivado ha sido retirado o está pendiente de acreditación en Gold."
+            }
+          />
         </div>
       )}
     </div>

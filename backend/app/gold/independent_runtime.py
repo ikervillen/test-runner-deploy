@@ -8,7 +8,7 @@ import shutil
 import signal
 import sqlite3
 import threading
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -22,6 +22,8 @@ from .evidence import Evidence
 from .independent_inputs import cutoff, export
 from .pipeline import run
 from .publications import Snapshot, commit_scope
+from .score_control import configuration_commands
+from .score_policy import ScorePolicy
 
 
 class Worker:
@@ -32,6 +34,15 @@ class Worker:
         self.score, self.catalogs = score, catalogs
         self.stop = threading.Event()
         self.root = self.storage.gold
+        self.score_policy = (
+            ScorePolicy(
+                self.root / "published",
+                timezone=self.policy.timezone,
+                interval=self.policy.window_seconds,
+            )
+            if lane == "live"
+            else None
+        )
         self.spill_root = self.root / "checkpoint" / "facts-work"
         self.reference = None
         self.acknowledged = set()
@@ -122,6 +133,9 @@ class Worker:
             max_rows_per_source=self.policy.read_max_rows,
             max_total_rows=self.policy.read_max_rows,
             recovery=recovery,
+            score_policy=self.score_policy.start_cut(cutoff_at)
+            if self.score_policy and recovery is None
+            else None,
             **self.publication_options(recovery),
             spill_root=self.spill_root,
             spill_db_bytes=self.spill_budget(),
@@ -240,13 +254,20 @@ class Worker:
             score_config_id=digest([self.score, self.catalogs]) if self.lane == "live" else None,
         )
         began_publish = monotonic()
+        confirmed_cut = cutoff(evidence)
         result = self.publish(
             evidence,
             self.historical_reference(),
             score=self.score,
             catalogs=self.catalogs,
-            cutoff_at=cutoff(evidence),
+            cutoff_at=confirmed_cut,
         )
+        if self.score_policy and result.get("publication_id"):
+            self.score_policy.effective(
+                confirmed_cut,
+                digest([self.score, self.catalogs]),
+                publication=result["publication_id"],
+            )
         if recovered is not None:
             result["recovered_publication_id"] = recovered
             result["recovery_seconds"] = round(began_export - started, 3)
@@ -278,7 +299,12 @@ class Worker:
         from .common import utc_now
 
         self.prepare()
-        with portalocker.Lock(self.root / "checkpoint" / "worker.lock", timeout=0):
+        commands = (
+            configuration_commands(self.score_policy)
+            if self.score_policy and not once
+            else nullcontext()
+        )
+        with portalocker.Lock(self.root / "checkpoint" / "worker.lock", timeout=0), commands:
             self.prepare_spill()
             while not self.stop.is_set():
                 try:

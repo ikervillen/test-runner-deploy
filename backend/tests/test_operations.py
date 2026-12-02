@@ -104,3 +104,33 @@ def test_cancelled_request_holds_capacity_until_worker_finishes_then_recovers() 
         assert "calidad_score_queries_active 0.0" in metrics.render_prometheus()
 
     asyncio.run(scenario())
+
+
+def test_interactive_score_waiter_runs_ahead_of_archive() -> None:
+    async def scenario() -> None:
+        started, release = threading.Event(), threading.Event()
+        sequence = []
+        executor = ScoreQueryExecutor(
+            max_concurrency=1,
+            queue_timeout_seconds=1,
+            execution_timeout_seconds=2,
+            metrics=OperationalMetrics(),
+        )
+
+        def first():
+            started.set()
+            release.wait(timeout=1)
+
+        running = asyncio.create_task(executor.execute(first))
+        assert await asyncio.to_thread(started.wait, 1)
+        low = asyncio.create_task(
+            executor.execute(lambda: sequence.append("archive"), low_priority=True)
+        )
+        await asyncio.sleep(0)
+        high = asyncio.create_task(executor.execute(lambda: sequence.append("live")))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(running, low, high)
+        assert sequence == ["live", "archive"]
+
+    asyncio.run(scenario())

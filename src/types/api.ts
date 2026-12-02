@@ -139,6 +139,7 @@ export interface DarScore {
   breakdown: Array<{
     group: string;
     codes: number[];
+    defect_labels?: Record<number, string>;
     event_count: number;
     affected_minutes: number;
     share_percent: number;

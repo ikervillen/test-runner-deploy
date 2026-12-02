@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     auth_trusted_roles_header: str = "X-Forwarded-Roles"
     auth_viewer_role: str = "quality_viewer"
     auth_manager_role: str = "quality_manager"
+    gold_score_authority: SecretStr | None = Field(default=None, min_length=32)
     auth_metrics_role: str = "quality_admin"
     four_hour_offset_hours: int = Field(default=0, ge=0, le=23)
     alerts_rejections_root: Path | None = None

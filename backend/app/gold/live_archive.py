@@ -1,6 +1,8 @@
 """Archive view of retained Gold Live Delta rows, with no data copying or score writes."""
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from time import perf_counter
 from zoneinfo import ZoneInfo
 
 import pyarrow.dataset as ds
@@ -9,7 +11,16 @@ from app.domain.errors import ApplicationError
 from app.domain.shifts import SHIFT_HOURS, SHIFT_STARTS
 
 from .common import digest, live_epoch, read_json
-from .live_view import _project, _rows, query_live, result_details
+from .live_hours import AR_COVERAGE_PENDING
+from .live_view import (
+    _project,
+    _rows,
+    ensure_hour_not_withdrawn,
+    hourly_result,
+    query_live,
+    result_details,
+    valid_id,
+)
 
 PAGE_SHIFTS = 6
 ARCHIVE_AGE = timedelta(hours=8)
@@ -25,6 +36,12 @@ def shift_start(stamp):
     )
 
 
+def shift_page_bounds(floor, end, shift_count=PAGE_SHIFTS):
+    last = shift_start(end - timedelta(microseconds=1))
+    first = max(shift_start(floor), last - timedelta(hours=SHIFT_HOURS * (shift_count - 1)))
+    return first, last
+
+
 def eligible_cutoff(settings, now):
     return (
         (now - ARCHIVE_AGE)
@@ -33,7 +50,16 @@ def eligible_cutoff(settings, now):
     )
 
 
-def archive(settings, cache, before=None, *, moment=None, publication_id=None):
+def archive(
+    settings,
+    cache,
+    before=None,
+    *,
+    moment=None,
+    publication_id=None,
+    reads=None,
+    shift_count=PAGE_SHIFTS,
+):
     now = moment or datetime.now(UTC)
     floor = live_epoch()
     if floor is None:
@@ -41,16 +67,28 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None):
             "LIVE_ARCHIVE_UNAVAILABLE", "T0 de Live no disponible.", status_code=503
         )
     cutoff = eligible_cutoff(settings, now)
+    from .live_retention import compact_page
+
     if before is not None and (before.tzinfo is not None or before != shift_start(before)):
         raise ApplicationError(
             "INVALID_ARCHIVE_CURSOR", "Seleccione un inicio de turno.", status_code=422
         )
-    end = min(cutoff, before) if before else cutoff
     if publication_id is not None and not valid_id(publication_id):
         raise ApplicationError(
             "INVALID_ARCHIVE_PUBLICATION", "Publicación inválida.", status_code=422
         )
-    q = query_live(settings, publication_id)
+    end = min(cutoff, before) if before else cutoff
+    compact = compact_page(
+        Path(settings.resolved_gold_root), floor, end, cutoff, shift_count=shift_count
+    )
+    if compact is not None and publication_id in {None, compact["publication"]}:
+        return compact
+    latest = query_live(settings, reads=reads)
+    q = (
+        query_live(settings, publication_id, reads=reads)
+        if publication_id != latest.snapshot.publication_id and publication_id
+        else latest
+    )
 
     def page():
         previous = q.snapshot.manifest.get("previous_publication_id")
@@ -64,9 +102,27 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None):
                 next_before=None,
             )
         span = timedelta(hours=SHIFT_HOURS)
-        last = shift_start(end - timedelta(microseconds=1))
-        first = max(shift_start(floor), last - (PAGE_SHIFTS - 1) * span)
-        projected = _project(q, end, now, archive_start=first)
+        first, last = shift_page_bounds(floor, end, shift_count)
+        withdrawals = (
+            _rows(
+                latest,
+                "publication_scope_status",
+                (ds.field("period_start") >= first)
+                & (ds.field("period_start") < end)
+                & (ds.field("reason_code").cast("string") == AR_COVERAGE_PENDING),
+                [("period_start", ">=", first), ("period_start", "<", end)],
+            )
+            if q is not latest
+            else None
+        )
+        projected = _project(
+            q,
+            end,
+            now,
+            archive_start=first,
+            withdrawals=withdrawals,
+            include_contributions=shift_count == PAGE_SHIFTS,
+        )
         by_start = {hour.start: hour for hour in projected.hours}
         shifts = []
         start = first
@@ -97,16 +153,21 @@ def archive(settings, cache, before=None, *, moment=None, publication_id=None):
             next_before=first if first > shift_start(floor) else None,
         )
 
-    return cache.get_or_compute(("archive", q.snapshot.publication_id, end, cutoff, floor), page)[0]
+    return cache.get_or_compute(
+        (
+            "archive",
+            q.snapshot.publication_id,
+            latest.snapshot.publication_id,
+            end,
+            cutoff,
+            floor,
+            shift_count,
+        ),
+        page,
+    )[0]
 
 
-def valid_id(value):
-    return (
-        isinstance(value, str) and len(value) == 64 and all(c in "abcdef0123456789" for c in value)
-    )
-
-
-def archived_result(settings, publication, result, *, moment=None):
+def archived_result(settings, publication, result, *, moment=None, reads=None):
     for value in (publication, result):
         if not valid_id(value):
             raise ApplicationError(
@@ -114,36 +175,38 @@ def archived_result(settings, publication, result, *, moment=None):
             )
     floor = live_epoch()
     now = moment or datetime.now(UTC)
-    q = query_live(settings, publication)
-    field = ds.field
-    scores = _rows(
-        q,
-        "quality_scores",
-        field("id_resultado").cast("string") == result,
-        [("id_resultado", "=", result)],
-    )
-    if (
-        len(scores) != 1
-        or floor is None
-        or scores[0]["fin"] <= floor
-        or scores[0]["fin"] > eligible_cutoff(settings, now)
-        or scores[0]["tipo_ventana"] != "HOUR"
-        or scores[0]["seleccion_id"] != "all"
-    ):
+    cutoff = eligible_cutoff(settings, now)
+    if floor is not None:
+        from .live_retention import compact_detail
+
+        compact = compact_detail(Path(settings.resolved_gold_root), result, floor, cutoff)
+        if compact is not None and compact["publication"] == publication:
+            return compact
+    opened = perf_counter()
+    q = query_live(settings, publication, reads=reads)
+    q.timings = []
+    pinned_at = perf_counter()
+    ensure_hour_not_withdrawn(settings, q, result, reads=reads)
+    cutoff = eligible_cutoff(settings, now)
+    if floor is None:
         raise ApplicationError(
             "RESULT_NOT_FOUND", "Resultado archivado no disponible.", status_code=404
         )
-    score = scores[0]
-    scope = _rows(
+    if reads is None:
+        return _archive_detail(q, result, floor, cutoff)
+    return reads.load(
+        ("archive", result, floor, cutoff),
         q,
-        "publication_scope_status",
-        field("scope_id").cast("string") == result,
-        [("scope_id", "=", result)],
+        lambda: _archive_detail(q, result, floor, cutoff, reads=reads),
+        "archive",
+        opened,
+        pinned_at,
     )
-    if not any(
-        row["source"] == "quality_scores" and row["period_end"] == score["corte"] for row in scope
-    ):
-        raise ApplicationError("RESULT_NOT_FOUND", "Cierre horario sin acreditar.", status_code=404)
+
+
+def _archive_detail(q, result, floor, cutoff, *, reads=None):
+    field = ds.field
+    score, scope = hourly_result(q, result, cutoff, floor)
     ref = score["reference_id"]
     references = {
         name: _rows(
@@ -162,30 +225,38 @@ def archived_result(settings, publication, result, *, moment=None):
         and digest([configuration.get("score"), configuration.get("catalogs")]) != config
     ):
         configuration = None
-    details = result_details(q, result)
-    missing = []
-    if configuration is None:
-        missing.append("configuration")
-    if ref and not references["mia_reference_sets"]:
-        missing.append("mia_reference_sets")
-    if not details["quality_score_components"]:
-        missing.append("quality_score_components")
+    details = result_details(q, result, score, reads=reads)
+    return presented_detail(
+        q.snapshot.publication_id, score, scope, references, details, configuration
+    )
+
+
+def presented_detail(publication, score, scope, references, details, configuration):
+    """Shared archive payload, including partial totals and missing dependencies."""
     from .scoring import has_official_total
 
+    missing = []
+    ref = score.get("reference_id")
+    if configuration is None:
+        missing.append("configuration")
+    if ref and not (references or {}).get("mia_reference_sets"):
+        missing.append("mia_reference_sets")
+    if not (details or {}).get("quality_score_components"):
+        missing.append("quality_score_components")
     if not has_official_total(score.get("formula_version")):
         score = {
             **score,
-            "partial_subtotal": score["total_penalty"],
+            "partial_subtotal": score.get("total_penalty"),
             "total_penalty": None,
             "normalized_score": None,
             "estado_interpretacion": "partial",
         }
     return {
-        "publication": q.snapshot.publication_id,
+        "publication": publication,
         "score": score,
-        "coverage": scope,
+        "coverage": [scope] if scope else [],
         "configuration": configuration,
-        "mia_references": references,
-        "details": details,
+        "mia_references": references or {},
+        "details": details or {},
         "missing": missing,
     }

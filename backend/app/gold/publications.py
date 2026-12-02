@@ -14,11 +14,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import portalocker
 import pyarrow as pa
 import pyarrow.dataset as ds
+import pyarrow.fs as fs
 from deltalake import CommitProperties, DeltaTable, write_deltalake
 from deltalake.transaction import Transaction
 
@@ -74,14 +76,21 @@ class Snapshot:
     root: Path
     manifest: dict
     _verified_tables: dict = field(default_factory=dict, compare=False, repr=False)
+    _scoped: bool = field(default=False, compare=False, repr=False)
+    _table_lock: Any = field(default_factory=Lock, compare=False, repr=False)
 
     @classmethod
     def open(
-        cls, root: Path, *, publication_id: str | None = None, require_gold_contract: bool = False
+        cls,
+        root: Path,
+        *,
+        publication_id: str | None = None,
+        require_gold_contract: bool = False,
+        scoped: bool = False,
     ) -> Snapshot:
         root = root.resolve(strict=True)
         _, manifest = envelope(root, publication_id)
-        snapshot = cls(root, manifest)
+        snapshot = cls(root, manifest, _scoped=scoped)
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
 
@@ -95,8 +104,9 @@ class Snapshot:
         for dependency in manifest.get("dependencies", []):
             if any(versions.get(k) != v for k, v in dependency["input_versions"].items()):
                 raise IntegrityError("Derived dependencies belong to incompatible source versions")
-        for ref in manifest["tables"]:
-            snapshot.table(ref["name"])
+        if not scoped:
+            for ref in manifest["tables"]:
+                snapshot.table(ref["name"])
         return snapshot
 
     @property
@@ -110,6 +120,10 @@ class Snapshot:
         return result
 
     def table(self, name: str) -> DeltaTable:
+        with self._table_lock:
+            return self._table(name)
+
+    def _table(self, name: str) -> DeltaTable:
         if name in self._verified_tables:
             return self._verified_tables[name]
         ref = self.ref(name)
@@ -118,12 +132,11 @@ class Snapshot:
             raise IntegrityError(f"{name}: Delta table identity changed")
         if schema_id(pa.schema(table.schema().to_arrow())) != ref["schema_id"]:
             raise IntegrityError(f"{name}: Delta schema differs from publication")
-        commit = table.history(1)[0]
         # history() may include later commits even on a version-pinned object.
         log = within(self.root, ref["uri"]) / "_delta_log" / f"{ref['delta_version']:020d}.json"
         if log.exists():
             with log.open(encoding="utf-8") as stream:
-                commit = next(
+                commit: dict[str, Any] = next(
                     (
                         obj["commitInfo"]
                         for line in stream
@@ -131,8 +144,11 @@ class Snapshot:
                     ),
                     {},
                 )
-        elif commit.get("version") != ref["delta_version"]:
-            raise IntegrityError(f"{name}: confirming commit metadata is unavailable")
+        else:
+            history = table.history(1)
+            if not history or history[0].get("version") != ref["delta_version"]:
+                raise IntegrityError(f"{name}: confirming commit metadata is unavailable")
+            commit = history[0]
         if commit.get(ref["operation_field"]) != ref["operation_id"]:
             raise IntegrityError(f"{name}: commit is not the confirmed operation")
         receipt = read_json(within(self.root, ref["receipt_reference"]))
@@ -142,12 +158,16 @@ class Snapshot:
             ref["delta_version"],
         ):
             raise IntegrityError(f"{name}: receipt does not confirm the committed version")
-        for uri in table.file_uris():
+        if not self._scoped:
+            self._verify_files(name, table.file_uris())
+        self._verified_tables[name] = table
+        return table
+
+    def _verify_files(self, name, paths):
+        for uri in paths:
             path = Path(uri).resolve()
             if not path.is_relative_to(self.root) or not path.is_file():
                 raise IntegrityError(f"{name}: referenced Delta data is missing/outside store")
-        self._verified_tables[name] = table
-        return table
 
     def batches(
         self,
@@ -160,23 +180,54 @@ class Snapshot:
         file_pruning_predicate=None,
         on_scan=None,
         on_decode=None,
+        on_candidates=None,
+        on_files=None,
         pushdown: bool = False,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         # The predicate prunes by partition value and by file statistics before decoding.
         # Timestamp pushdown skips the rest of a table. String filters stay after the
         # read: Arrow 23 has no kernel for string_view comparisons written by Delta MERGE.
-        scanner = (
-            self.table(name)
-            .to_pyarrow_dataset(file_pruning_predicate=file_pruning_predicate)
-            .scanner(
-                columns=columns if expression is None else None,
-                filter=expression if pushdown else None,
-                batch_size=batch_size,
-                # Single-threaded on purpose: batch order feeds float sums and input hashes,
-                # and parity with the frozen legacy reference depends on that order.
-                use_threads=False,
+        table = self.table(name)
+        protocol = table.protocol() if self._scoped else None
+        if (
+            protocol is not None
+            and protocol.min_reader_version == 1
+            and not protocol.reader_features
+            and not table.metadata().partition_columns
+        ):
+            # The Delta log already chose the candidate files. An unpartitioned
+            # reader-v1 table needs no per-column Arrow partition expressions.
+            paths: list[str] | tuple[()] = table.file_uris(
+                file_pruning_predicate=file_pruning_predicate
             )
+            if on_candidates is not None:
+                on_candidates(len(paths))
+            self._verify_files(name, paths)
+            dataset = ds.dataset(
+                paths,
+                schema=pa.schema(table.schema().to_arrow()),
+                format="parquet",
+                filesystem=fs.LocalFileSystem(),
+            )
+        else:
+            dataset = table.to_pyarrow_dataset(file_pruning_predicate=file_pruning_predicate)
+            paths = dataset.files if self._scoped or on_candidates is not None else ()
+            if on_candidates is not None:
+                on_candidates(len(paths))
+            if self._scoped:
+                parent = within(self.root, self.ref(name)["uri"])
+                paths = [str(parent / uri) for uri in paths]
+                self._verify_files(name, paths)
+        if self._scoped and on_files is not None:
+            on_files(paths)
+        scanner = dataset.scanner(
+            columns=columns if expression is None else None,
+            filter=expression if pushdown else None,
+            batch_size=batch_size,
+            # Single-threaded on purpose: batch order feeds float sums and input hashes,
+            # and parity with the frozen legacy reference depends on that order.
+            use_threads=False,
         )
         for batch in scanner.to_batches():
             if on_decode is not None:
@@ -689,12 +740,16 @@ class Publisher:
         self.failpoint("prepared")
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
+        withdrawn_scores = getattr(rows, "withdrawn_scores", ())
         for name in names:
             table_start = time.perf_counter()
             timings = {}
             strategy = "recovered"
             target = self.root / "tables" / name
-            scoped_hash = digest([hashes[name], scope])
+            withdrawals = withdrawn_scores if "id_resultado" in SCHEMAS[name].names else ()
+            scoped_hash = digest(
+                [hashes[name], scope, withdrawals] if withdrawals else [hashes[name], scope]
+            )
             ref = state["receipts"].get(name)
             if ref is None:
                 current = DeltaTable(str(target)) if (target / "_delta_log").exists() else None
@@ -702,6 +757,12 @@ class Publisher:
                 delete_predicate = chunk_delete_predicate(
                     name, replace_ids, hours, result_ids, fact_bounds
                 )
+                if withdrawals:
+                    withdrawn = _sql_in("id_resultado", list(withdrawals))
+                    if delete_predicate is None:
+                        delete_predicate = withdrawn
+                    elif delete_predicate:
+                        delete_predicate = f"({delete_predicate}) OR ({withdrawn})"
                 full_scope_snapshot = not scope and fact_bounds is None
                 if current is not None and last.get("gold_operation_id") != operation:
                     accepted = prior_refs.get(name)
@@ -763,6 +824,19 @@ class Publisher:
                             mode="error",
                             partition_by=partition_columns(name),
                             configuration=RETENTION,
+                            commit_properties=properties,
+                        )
+                    elif changed_keys and timings.get("compared_inserted") == len(changed_keys):
+                        strategy = "append"
+                        # These keys were checked on this exact Delta version.
+                        properties.max_commit_retries = 0
+                        write_deltalake(
+                            current,
+                            _batch_reader(
+                                name,
+                                (row for row in prepared(name) if row["scope_id"] in changed_keys),
+                            ),
+                            mode="append",
                             commit_properties=properties,
                         )
                     elif (
@@ -882,6 +956,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        _capture_live_archive(self.root, result_ids, hours)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1180,6 +1255,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        _capture_live_archive(self.root, result_ids, hours)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1191,6 +1267,21 @@ class Publisher:
                 validation_ms=validation_ms,
             ),
         }
+
+
+def _capture_live_archive(root, result_ids, hours) -> None:
+    """Queue the closures. A failure is recorded and never fails the publication."""
+    try:
+        from .live_retention import note_capture
+
+        note_capture(root, result_ids, hours)
+    except Exception as exc:
+        try:
+            from .live_retention import record_failure
+
+            record_failure(root, exc)
+        except Exception:
+            return
 
 
 def _batch_reader(name: str, rows: Iterator[dict]):
@@ -1239,9 +1330,11 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         return []
     from .evidence import MAX_MANIFEST_BYTES, SCHEMA, Evidence, evidence_files
     from .evidence_storage import publish_reference
+    from .fragment_index import FragmentIndex
 
     target = root / "evidence"
     target.mkdir(parents=True, exist_ok=True)
+    published_index = FragmentIndex(target)
     seen = set()
     if telemetry is not None:
         telemetry.update(
@@ -1251,6 +1344,7 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
             existing_copies=0,
             new_physical_bytes=0,
             accredited_subtrees=0,
+            new_tree_pages=0,
         )
 
     def copy(item):
@@ -1280,10 +1374,21 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         from .evidence import checked_file
 
         marker = within(target, f"index/ack/{ref['hash']}.json")
+        page_path = within(target, ref["uri"])
         if marker.exists():
             if read_json(marker) != ref:
                 raise IntegrityError("Gold fragment accreditation differs")
             checked_file(target, ref)
+            if telemetry is not None:
+                telemetry["accredited_subtrees"] += 1
+            return
+        if page_path.is_file():
+            # Tree pages are published after every child and fragment is durable.
+            # On replay, sync the directory in case the original writer stopped
+            # between installing this page and syncing its directory.
+            checked_file(target, ref)
+            published_index.page(ref)
+            sync(page_path.parent)
             if telemetry is not None:
                 telemetry["accredited_subtrees"] += 1
             return
@@ -1293,9 +1398,8 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         for part in page.get("parts", []):
             copy(part)
         copy(ref)
-        immutable_json(marker, ref)
-        sync(marker.parent)
-        sync(marker.parent.parent)
+        if telemetry is not None:
+            telemetry["new_tree_pages"] += 1
 
     for ref in snapshot.document["tables"]:
         if "parts_root" in ref or "family_roots" in ref:

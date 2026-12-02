@@ -35,7 +35,13 @@ class LruCache(Generic[KeyT, ValueT]):
             while len(self._items) > self._max_size:
                 self._items.popitem(last=False)
 
-    def get_or_compute(self, key: KeyT, factory: Callable[[], ValueT]) -> tuple[ValueT, bool]:
+    def get_or_compute(
+        self,
+        key: KeyT,
+        factory: Callable[[], ValueT],
+        *,
+        cache_if: Callable[[ValueT], bool] | None = None,
+    ) -> tuple[ValueT, bool]:
         """Calcula una vez una clave en vuelo y comparte su resultado con los esperantes."""
 
         if self._max_size == 0:
@@ -58,6 +64,7 @@ class LruCache(Generic[KeyT, ValueT]):
 
         try:
             value = factory()
+            keep = cache_if is None or cache_if(value)
         except Exception as error:
             with self._lock:
                 self._inflight.pop(key, None)
@@ -65,10 +72,11 @@ class LruCache(Generic[KeyT, ValueT]):
             raise
 
         with self._lock:
-            self._items[key] = value
-            self._items.move_to_end(key)
-            while len(self._items) > self._max_size:
-                self._items.popitem(last=False)
+            if keep:
+                self._items[key] = value
+                self._items.move_to_end(key)
+                while len(self._items) > self._max_size:
+                    self._items.popitem(last=False)
             self._inflight.pop(key, None)
             pending.set_result(value)
         return value, False

@@ -8,7 +8,7 @@ import platform
 import tempfile
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from errno import ENOTEMPTY
 from pathlib import Path
@@ -46,6 +46,7 @@ from .fingerprint import source_fingerprint
 from .freshness import source_freshness
 from .incremental import Prepared, window_key
 from .metrics import Window, ar_bases, live_windows, mia_bases, production_windows, zc_bases
+from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
 from .schemas import KEYS, SCHEMAS, check_row
 from .scoring import ScoreResult, calculate, validate_config
@@ -84,6 +85,18 @@ def _coverage_ready(snapshot, p, window, pending, required=None):
         return False
     for family in required:
         matching = [r for r in scopes if r["source"] == family and r["estado"] == "READY"]
+        if family == "LISTA_AR" and any(r.get("ar_event_source") for r in matching):
+            if not any(
+                r.get("ar_event_source")
+                and not any(
+                    (left is None or context.stamp(left) < coverage_window.cutoff)
+                    and (right is None or context.stamp(right) > coverage_window.start)
+                    for left, right in r.get("ar_review_intervals", ())
+                )
+                for r in matching
+            ):
+                return False
+            continue
         if not any(
             covers(r, coverage_window)
             if "confirmed_slots" in r
@@ -562,7 +575,11 @@ def _score_job(payload: dict) -> dict:
                 last_discovery=payload["last_discovery"],
                 windows=payload.get("windows"),
                 ar_conflicts=payload.get("ar_conflicts", ()),
+                mia_facts=(fact_rows["mia_inspections"], fact_rows["mia_rejections"]),
                 live_mia="mia_reference" in payload,
+                score_policy=payload.get("score_policy"),
+                score_root=payload.get("score_root"),
+                policy_cutoff=payload["cutoff"],
                 production_clock=clock,
                 windows_timing=windows_timing,
             )
@@ -657,7 +674,11 @@ def _score_production(
     last_discovery,
     windows=None,
     ar_conflicts=(),
+    mia_facts=(),
     live_mia=False,
+    score_policy=None,
+    score_root=None,
+    policy_cutoff=None,
     production_clock,
     windows_timing,
 ):
@@ -667,6 +688,7 @@ def _score_production(
     if not windows:
         pending.append(context.issue("quality_scores", "NO_OPERATIVE_WINDOW", p["id_produccion"]))
     segment = segments.get(p["codigo_modelo_botella"], {})
+    config_cache = {}
     for w in windows:
         clock = _Stopwatch()
         with clock.stage("mia_bases"):
@@ -678,7 +700,12 @@ def _score_production(
         try:
             with clock.stage("ar_bases"):
                 a = ar_bases(
-                    tables["ar_intervals"], capacities, w, production=p, conflicts=ar_conflicts
+                    tables["ar_intervals"],
+                    capacities,
+                    w,
+                    production=p,
+                    conflicts=ar_conflicts,
+                    independent=live_mia,
                 )
         except PendingBasis as exc:
             a = None
@@ -691,6 +718,14 @@ def _score_production(
         tables.setdefault("zc_window_bases", []).extend(z)
         with clock.stage("coverage"):
             component_coverage = _component_coverage(snapshot, p, w, pending) if live_mia else None
+            if component_coverage is not None and w.cutoff < w.end:
+                for component, groups in (("MIA", mia_facts), ("ZC", (tables["zc_observations"],))):
+                    if component not in component_coverage and any(
+                        row["periodo_inicio"] < w.cutoff < row["periodo_fin"]
+                        for rows in groups
+                        for row in rows
+                    ):
+                        component_coverage[component] = f"{component}_TRANSITION_SAMPLE_UNRESOLVED"
             ready = live_mia or _coverage_ready(snapshot, p, w, pending)
         if (
             not live_mia
@@ -703,6 +738,19 @@ def _score_production(
                 result = _preserved_result(w, previous_scores, old_tables)
         else:
             with clock.stage("calculate"):
+                window_id, window_config = config_id, config
+                if score_policy is not None:
+                    from .score_policy import window_configuration
+
+                    window_id, window_config = window_configuration(
+                        w,
+                        previous_scores.get(w.identity),
+                        policy_cutoff,
+                        (config_id, config),
+                        score_policy,
+                        score_root,
+                        config_cache,
+                    )
                 result = calculate(
                     w,
                     mia=m,
@@ -711,8 +759,8 @@ def _score_production(
                     reference=live_references.get(w.cutoff, ref)
                     if live_references is not None
                     else ref,
-                    config=config,
-                    config_id=config_id,
+                    config=window_config,
+                    config_id=window_id,
                     profile_confirmed=segment.get("estado_correspondencia") == "CONFIRMED"
                     and segment.get("estado_dar") != "PENDING",
                     configuration_status="PROVISIONAL_DAR"
@@ -793,6 +841,7 @@ class SpilledTables(dict):
         self.hours: tuple[tuple[str, datetime], ...] | None = None
         self.fact_bounds: tuple[tuple[str, datetime, datetime], ...] | None = None
         self.result_ids: tuple[str, ...] | None = None
+        self.withdrawn_scores: tuple[str, ...] = ()
 
     def mark(self, name: str) -> None:
         self.spilled.add(name)
@@ -973,6 +1022,68 @@ def _reference_rows(snapshot, name, max_rows):
     if snapshot is None or name not in {ref["name"] for ref in snapshot.manifest["tables"]}:
         return []
     return snapshot.rows(name, max_rows=max_rows)
+
+
+def _live_mia_references(previous, requests, segments, catalog, budget, path, telemetry):
+    import sqlite3
+
+    import pyarrow as pa
+    from deltalake.exceptions import DeltaError
+
+    def calculate(lookup, prefix=None):
+        stored = {"sets": [], "values": [], "members": []}
+        effective = {}
+        for when, samples, historical, reuse, publish in requests:
+            sets, values = lookup(when)
+            rows, effective[when] = mia_statistics.live_statistics(
+                samples,
+                when,
+                previous_sets=sets,
+                previous_values=values,
+                historical=historical,
+                segments=segments,
+                catalog=catalog,
+                reuse_cut_sample=reuse,
+                prefix=prefix,
+            )
+            if publish:
+                stored = rows
+        return stored, effective
+
+    if not requests:
+        return calculate(lambda _: ([], []))
+    if path is not None:
+        try:
+            with index_lock(path), closing(LiveMoments(path)) as index:
+                ready = index.advance(previous)
+                if ready:
+                    result = calculate(index.at_cut, index.before_cut)
+                telemetry["mia_reference_index"] = {
+                    "mode": "incremental" if ready else "bootstrap",
+                    "rows_decoded": index.decoded,
+                    "parquet_candidates": index.files,
+                    "moment_nodes_read": index.nodes_read,
+                }
+                if ready:
+                    return result
+        except (
+            IntegrityError,
+            OSError,
+            ValueError,
+            sqlite3.Error,
+            DeltaError,
+            pa.ArrowException,
+            portalocker.exceptions.LockException,
+        ) as exc:
+            telemetry["mia_reference_index"] = {"mode": "fallback", "error": str(exc)}
+    # Until bootstrap catches the confirmed pin, retain the previous read path
+    # and precisely the same arithmetic used by the index during replay.
+    sets = _reference_rows(previous, "mia_reference_sets", budget)
+    values = _reference_rows(previous, "mia_reference_values", budget)
+    telemetry.setdefault("mia_reference_index", {"mode": "fallback"})["fallback_rows"] = len(
+        sets
+    ) + len(values)
+    return calculate(lambda _: (sets, values))
 
 
 def _live_mia_samples(snapshot, store, selected, windows, pending):
@@ -1266,6 +1377,9 @@ def build(
     mia_reference_mode: str | None = None,
     validate_result: bool = True,
     review_hour: lanes.HourChunk | None = None,
+    mia_moments_path: Path | None = None,
+    score_policy=None,
+    score_root=None,
 ) -> tuple[SpilledTables | None, list[dict]]:
     """Score one lane. `all` is the manual full build; live and history score a chunk."""
     validate_config(config)
@@ -1473,6 +1587,87 @@ def build(
         config_id = digest([config, bundle])
         catalog_version = digest(catalog_bundle)
         scope_rows: list[dict] = []
+        if lane == "live" and isinstance(snapshot, Evidence):
+            from .live_hours import AR_COVERAGE_PENDING
+            from .scoring import without_ar
+
+            invalidations = snapshot.document.get("ar_invalidations", ())
+            published.withdrawn_scores = tuple(row[0] for row in invalidations)
+            if previous is not None and invalidations:
+                import pyarrow.dataset as ds
+
+                ids = list(published.withdrawn_scores)
+                prior = {
+                    name: previous.rows(
+                        name,
+                        expression=ds.field("id_resultado").cast("string").isin(ids),
+                        file_pruning_predicate=[("id_resultado", "in", ids)],
+                        max_rows=max_total_rows,
+                    )
+                    for name in (
+                        "quality_scores",
+                        "quality_score_components",
+                        "mia_score_details",
+                        "zc_score_details",
+                    )
+                }
+                retained_references = set()
+                retained_zc = set()
+                for score in prior["quality_scores"]:
+                    identity = score["id_resultado"]
+                    partial, components = without_ar(
+                        score,
+                        [
+                            r
+                            for r in prior["quality_score_components"]
+                            if r["id_resultado"] == identity
+                        ],
+                    )
+                    if partial is None:
+                        continue
+                    owner = score["id_produccion"]
+                    _store_row(store, "quality_scores", owner, partial)
+                    if partial["reference_id"]:
+                        retained_references.add(partial["reference_id"])
+                    for row in components:
+                        _store_row(store, "quality_score_components", owner, row)
+                    retained = {r["componente"] for r in components}
+                    for component in retained:
+                        name = f"{component.lower()}_score_details"
+                        for row in prior[name]:
+                            if row["id_resultado"] == identity:
+                                _store_row(store, name, owner, row)
+                                if component == "ZC":
+                                    retained_zc.add(row["basis_reference"])
+                for name, column, keys in (
+                    ("mia_reference_sets", "reference_id", retained_references),
+                    ("zc_window_bases", "id_base_zc", retained_zc),
+                ):
+                    if not keys:
+                        continue
+                    values = sorted(keys)
+                    for row in previous.rows(
+                        name,
+                        expression=ds.field(column).cast("string").isin(values),
+                        file_pruning_predicate=[(column, "in", values)],
+                        max_rows=max_total_rows,
+                    ):
+                        _store_row(store, name, row.get("id_produccion"), row)
+            scope_rows.extend(
+                _scope_row(
+                    key,
+                    identity,
+                    "quality_scores",
+                    origin,
+                    datetime.fromisoformat(left),
+                    datetime.fromisoformat(right),
+                    "WAITING_DEPENDENCY",
+                    AR_COVERAGE_PENDING,
+                    snapshot.publication_id,
+                    last_discovery,
+                )
+                for key, identity, origin, left, right in invalidations
+            )
         score_windows = defaultdict(list)
         for chunk in hour_plan or ():
             if not chunk.facts_only:
@@ -1483,7 +1678,6 @@ def build(
         if mia_reference_mode is not None:
             with clock.stage("previous"):
                 minimum = int(config["mia"]["historical_scope"]["min_samples"])
-                previous_sets = _reference_rows(previous, "mia_reference_sets", max_total_rows)
                 if mia_reference_mode == "live":
                     with clock.stage("reference_history"):
                         historical = mia_statistics.historical_index(
@@ -1511,37 +1705,28 @@ def build(
                             snapshot, store, selected, current_windows, pending
                         )
                     with clock.stage("reference_statistics"):
-                        previous_values = _reference_rows(
-                            previous, "mia_reference_values", max_total_rows
-                        )
-                        parameters = dict(
-                            previous_sets=previous_sets,
-                            previous_values=previous_values,
-                            historical=historical,
-                            segments=segments,
-                            catalog=catalog_version,
-                        )
+                        requests = []
                         if current_windows:
-                            published_refs, effective[cutoff] = mia_statistics.live_statistics(
-                                samples,
-                                cutoff,
-                                **parameters,
-                                reuse_cut_sample=review_hour is not None,
+                            requests.append(
+                                (cutoff, samples, historical, review_hour is not None, True)
                             )
-                        else:
-                            published_refs = {"sets": [], "members": [], "values": []}
                         for when, review_windows in sorted(prior_windows.items()):
                             earlier = [p for p in selected if p["id_produccion"] in review_windows]
                             measurements = _live_mia_samples(
                                 snapshot, store, earlier, review_windows, pending
                             )
-                            _, effective[when] = mia_statistics.live_statistics(
-                                measurements,
-                                when,
-                                **{**parameters, "historical": {}},
-                                reuse_cut_sample=True,
-                            )
+                            requests.append((when, measurements, {}, True, False))
+                        published_refs, effective = _live_mia_references(
+                            previous,
+                            requests,
+                            segments,
+                            catalog_version,
+                            max_total_rows,
+                            mia_moments_path,
+                            score_stats,
+                        )
                 else:
+                    previous_sets = _reference_rows(previous, "mia_reference_sets", max_total_rows)
                     published_refs = mia_statistics.historical_statistics(
                         prods,
                         segments,
@@ -1585,6 +1770,8 @@ def build(
                 "coverage": snapshot.manifest["coverage"],
                 "recalculate_closed_ids": recalculate_closed_ids,
             }
+            if score_policy is not None:
+                payload.update(score_policy=score_policy, score_root=score_root)
             if hour_plan is not None:
                 payload["windows"] = score_windows[production["id_produccion"]]
             if mia_reference_mode == "live":
@@ -1903,6 +2090,7 @@ def _run(
     spill_db_bytes: int | None = None,
     current_slot_seconds: int | None = None,
     mia_reference_mode: str | None = None,
+    score_policy=None,
 ) -> dict:
     input_root, output_root = input_root.resolve(strict=True), output_root.resolve()
     if (
@@ -1921,6 +2109,17 @@ def _run(
     ):
         raise IntegrityError("Historical recalculation requires explicit productions and a reason")
     effective_config_id = digest([config, bundle])
+    if recovery is not None:
+        score_policy = recovery[1].get("score_policy")
+    if score_policy is not None:
+        score_policy = [
+            event
+            for event in score_policy
+            if datetime.fromisoformat(event["effective_from"]) <= cutoff
+        ]
+        if score_policy:
+            effective_config_id = score_policy[-1]["config_id"]
+
     if lane == "live" and recovery is None:
         caught_up = _live_caught_up(
             input_root,
@@ -2010,6 +2209,7 @@ def _run(
                     "recalculation": recalculation,
                     "lane": lane,
                     "current_slot_seconds": current_slot_seconds,
+                    "score_policy": score_policy,
                     "mia_reference_mode": mia_reference_mode,
                 }
                 state_path = output_root / "runs" / f"{state['work_id']}.json"
@@ -2060,6 +2260,9 @@ def _run(
                 spill_db_bytes=spill_db_bytes,
                 current_slot_seconds=current_slot_seconds,
                 mia_reference_mode=mia_reference_mode,
+                mia_moments_path=index_path(output_root),
+                score_policy=score_policy,
+                score_root=output_root,
                 validate_result=False,  # Publisher validates the final rows before any commit.
             )
             if tables is None:
@@ -2091,7 +2294,10 @@ def _run(
                 with commit:
                     # Bounded first snapshot; the writer also supports explicit
                     # per-scope replacement.
-                    publication_config = digest([bundle, config, code_id, recalculation])
+                    publication_key = [bundle, config, code_id, recalculation]
+                    if score_policy:
+                        publication_key.append(score_policy)
+                    publication_config = digest(publication_key)
                     replace_ids = getattr(tables, "replace_ids", None)
                     hours = getattr(tables, "hours", None)
                     result_ids = getattr(tables, "result_ids", None)

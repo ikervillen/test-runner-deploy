@@ -1,19 +1,36 @@
-import { useEffect, useState } from "react";
-import { api } from "@/services/api";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, ApiRequestError } from "@/services/api";
 import type { LiveArchive, LiveResult, LiveScores } from "@/services/api";
-import { ArchivePosition, archivePoints } from "./ArchivePosition";
+import { ArchivePosition } from "./ArchivePosition";
+import { HourlyDetails } from "./HourlyDetails";
+import { forgetViews, loadView, saveView } from "./lastValid";
 import {
   chartAxis,
+  chartAxisWidth,
   chartBottom,
   chartCeiling,
   chartGrid,
   chartHeight,
   chartInk,
+  chartLabelSize,
+  chartLabelWeight,
   chartTicks,
   chartTop,
   chartTrace,
   useChartWidth,
 } from "./liveChart";
+
+import { subscribeLive } from "./liveEvents";
+import { LiveDetails } from "./liveDetails";
+
+import {
+  activeProduction,
+  adjacentScore,
+  changeLabel,
+  hourMarker,
+  productionPoints,
+  useProductionArchive,
+} from "./liveProductionTrend";
 
 const labels: Record<string, string> = {
   partial: "Parcial",
@@ -22,13 +39,38 @@ const labels: Record<string, string> = {
   open: "En curso",
 };
 
-const details: Record<string, string> = {
-  quality_score_components: "Componentes",
-  mia_score_details: "MIA",
-  aql_score_details: "AQL",
-  dar_score_details: "DAR",
-  zc_score_details: "Rendimiento ZC",
+const reasons: Record<string, string> = {
+  AR_CAVITY_UNRESOLVED: "Cavidad AR sin identificar",
+  AR_MOULD_IDENTITY_PENDING: "Identidad del molde AR pendiente",
+  AR_MOULD_ATTRIBUTION_PENDING: "Atribución del molde AR en conflicto",
+  AR_SOURCE_COVERAGE_PENDING: "Cobertura Silver de avisos AR pendiente",
+  CAPACITY_COVERAGE_GAP: "Intervalo sin capacidad acreditada",
+  HOURLY_HANDOVER_AMBIGUOUS: "Relevo sin un cierre horario inequívoco",
+  LISTA_RECH_BASE_MISSING: "Base de inspecciones MIA pendiente",
+  MIA_REFERENCE_PENDING: "Referencia estadística MIA pendiente",
+  MIA_SOURCE_COVERAGE_PENDING: "Cobertura Silver de MIA pendiente",
+  MIA_TRANSITION_SAMPLE_UNRESOLVED:
+    "Muestra de inspección cruza el corte del relevo",
+  SOURCE_COVERAGE_PENDING: "Cobertura Silver pendiente",
+  ZC_SOURCE_COVERAGE_PENDING: "Cobertura Silver de ZC pendiente",
+  ZC_THEORETICAL_BASE_MISSING: "Base teórica ZC pendiente",
+  ZC_TRANSITION_SAMPLE_UNRESOLVED: "Muestra ZC cruza el corte del relevo",
 };
+
+function closureDescription(row: LiveResult) {
+  const codes = row.reason?.split(";").filter(Boolean) ?? [];
+  return [
+    row.model,
+    row.production,
+    row.cutoff && `${stamp(row.start)}–${stamp(row.cutoff)}`,
+    ...codes.map((code) => {
+      const label = reasons[code.split(":")[0]];
+      return label ? `${label} (${code})` : code;
+    }),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 // Mesa de control: columns and order of the approved hourly table.
 const components = [
@@ -68,18 +110,20 @@ const classification = (row: LiveResult) =>
 function HourlyTrend({
   hours,
   rows,
+  markers,
   ceiling,
   selected,
   onSelect,
 }: {
   hours: LiveScores["hours"];
   rows: LiveResult[][];
+  markers: ReturnType<typeof hourMarker>[];
   ceiling: number;
   selected?: string | null;
   onSelect: (row: LiveResult) => void;
 }) {
   const { ref, width } = useChartWidth(280);
-  const left = 1;
+  const left = 32;
   const right = width - 10;
   const top = chartTop;
   const bottom = chartBottom;
@@ -102,225 +146,362 @@ function HourlyTrend({
   const x = (index: number) => left + (index + 0.5) * step;
   const y = (value: number) => bottom - (value / ceiling) * (bottom - top);
   return (
-    <svg
-      ref={ref}
-      className="block h-[260px] w-full"
-      viewBox={`0 0 ${width} ${chartHeight}`}
-      role="img"
-      aria-label="Evolución horaria de la penalización total"
-    >
-      {hours.map((hour, i) => (
-        <rect
-          key={hour.start}
-          x={left + i * step}
-          y={top}
-          width={step}
-          height={bottom - top}
-          fill={hour.state === "open" ? "#eaf2f6" : i % 2 ? "#f4f6f5" : "#fff"}
-          stroke="#dce4e0"
-          strokeWidth=".5"
-        />
-      ))}
-      {chartTicks(ceiling).map((value) => (
-        <line
-          key={value}
-          x1={left}
-          x2={right}
-          y1={y(value)}
-          y2={y(value)}
-          stroke={chartGrid}
-        />
-      ))}
-      <path
-        d={`M${left},${top}V${bottom}H${right}V${top}`}
-        fill="none"
-        stroke={chartAxis}
-      />
-      <text
-        x={right}
-        y={top - 10}
-        textAnchor="end"
-        fill={chartTrace}
-        fontSize="12"
-        fontWeight="600"
+    <div>
+      <svg
+        ref={ref}
+        className="block h-[260px] w-full"
+        viewBox={`0 0 ${width} ${chartHeight}`}
+        role="img"
+        aria-label="Evolución horaria de la penalización total"
       >
-        Actual
-      </text>
-      {hours.map((hour, i) => (
-        <g key={hour.start}>
-          {showTick(i) && (
-            <text
-              x={x(i)}
-              y={bottom + 21}
-              textAnchor="middle"
-              fill={chartInk}
-              fontSize="12"
-            >
-              {stamp(hour.end)}
-            </text>
-          )}
-          {points[i].length === 1 &&
-            i > 0 &&
-            points[i - 1].length === 1 &&
-            points[i][0].production === points[i - 1][0].production && (
-              <line
-                x1={x(i - 1)}
-                y1={y(points[i - 1][0].total_penalty!)}
-                x2={x(i)}
-                y2={y(points[i][0].total_penalty!)}
-                stroke={chartTrace}
-                strokeWidth="2.3"
-              />
+        {hours.map((hour, i) => (
+          <rect
+            key={hour.start}
+            x={left + i * step}
+            y={top}
+            width={step}
+            height={bottom - top}
+            fill={
+              markers[i].handover
+                ? "#ffec9f"
+                : markers[i].missing
+                  ? "#fff8dc"
+                  : hour.state === "open"
+                    ? "#eaf2f6"
+                    : i % 2
+                      ? "#f4f6f5"
+                      : "#fff"
+            }
+            stroke="#dce4e0"
+            strokeWidth=".5"
+          >
+            {markers[i].title && (
+              <title>
+                {stamp(hour.start)}–{stamp(hour.end)} · {markers[i].title}
+              </title>
             )}
-        </g>
-      ))}
-      {points.map((entries, i) =>
-        entries.map((row, j) => {
-          const cx = x(i) + (j - (entries.length - 1) / 2) * 8;
-          const cy = y(row.total_penalty!);
-          const highlighted = selected
-            ? selected === row.result_id
-            : row === latest;
-          return (
-            <g
-              key={row.result_id ?? row.production}
-              className="cursor-pointer"
-              onClick={() => onSelect(row)}
+          </rect>
+        ))}
+        {chartTicks(ceiling).map((value) => (
+          <g key={value}>
+            <line
+              x1={left}
+              x2={right}
+              y1={y(value)}
+              y2={y(value)}
+              stroke={chartGrid}
+            />
+            <text
+              x={left - 5}
+              y={y(value) + 4}
+              textAnchor="end"
+              fill={chartInk}
+              fontSize={chartLabelSize}
+              fontWeight={chartLabelWeight}
             >
-              {highlighted && (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={8.2}
-                  fill="none"
+              {number.format(value)}
+            </text>
+          </g>
+        ))}
+        <path
+          d={`M${left},${top}V${bottom}H${right}V${top}`}
+          fill="none"
+          stroke={chartAxis}
+          strokeWidth={chartAxisWidth}
+        />
+        <text
+          x={right}
+          y={top - 10}
+          textAnchor="end"
+          fill={chartTrace}
+          fontSize={chartLabelSize}
+          fontWeight={chartLabelWeight}
+        >
+          Actual
+        </text>
+        {hours.map((hour, i) => (
+          <g key={hour.start}>
+            {showTick(i) && (
+              <text
+                x={x(i)}
+                y={bottom + 21}
+                textAnchor="middle"
+                fill={chartInk}
+                fontSize={chartLabelSize}
+                fontWeight={chartLabelWeight}
+              >
+                {stamp(hour.end)}
+              </text>
+            )}
+            {points[i].length === 1 &&
+              i > 0 &&
+              points[i - 1].length === 1 &&
+              adjacentScore(
+                hours[i - 1],
+                hour,
+                points[i - 1][0],
+                points[i][0],
+              ) && (
+                <line
+                  x1={x(i - 1)}
+                  y1={y(points[i - 1][0].total_penalty!)}
+                  x2={x(i)}
+                  y2={y(points[i][0].total_penalty!)}
                   stroke={chartTrace}
-                  strokeWidth="1.4"
+                  strokeWidth="2.3"
                 />
               )}
-              <circle
-                data-result={row.result_id ?? undefined}
-                cx={cx}
-                cy={cy}
-                r={highlighted ? 5.2 : 3.7}
-                fill={classification(row)[1]}
-                stroke="white"
-                strokeWidth="1.5"
+          </g>
+        ))}
+        {points.map((entries, i) =>
+          entries.map((row, j) => {
+            const cx = x(i) + (j - (entries.length - 1) / 2) * 8;
+            const cy = y(row.total_penalty!);
+            const highlighted = selected
+              ? selected === row.result_id
+              : row === latest;
+            return (
+              <g
+                key={row.result_id ?? row.production}
+                className="cursor-pointer"
+                onClick={() => onSelect(row)}
+              >
+                {highlighted && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={8.2}
+                    fill="none"
+                    stroke={chartTrace}
+                    strokeWidth="1.4"
+                  />
+                )}
+                <circle
+                  data-result={row.result_id ?? undefined}
+                  cx={cx}
+                  cy={cy}
+                  r={highlighted ? 5.2 : 3.7}
+                  fill={classification(row)[1]}
+                  stroke="white"
+                  strokeWidth="1.5"
+                />
+                <title>
+                  {stamp(hours[i].end)} · {row.production} ·{" "}
+                  {number.format(row.total_penalty!)}
+                </title>
+              </g>
+            );
+          }),
+        )}
+      </svg>
+      {markers.some((mark) => mark.missing || mark.handover) && (
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-[#53645d]">
+          {markers.some((mark) => mark.missing) && (
+            <span>
+              <span
+                aria-hidden="true"
+                className="mr-1 inline-block h-2.5 w-2.5 border border-[#d1b75c] bg-[#fff8dc]"
               />
-              <title>
-                {stamp(hours[i].end)} · {row.production} ·{" "}
-                {number.format(row.total_penalty!)}
-              </title>
-            </g>
-          );
-        }),
+              Sin score completo
+            </span>
+          )}
+          {markers.some((mark) => mark.handover) && (
+            <span>
+              <span
+                aria-hidden="true"
+                className="mr-1 inline-block h-2.5 w-2.5 border border-[#a9790d] bg-[#ffec9f]"
+              />
+              Cambio acreditado
+            </span>
+          )}
+        </div>
       )}
-    </svg>
+    </div>
   );
 }
 
+const minutesSince = (stamp: number) =>
+  Math.max(0, Math.floor((Date.now() - stamp) / 60_000));
+const accessDenied = (error: unknown) =>
+  error instanceof ApiRequestError &&
+  (error.status === 401 || error.status === 403);
+
 export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
-  const [archive, setArchive] = useState<LiveArchive | null>(null);
+  const archiveKey = historyOnly ? "archive" : "archive-trend";
+  const [savedArchive] = useState(() => loadView<LiveArchive>(archiveKey));
+  const [archive, setArchive] = useState<LiveArchive | null>(
+    savedArchive?.payload ?? null,
+  );
+  const [archiveAt, setArchiveAt] = useState(savedArchive?.receivedAt);
+  const [archiveCached, setArchiveCached] = useState(Boolean(savedArchive));
   const [archiveError, setArchiveError] = useState(false);
   const [before, setBefore] = useState<string | null>(null);
+  const [savedLive] = useState(() =>
+    historyOnly ? null : loadView<LiveScores>("live"),
+  );
+  const [view, setView] = useState<LiveScores | null>(
+    savedLive?.payload ?? null,
+  );
+  const [viewAt, setViewAt] = useState(savedLive?.receivedAt);
+  const [viewCached, setViewCached] = useState(Boolean(savedLive));
+  const [error, setError] = useState(false);
+  const [chosenByPosition, setChosenByPosition] = useState<
+    Partial<
+      Record<string, { row: LiveResult; hour: string; component?: string }>
+    >
+  >({});
+  const [details] = useState(
+    () =>
+      new LiveDetails(() => {
+        forgetViews();
+        setArchive(null);
+        setView(null);
+        setChosenByPosition({});
+        setError(true);
+      }),
+  );
+  const [events] = useState(() => new EventTarget());
+  useEffect(
+    () => subscribeLive(events, () => details.deny()),
+    [events, details],
+  );
   useEffect(() => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let running = false;
+    let changed = false;
     async function refreshArchive() {
+      if (running) {
+        changed = true;
+        return;
+      }
+      running = true;
+      const authorization = details.authorization;
       try {
-        const data = await api.getLiveArchive(before, controller.signal);
-        if (!controller.signal.aborted) {
+        const data = await api.getLiveArchive(
+          before,
+          controller.signal,
+          historyOnly ? undefined : 21,
+        );
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          const stamp = Date.now();
+          if (!before) saveView(archiveKey, data, stamp);
           setArchive(data);
+          setArchiveAt(stamp);
+          setArchiveCached(false);
           setArchiveError(false);
         }
-      } catch {
-        if (!controller.signal.aborted) setArchiveError(true);
+      } catch (error) {
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          if (accessDenied(error)) details.deny();
+          setArchiveError(true);
+        }
       } finally {
-        if (!controller.signal.aborted && !before)
-          timer = setTimeout(refreshArchive, 300000);
+        running = false;
+        if (!controller.signal.aborted && changed) {
+          changed = false;
+          void refreshArchive();
+        }
       }
     }
+    if (!before || historyOnly)
+      events.addEventListener("archive", refreshArchive);
     void refreshArchive();
     return () => {
       controller.abort();
-      clearTimeout(timer);
+      events.removeEventListener("archive", refreshArchive);
     };
-  }, [before]);
-  const [view, setView] = useState<LiveScores | null>(null);
-  const [error, setError] = useState(false);
-  const [chosen, setChosen] = useState<{
-    row: LiveResult;
-    publication: string;
-    component?: string;
-  } | null>(null);
-  const [detail, setDetail] = useState<Record<
-    string,
-    Record<string, unknown>[]
-  > | null>(null);
-  const [detailError, setDetailError] = useState(false);
+  }, [archiveKey, before, details, events, historyOnly]);
   useEffect(() => {
     if (historyOnly) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let running = false;
+    let changed = false;
     async function refresh() {
+      if (running) {
+        changed = true;
+        return;
+      }
+      running = true;
+      const authorization = details.authorization;
       try {
         const data = await api.getLiveScores(controller.signal);
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          const stamp = Date.now();
+          details.observe(data);
+          saveView("live", data, stamp);
           setView(data);
-          setChosen((current) => {
-            if (!current || current.publication === data.publication_id)
-              return current;
-            const row = data.hours
-              .flatMap((hour) => hour.results)
-              .find((row) => row.result_id === current.row.result_id);
-            return row
-              ? { ...current, row, publication: data.publication_id }
-              : null;
-          });
+          setViewAt(stamp);
+          setViewCached(false);
           setError(false);
         }
-      } catch {
-        if (!controller.signal.aborted) setError(true);
+      } catch (error) {
+        if (
+          !controller.signal.aborted &&
+          authorization === details.authorization
+        ) {
+          if (accessDenied(error)) details.deny();
+          setError(true);
+        }
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 30000);
+        running = false;
+        if (!controller.signal.aborted && changed) {
+          changed = false;
+          void refresh();
+        }
       }
     }
+    events.addEventListener("live", refresh);
     void refresh();
     return () => {
       controller.abort();
-      clearTimeout(timer);
+      events.removeEventListener("live", refresh);
+      details.clear();
     };
-  }, [historyOnly]);
-  useEffect(() => {
-    let active = true;
-    setDetail(null);
-    setDetailError(false);
-    if (chosen?.row.result_id) {
-      void api
-        .getLiveDetail(chosen.publication, chosen.row.result_id)
-        .then((data) => {
-          if (active) setDetail(data);
-        })
-        .catch(() => {
-          if (active) setDetailError(true);
-        });
-    }
-    return () => {
-      active = false;
-    };
-  }, [chosen]);
-  const maximum = Math.max(
-    0,
-    ...(view?.hours.flatMap((hour) =>
-      hour.state === "closed"
-        ? hour.results.map((row) => row.total_penalty ?? 0)
-        : [],
-    ) ?? []),
+  }, [details, events, historyOnly]);
+  const oldestActive = useMemo(
+    () =>
+      historyOnly
+        ? null
+        : (positions
+            .flatMap(
+              ([line, machine]) =>
+                activeProduction(view, line, machine)?.start ?? [],
+            )
+            .sort()[0] ?? null),
+    [view, historyOnly],
+  );
+  const denyArchive = useCallback(() => details.deny(), [details]);
+  const trendArchive = useProductionArchive(archive, oldestActive, denyArchive);
+  const positionTrends = useMemo(
+    () =>
+      positions.map(([line, machine]) =>
+        productionPoints(
+          trendArchive,
+          view?.hours ?? [],
+          activeProduction(view, line, machine),
+        ),
+      ),
+    [trendArchive, view],
   );
   const ceiling = chartCeiling(
     Math.max(
-      maximum,
-      ...positions.flatMap(([line, machine]) =>
-        archivePoints(archive, line, machine).map((point) => point.value ?? 0),
+      0,
+      ...(view?.hours.flatMap((hour) =>
+        hour.state === "closed"
+          ? hour.results.map((row) => row.total_penalty ?? 0)
+          : [],
+      ) ?? []),
+      ...positionTrends.flatMap((points) =>
+        points.map((point) => point.value ?? 0),
       ),
     ),
   );
@@ -351,6 +532,19 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
             : "Gold Live no disponible."}
         </p>
       )}
+      {view && (viewCached || error) && viewAt !== undefined && (
+        <p role="status">
+          Live · copia sin verificar desde hace {minutesSince(viewAt)} min.
+        </p>
+      )}
+      {archive &&
+        (archiveCached || archiveError) &&
+        archiveAt !== undefined && (
+          <p role="status">
+            Histórico · copia sin verificar desde hace {minutesSince(archiveAt)}{" "}
+            min.
+          </p>
+        )}
       {view?.stale && (
         <p role="status">La publicación Gold está desactualizada.</p>
       )}
@@ -388,13 +582,57 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
         ))}
       {view &&
         !historyOnly &&
-        positions.map(([line, machine, label]) => {
+        positions.map(([line, machine, label], index) => {
+          const position = `${line}:${machine}`;
+          const chosen = chosenByPosition[position];
+          const chosenHour = view.hours.find(
+            (hour) => hour.start === chosen?.hour,
+          );
+          const currentRow = chosenHour?.results.find(
+            (row) =>
+              row.line === line &&
+              row.machine === machine &&
+              row.production === chosen?.row.production,
+          );
+          const unavailable = !chosenHour
+            ? "Este cierre ha salido de la ventana Live."
+            : !currentRow?.result_id
+              ? "Este resultado ha sido retirado o está pendiente de acreditación en Gold."
+              : undefined;
+          const changes = (view.production_changes ?? []).filter(
+            (change) =>
+              change.line === line &&
+              change.machine === machine &&
+              view.hours.some(
+                (hour) => change.at >= hour.start && change.at < hour.end,
+              ),
+          );
+          const latestChange = changes[changes.length - 1];
+          const active = view.active_productions?.find(
+            (item) => item.line === line && item.machine === machine,
+          );
+          const modelLabel = view.stale
+            ? "Modelo sin actualizar"
+            : active?.state === "ambiguous"
+              ? "Producción sin confirmar"
+              : active?.zf_ambiguous
+                ? `ZC · ${active.model ?? "sin confirmar"} | ZF · sin confirmar`
+                : active?.zf_model && active.zf_model !== active.model
+                  ? `ZC · ${active.model ?? "sin confirmar"} | ZF · ${active.zf_model}`
+                  : active?.model
+                    ? `Modelo ${active.model}`
+                    : active || !view.active_productions
+                      ? "Modelo no disponible"
+                      : "Sin producción activa acreditada";
           const rows = view.hours.map((hour) =>
             hour.state === "open"
               ? []
               : hour.results.filter(
                   (row) => row.line === line && row.machine === machine,
                 ),
+          );
+          const markers = view.hours.map((hour, i) =>
+            hourMarker(hour, rows[i], changes),
           );
           const headline = rows
             .slice()
@@ -407,8 +645,12 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                 ),
             )[0];
           const select = (row: LiveResult, component?: string) => {
-            if (row.result_id)
-              setChosen({ row, publication: view.publication_id, component });
+            const hour = view.hours.find((hour) => hour.results.includes(row));
+            if (row.result_id && hour)
+              setChosenByPosition((previous) => ({
+                ...previous,
+                [position]: { row, hour: hour.start, component },
+              }));
           };
           return (
             <section
@@ -417,9 +659,29 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
               className="border-b border-[#dce4e0] py-5"
             >
               <div className="mb-3 flex items-baseline justify-between gap-3">
-                <h2 className="text-4xl font-semibold tracking-tight md:text-[44px]">
-                  {label}
-                  <span className="sr-only"> · Máquina {machine}</span>
+                <h2 className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <span className="shrink-0 text-4xl font-semibold tracking-tight md:text-[44px]">
+                    {label}
+                  </span>
+                  <span
+                    className="truncate text-sm font-medium text-[#496357] md:text-base"
+                    title={modelLabel}
+                  >
+                    {modelLabel}
+                  </span>
+                  {latestChange && (
+                    <span
+                      className="shrink-0 rounded bg-[#fff4cb] px-2 py-0.5 text-sm font-bold text-[#6b4d00] md:text-base"
+                      title={changes
+                        .map(
+                          (change) => `${change.zone} ${changeLabel(change)}`,
+                        )
+                        .join(" · ")}
+                    >
+                      {changeLabel(latestChange)}
+                    </span>
+                  )}
+                  <span className="sr-only">Máquina {machine}</span>
                 </h2>
                 <p
                   className="text-4xl font-semibold tabular-nums md:text-[44px]"
@@ -431,6 +693,16 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     Penalización total publicada:{" "}
                   </span>
                   {headline ? number.format(headline.total_penalty!) : "—"}
+                  {headline?.model &&
+                    active?.production &&
+                    headline.production !== active.production && (
+                      <span
+                        className="ml-2 inline-block max-w-32 truncate align-middle text-xs font-medium"
+                        title={`Score del modelo ${headline.model}`}
+                      >
+                        Modelo {headline.model}
+                      </span>
+                    )}
                   {headline && (
                     <span className="sr-only">
                       {" "}
@@ -449,17 +721,16 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     machine={machine}
                     components={components}
                     ceiling={ceiling}
+                    livePoints={positionTrends[index]}
+                    active={Boolean(activeProduction(view, line, machine))}
                     compact
                   />
                   <HourlyTrend
                     hours={view.hours}
                     rows={rows}
+                    markers={markers}
                     ceiling={ceiling}
-                    selected={
-                      chosen?.publication === view.publication_id
-                        ? chosen.row.result_id
-                        : null
-                    }
+                    selected={currentRow?.result_id}
                     onSelect={select}
                   />
                 </div>
@@ -493,11 +764,18 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     <tbody>
                       {view.hours.map((hour, i) => {
                         const entries = rows[i];
+                        const marker = markers[i];
+                        const changeClass = marker.handover
+                          ? "bg-[#fff4cb]"
+                          : marker.missing
+                            ? "bg-[#fff8dc]"
+                            : "";
                         if (!entries.length)
                           return (
                             <tr
                               key={hour.start}
-                              className={`h-[26px] border-t border-[#dce4e0] ${hour.state === "open" ? "bg-[#eaf2f6]" : ""}`}
+                              className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (hour.state === "open" ? "bg-[#eaf2f6]" : "")}`}
+                              title={marker.title}
                             >
                               <th
                                 scope="row"
@@ -526,30 +804,25 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                           .slice()
                           .sort((a, b) => a.start.localeCompare(b.start))
                           .map((row) => {
-                            const selected =
-                              chosen?.publication === view.publication_id &&
-                              chosen.row.result_id !== null &&
-                              chosen.row.result_id === row.result_id;
+                            const selected = currentRow === row;
                             const [status, color] = classification(row);
                             const state = labels[row.state];
                             return (
                               <tr
                                 key={row.production + row.start}
-                                className={`h-[26px] border-t border-[#dce4e0] ${selected ? "bg-[#eaf2ef]" : ""}`}
+                                className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (selected ? "bg-[#eaf2ef]" : "")}`}
+                                title={marker.title}
                               >
                                 <th
                                   scope="row"
                                   className="px-1 font-normal"
-                                  title={row.reason ?? row.production}
+                                  title={closureDescription(row)}
                                 >
                                   {stamp(hour.end)}
-                                  {entries.length > 1 && (
-                                    <span className="block text-[11px] leading-tight text-[#53645d]">
-                                      {row.production.slice(
-                                        row.production.lastIndexOf(":") + 1,
-                                      )}{" "}
-                                      · {stamp(row.start)}–
-                                      {stamp(row.cutoff ?? hour.end)}
+                                  {marker.title && (
+                                    <span className="sr-only">
+                                      {" "}
+                                      · {marker.title}
                                     </span>
                                   )}
                                   {state && (
@@ -561,9 +834,23 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                                 {components.map(([code, title, detail]) => {
                                   const value = row.contributions?.[code];
                                   return (
-                                    <td key={code} className="px-1 text-right">
+                                    <td
+                                      key={code}
+                                      className="px-1 text-right"
+                                      title={
+                                        row.component_states?.[code] ===
+                                        "WAITING_DEPENDENCY"
+                                          ? closureDescription(row)
+                                          : undefined
+                                      }
+                                    >
                                       {value === undefined || !row.result_id ? (
-                                        "—"
+                                        row.component_states?.[code] ===
+                                        "NOT_APPLICABLE" ? (
+                                          <abbr title="No aplicable">N/A</abbr>
+                                        ) : (
+                                          "—"
+                                        )
                                       ) : (
                                         <button
                                           type="button"
@@ -602,62 +889,31 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                   </table>
                 </div>
               </div>
-              {chosen?.row.line === line && chosen.row.machine === machine && (
+              {chosen && (
                 <section className="rounded-lg border bg-white p-4">
                   <div className="flex justify-between">
-                    <h2 className="font-semibold">
-                      {chosen.row.production} · {stamp(chosen.row.start)}–
-                      {chosen.row.cutoff && stamp(chosen.row.cutoff)}
-                    </h2>
-                    <button type="button" onClick={() => setChosen(null)}>
+                    <h2 className="font-semibold">{chosen.row.production}</h2>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChosenByPosition((previous) => ({
+                          ...previous,
+                          [position]: undefined,
+                        }))
+                      }
+                    >
                       Cerrar detalle
                     </button>
                   </div>
-                  <p>
-                    Score normalizado{" "}
-                    {chosen.row.normalized_score === null
-                      ? "—"
-                      : number.format(chosen.row.normalized_score)}
-                  </p>
-                  {detailError && (
-                    <p role="alert">
-                      Detalle no disponible para esta publicación.
-                    </p>
-                  )}
-                  {!detail && !detailError && (
-                    <p role="status">Cargando detalle…</p>
-                  )}
-                  {detail &&
-                    Object.entries(detail).map(([name, rows]) => (
-                      <details
-                        className="mt-2 border-t pt-2"
-                        key={`${name}:${chosen.component}`}
-                        open={chosen.component === name || undefined}
-                      >
-                        <summary>{details[name] ?? name}</summary>
-                        {rows.length ? (
-                          <ul className="space-y-1 text-sm">
-                            {rows.map((row) => (
-                              <li key={JSON.stringify(row)}>
-                                {Object.entries(row)
-                                  .filter(
-                                    ([field, value]) =>
-                                      field !== "id_resultado" &&
-                                      value !== null,
-                                  )
-                                  .map(
-                                    ([field, value]) =>
-                                      `${field.replace(/_/g, " ")} ${typeof value === "number" ? number.format(value) : String(value)}`,
-                                  )
-                                  .join(" · ")}
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <p>Sin detalles publicados.</p>
-                        )}
-                      </details>
-                    ))}
+                  <HourlyDetails
+                    key={chosen.hour + chosen.row.production}
+                    row={currentRow ?? chosen.row}
+                    publication={view.publication_id}
+                    kind="live"
+                    liveDetails={details}
+                    component={chosen.component}
+                    unavailable={unavailable}
+                  />
                 </section>
               )}
             </section>

@@ -4,8 +4,11 @@ export const chartHeight = 260;
 export const chartTop = 30;
 export const chartBottom = chartHeight - 46;
 export const chartGrid = "#dce4e0";
-export const chartAxis = "#aebbb6";
-export const chartInk = "#53645d";
+export const chartAxis = "#4d665c";
+export const chartAxisWidth = 2;
+export const chartLabelSize = 13;
+export const chartLabelWeight = 700;
+export const chartInk = "#263c33";
 export const chartTrace = "#157054";
 
 // Draw in CSS pixels like the original desk, without shrinking the plot to

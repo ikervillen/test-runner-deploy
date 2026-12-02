@@ -38,7 +38,7 @@ function DarBreakdownTable({ dar }: { dar: DarScore }) {
         <thead className="bg-white text-gray-500">
           <tr>
             <th className="px-2 py-1">Defecto DAR</th>
-            <th className="px-2 py-1">Codigos</th>
+            <th className="px-2 py-1">Defectos del grupo</th>
             <th className="px-2 py-1 text-right">Eventos</th>
             <th className="px-2 py-1 text-right">Min-cavidad</th>
             <th className="px-2 py-1 text-right">% del DAR</th>
@@ -54,7 +54,16 @@ function DarBreakdownTable({ dar }: { dar: DarScore }) {
                 {item.group}
               </td>
               <td className="px-2 py-1 text-gray-600">
-                {item.codes.length > 0 ? item.codes.join(", ") : "-"}
+                {item.codes.length > 0
+                  ? item.codes
+                      .map((code) => {
+                        const label = item.defect_labels?.[code];
+                        return !label || label === `Defecto código ${code}`
+                          ? `Defecto código ${code}`
+                          : `${label} · código ${code}`;
+                      })
+                      .join(", ")
+                  : "—"}
               </td>
               <td className="px-2 py-1 text-right tabular-nums">
                 {item.event_count}

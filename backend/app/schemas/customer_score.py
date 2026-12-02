@@ -114,6 +114,9 @@ class AqlCategoryScoreResponse(StrictModel):
 class DarBreakdownResponse(StrictModel):
     group: str
     codes: list[int]
+    defect_labels: dict[int, str] = Field(
+        default_factory=dict, exclude_if=lambda labels: not labels
+    )
     event_count: int
     affected_minutes: float
     share_percent: float

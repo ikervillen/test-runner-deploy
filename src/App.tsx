@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 import { Header } from "@/components/Header";
+import { ScoreConfiguration } from "@/components/quality-score/ScoreConfiguration";
 import { LiveView } from "@/components/quality-score/LiveView";
 import { ProductionQualityScorePanel } from "@/components/quality-score";
 import { api } from "@/services/api";
@@ -66,7 +67,7 @@ const DEFAULT_SCORE_PARAMETERS: ScoreParameterState = {
 };
 
 export default function App() {
-  const [tab, setTab] = useState<"live" | "history">("live");
+  const [tab, setTab] = useState<"live" | "history" | "configuration">("live");
   return (
     <div className="min-h-screen bg-gray-50">
       <Header />
@@ -88,11 +89,20 @@ export default function App() {
         >
           Histórico
         </button>
+        <button
+          type="button"
+          aria-pressed={tab === "configuration"}
+          onClick={() => setTab("configuration")}
+        >
+          Configuración
+        </button>
       </nav>
       {tab === "live" ? (
         <LiveView key="live" />
-      ) : (
+      ) : tab === "history" ? (
         <LiveView key="archive" historyOnly />
+      ) : (
+        <ScoreConfiguration />
       )}
     </div>
   );

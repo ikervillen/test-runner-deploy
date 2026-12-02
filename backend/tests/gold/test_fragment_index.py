@@ -84,7 +84,11 @@ def test_publication_retries_after_interruption_without_certifying_partial_tree(
     assert reloaded.index.pages_read == 0
     assert reloaded.index.find(edited, ("AV21", 32)) == part(32)
 
-    marker = target / "evidence" / "index" / "ack" / f"{edited['hash']}.json"
+    # Verified pages are the acknowledgement. A leftover corrupt ack must still fail closed.
+    ack = target / "evidence" / "index" / "ack"
+    assert not ack.exists()
+    marker = ack / f"{edited['hash']}.json"
+    marker.parent.mkdir(parents=True)
     marker.write_text("{}")
     with pytest.raises(IntegrityError, match="accreditation"):
         independent_dependencies(target, snap)

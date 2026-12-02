@@ -1,16 +1,23 @@
 """Read-only projection of official Gold Live results."""
 
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from time import perf_counter
 from zoneinfo import ZoneInfo
 
 import pyarrow.dataset as ds
+import structlog
+from deltalake.exceptions import DeltaError
 from pydantic import BaseModel, Field
 
 from app.domain.errors import ApplicationError
+from app.infrastructure.cache import LruCache
 
-from .common import live_epoch
+from .common import IntegrityError, canonical, digest, live_epoch, read_json
 from .lanes import canonical_hour
+from .live_hours import AR_COVERAGE_PENDING
 from .metrics import Window
+from .publications import POINTER_SCHEMA, Snapshot
 from .query import Query
 from .scoring import SCORE_COMPONENTS, has_official_total
 
@@ -24,6 +31,7 @@ class Result(BaseModel):
     state: str
     reason: str | None = None
     result_id: str | None = None
+    detail_revision: str | None = None
     total_penalty: float | None = None
     normalized_score: float | None = None
     partial_subtotal: float | None = None
@@ -49,11 +57,88 @@ def evaluation_states(contributions, reason):
     return states
 
 
+def presented_result(score, scope, production, *, floor, left, right, manifest, archive=False):
+    """Same hour row the live and archive readers already show."""
+    began = production.get("fecha_inicio_operativo_zc") or production.get("fecha_inicio_zc")
+    finished = production.get("fecha_fin_zf")
+    cutoff = min(right, finished) if finished else right
+    reason = (scope or {}).get("reason_code")
+    matched = (
+        score
+        if score and score.get("corte") == cutoff and (scope or {}).get("period_end") == cutoff
+        else None
+    )
+    official = matched is not None and has_official_total(matched.get("formula_version"))
+    revision = _revision(matched, scope or {}, manifest) if matched else None
+    if revision and not archive:
+        revision = digest([revision, _detail_operations(manifest)])
+    return Result(
+        production=production["id_produccion"],
+        line=production.get("linea") or "",
+        machine=production.get("id_maquina_fenix"),
+        start=max(left, began or left, floor or left),
+        cutoff=cutoff,
+        state=(
+            ("partial" if reason or not official else "complete")
+            if matched
+            else "unavailable"
+            if (scope or {}).get("estado") == "READY" and archive
+            else "pending"
+        ),
+        model=production.get("codigo_modelo_botella"),
+        reason=reason,
+        result_id=matched["id_resultado"] if matched else None,
+        detail_revision=revision,
+        total_penalty=matched["total_penalty"] if matched and official else None,
+        normalized_score=matched["normalized_score"] if matched and official else None,
+        partial_subtotal=matched["total_penalty"] if matched and not official else None,
+        evaluated_weight=matched.get("evaluated_weight") if matched else None,
+        classification=matched["estado_interpretacion"] if matched and official else None,
+    )
+
+
+def _revision(score, scope, manifest):
+    if not scope.get("evidence_reference"):
+        return None
+    catalog = next(
+        (ref for ref in manifest.get("tables", []) if ref["name"] == "defect_catalog"), {}
+    )
+    return digest(
+        [
+            score,
+            scope["estado"],
+            scope["reason_code"],
+            scope["evidence_reference"],
+            catalog.get("operation_id"),
+        ]
+    )
+
+
 class Hour(BaseModel):
     start: datetime
     end: datetime
     state: str
     results: list[Result]
+
+
+class ActiveProduction(BaseModel):
+    line: str
+    machine: int
+    state: str
+    production: str | None = None
+    model: str | None = None
+    start: datetime | None = None
+    zf_production: str | None = None
+    zf_model: str | None = None
+    zf_ambiguous: bool = False
+
+
+class ProductionChange(BaseModel):
+    line: str
+    machine: int
+    zone: str
+    at: datetime
+    kind: str
 
 
 class LiveScores(BaseModel):
@@ -62,41 +147,293 @@ class LiveScores(BaseModel):
     hours: list[Hour]
     mia_provisional: bool = True
     stale: bool
+    active_productions: list[ActiveProduction] = Field(default_factory=list)
+    production_changes: list[ProductionChange] = Field(default_factory=list)
 
 
-def query_live(settings, publication_id=None):
+def valid_id(value):
+    return (
+        isinstance(value, str) and len(value) == 64 and all(c in "abcdef0123456789" for c in value)
+    )
+
+
+_DETAIL_TABLES = (
+    "quality_score_components",
+    "mia_score_details",
+    "aql_score_details",
+    "dar_score_details",
+    "zc_score_details",
+    "zc_window_bases",
+    "defect_catalog",
+)
+
+
+def _detail_operations(manifest):
+    return sorted(
+        (ref["name"], ref["operation_id"])
+        for ref in manifest["tables"]
+        if ref["name"] in _DETAIL_TABLES
+    )
+
+
+class LiveReadCache:
+    def __init__(self):
+        self.snapshots = LruCache(3)
+        self.details = LruCache(32)
+        self.withdrawals = LruCache(96)
+        self.labels = LruCache(4)
+        self.certificates = LruCache(8)
+        self.eligibility = LruCache(64)
+
+    def snapshot(self, root, publication):
+        try:
+            pointer = read_json(root / "current.json") if publication is None else None
+            try:
+                return self._open(root, publication, pointer)
+            except (OSError, ValueError, DeltaError, KeyError):
+                if pointer is None:
+                    raise
+                current = read_json(root / "current.json")
+                if current.get("publication_id") == pointer.get("publication_id"):
+                    raise
+                return self._open(root, None, current)
+        except (OSError, ValueError, DeltaError, KeyError) as exc:
+            raise ApplicationError(
+                "GOLD_UNAVAILABLE",
+                "La publicación Gold no está disponible o es incompatible.",
+                status_code=503,
+            ) from exc
+
+    def _open(self, root, publication, pointer):
+        if pointer is not None:
+            publication = pointer["publication_id"]
+            if (
+                pointer["schema_id"] != POINTER_SCHEMA
+                or pointer["manifest_uri"] != f"publications/{publication}.json"
+            ):
+                raise IntegrityError("Invalid current publication pointer")
+        if not valid_id(publication):
+            raise IntegrityError("Invalid publication identity")
+        manifest_stat = (root / "publications" / f"{publication}.json").stat()
+        snapshot = self.snapshots.get_or_compute(
+            (root, publication, manifest_stat.st_mtime_ns, manifest_stat.st_size),
+            lambda: Snapshot.open(
+                root, publication_id=publication, require_gold_contract=True, scoped=True
+            ),
+        )[0]
+        if snapshot.publication_id != publication or (
+            pointer is not None and snapshot.manifest["manifest_hash"] != pointer["manifest_hash"]
+        ):
+            raise IntegrityError("Pointer and immutable manifest differ")
+        return snapshot
+
+    def load(self, key, q, factory, kind, opened, pinned_at, *, proof=None):
+        start = perf_counter()
+        hit = False
+
+        def read():
+            return factory(), tuple(q.files)
+
+        try:
+            (value, files), hit = self.details.get_or_compute(
+                (q.snapshot.root, proof or q.snapshot.manifest["manifest_hash"], *key),
+                read,
+                cache_if=lambda item: len(item[1]) <= 512 and len(canonical(item[0])) <= 512 * 1024,
+            )
+            if hit:
+                q.snapshot._verify_files("hourly detail", files)
+            return value
+        except (OSError, IntegrityError, DeltaError) as exc:
+            raise _read_error(exc) from exc
+        finally:
+            structlog.get_logger().info(
+                "gold_hourly_detail",
+                kind=kind,
+                cache_hit=hit,
+                snapshot_ms=round((pinned_at - opened) * 1000, 2),
+                withdrawal_ms=round((start - pinned_at) * 1000, 2),
+                projection_ms=round((perf_counter() - start) * 1000, 2),
+                tables=q.timings,
+                candidate_files=sum(row["candidate_files"] for row in q.timings),
+            )
+
+
+def query_live(settings, publication_id=None, *, reads=None):
+    root = settings.resolved_gold_root
     return Query(
-        settings.resolved_gold_root,
+        root,
         publication_id=publication_id,
         max_rows=settings.gold_query_max_rows,
         total_rows=settings.gold_query_total_rows,
+        snapshot=reads.snapshot(root, publication_id) if reads else None,
     )
 
 
-def _rows(q, name, expression, pruning):
-    return q.snapshot.rows(
-        name,
-        expression=expression,
-        file_pruning_predicate=pruning,
-        max_rows=q.max_rows,
-        on_scan=q.record_scan,
+def _read_error(exc):
+    budget = isinstance(exc, IntegrityError) and "budget" in str(exc)
+    return ApplicationError(
+        "GOLD_QUERY_BUDGET" if budget else "GOLD_UNAVAILABLE",
+        "La selección excede el presupuesto de lectura."
+        if budget
+        else "La publicación Gold no está disponible o es incompatible.",
+        status_code=413 if budget else 503,
     )
 
 
-def live_scores(settings, cache, *, moment=None):
+def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
+    timings = getattr(q, "timings", None)
+    budget = getattr(q, "physical_budget", None)
+    started = perf_counter() if timings is not None else 0
+    decoded = 0
+    candidates = 0
+
+    def count(rows):
+        nonlocal decoded
+        decoded += rows
+        if budget is not None:
+            budget(rows=rows)
+
+    def candidate_count(files):
+        nonlocal candidates
+        candidates = files
+        if budget is not None:
+            budget(files=files)
+
+    try:
+        return q.snapshot.rows(
+            name,
+            expression=expression,
+            file_pruning_predicate=pruning,
+            max_rows=q.max_rows,
+            on_scan=q.record_scan,
+            pushdown=pushdown,
+            **(
+                {"on_decode": count, "on_candidates": candidate_count}
+                if timings is not None or budget is not None
+                else {}
+            ),
+            **(
+                {"on_files": files.update}
+                if files is not None
+                else {"on_files": q.files.update}
+                if timings is not None
+                else {}
+            ),
+        )
+    except (OSError, IntegrityError, DeltaError) as exc:
+        raise _read_error(exc) from exc
+    finally:
+        if timings is not None:
+            timings.append(
+                {
+                    "table": name,
+                    "ms": round((perf_counter() - started) * 1000, 2),
+                    "decoded": decoded,
+                    "candidate_files": candidates,
+                }
+            )
+
+
+def live_scores(settings, cache, *, moment=None, reads=None):
     now = moment or datetime.now(UTC)
     local = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(tzinfo=None)
     open_hour = local.replace(minute=0, second=0, microsecond=0)
-    q = query_live(settings)
-    view = cache.get_or_compute(
-        (q.snapshot.publication_id, open_hour), lambda: _project(q, open_hour, now)
-    )[0]
+    q = query_live(settings, reads=reads)
+
+    def project():
+        certificates, authorization_files = {}, set()
+        view = _project(
+            q,
+            open_hour,
+            now,
+            timezone=ZoneInfo(settings.gold_live_timezone),
+            certificates=certificates if reads else None,
+            authorization_files=authorization_files if reads else None,
+        )
+        if reads:
+            reads.certificates.set(
+                (q.snapshot.root, q.snapshot.manifest["manifest_hash"], open_hour),
+                (certificates, tuple(authorization_files)),
+            )
+        return view
+
+    view = cache.get_or_compute((q.snapshot.manifest["manifest_hash"], open_hour), project)[0]
     return view.model_copy(update={"stale": (now - view.published_at).total_seconds() > 1200})
 
 
-def _project(q, open_hour, now, *, include_contributions=True, archive_start=None):
+def _production_changes(episodes, productions, start, end):
+    changes = []
+    for (line, machine, zone), intervals in episodes.items():
+        starts, stops = defaultdict(set), defaultdict(set)
+        for production, began, finished in intervals:
+            if start <= began <= end:
+                starts[began].add(production)
+            if finished is not None and start <= finished <= end:
+                stops[finished].add(production)
+        for at in starts.keys() & stops.keys():
+            if len(starts[at]) != 1 or len(stops[at]) != 1 or starts[at] == stops[at]:
+                continue
+            # A third production still present across the boundary makes this ambiguous.
+            if any(
+                began < at and (finished is None or finished > at)
+                for _, began, finished in intervals
+            ):
+                continue
+            before, after = (
+                productions.get(next(iter(values)), {}).get("codigo_modelo_botella")
+                for values in (stops[at], starts[at])
+            )
+            changes.append(
+                ProductionChange(
+                    line=line,
+                    machine=machine,
+                    zone=zone,
+                    at=at,
+                    kind="model" if before and after and before != after else "production",
+                )
+            )
+    return sorted(changes, key=lambda change: (change.at, change.line, change.machine, change.zone))
+
+
+def _project(
+    q,
+    open_hour,
+    now,
+    *,
+    include_contributions=True,
+    archive_start=None,
+    timezone=None,
+    withdrawals=None,
+    certificates=None,
+    authorization_files=None,
+):
     start = archive_start if archive_start is not None else open_hour - timedelta(hours=7)
     field = ds.field
+    published_at = datetime.fromisoformat(q.snapshot.manifest["created_at"])
+    presence = defaultdict(set)
+    episodes = defaultdict(set)
+    at = None
+    if timezone is not None and archive_start is None:
+        at = published_at.astimezone(timezone).replace(tzinfo=None)
+        for row in _rows(
+            q,
+            "production_assignments",
+            (field("vigente_desde") <= at)
+            & (field("vigente_hasta").is_null() | (field("vigente_hasta") >= start)),
+            [("vigente_desde", "<=", at), ("zona", "=", "ZC")],
+            pushdown=True,
+        ):
+            if (
+                row["zona"] == "ZC"
+                and row["id_asignacion"].startswith("fenix-zc-presence:")
+                and row["estado_asignacion"] == "CONFIRMED"
+                and row["id_maquina_fenix"] is not None
+            ):
+                position = row["linea"], row["id_maquina_fenix"]
+                episode = row["id_produccion"], row["vigente_desde"], row["vigente_hasta"]
+                episodes[*position, "ZC"].add(episode)
+                if episode[2] is None or episode[2] > at:
+                    presence[position].add(episode[0])
     horizon = (field("inicio") >= start) & (field("fin") <= open_hour)
     scores = _rows(
         q,
@@ -105,6 +442,7 @@ def _project(q, open_hour, now, *, include_contributions=True, archive_start=Non
         & (field("tipo_ventana").cast("string") == "HOUR")
         & (field("seleccion_id").cast("string") == "all"),
         [("inicio", ">=", start), ("fin", "<=", open_hour), ("tipo_ventana", "=", "HOUR")],
+        files=authorization_files,
     )
     scopes = _rows(
         q,
@@ -117,16 +455,69 @@ def _project(q, open_hour, now, *, include_contributions=True, archive_start=Non
             ("period_start", "<", open_hour),
             ("source", "=", "quality_scores"),
         ],
+        files=authorization_files,
+    )
+    active_ids = sorted({episode[0] for group in episodes.values() for episode in group})
+    before_window = (
+        ("fecha_inicio_zc", "<=", at) if at is not None else ("fecha_inicio_zc", "<", open_hour)
+    )
+    begins = field(before_window[0])
+    window_productions = (begins <= at if at is not None else begins < open_hour) & (
+        field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") >= start)
     )
     productions = _rows(
         q,
         "productions",
-        (field("fecha_inicio_zc") < open_hour)
-        & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > start)),
-        [("fecha_inicio_zc", "<", open_hour)],
+        window_productions | field("id_produccion").cast("string").isin(active_ids)
+        if active_ids
+        else window_productions,
+        [[before_window], [("id_produccion", "in", active_ids)]] if active_ids else [before_window],
+        pushdown=not active_ids,
+        files=authorization_files,
     )
+    by_id = {p["id_produccion"]: p for p in productions}
+    cold = defaultdict(list)
+    if at is not None:
+        for p in productions:
+            began, ended = p.get("fecha_inicio_zf"), p.get("fecha_fin_zf")
+            if (
+                p.get("estado_dato") == "VALID"
+                and p.get("id_maquina_fenix") is not None
+                and began is not None
+                and began <= at
+            ):
+                position = p["linea"], p["id_maquina_fenix"]
+                episodes[*position, "ZF"].add((p["id_produccion"], began, ended))
+                if ended is None or at < ended:
+                    cold[position].append(p)
+    active = []
+    for line, machine in sorted(presence.keys() | cold.keys()):
+        identities = presence.get((line, machine), ())
+        zf = cold.get((line, machine), ())
+        cold_owner = zf[0] if len(zf) == 1 else {}
+        identity = next(iter(identities)) if len(identities) == 1 else None
+        row = by_id.get(identity)
+        active.append(
+            ActiveProduction(
+                line=line,
+                machine=machine,
+                state="ambiguous" if len(identities) > 1 else "active" if row else "unavailable",
+                production=identity,
+                model=row.get("codigo_modelo_botella") if row else None,
+                start=row.get("fecha_inicio_operativo_zc") or row.get("fecha_inicio_zc")
+                if row
+                else None,
+                zf_production=cold_owner.get("id_produccion"),
+                zf_model=cold_owner.get("codigo_modelo_botella"),
+                zf_ambiguous=len(zf) > 1,
+            )
+        )
     lookup = {r["id_resultado"]: r for r in scores}
     states = {r["scope_id"]: r for r in scopes}
+    if withdrawals:
+        states.update((r["scope_id"], r) for r in withdrawals)
+        for row in withdrawals:
+            lookup.pop(row["scope_id"], None)
     floor = live_epoch()
     hours = []
     for i in range((open_hour - start) // timedelta(hours=1)):
@@ -143,36 +534,19 @@ def _project(q, open_hour, now, *, include_contributions=True, archive_start=Non
             if began is None or began >= right or cutoff <= left:
                 continue
             key = Window(identity, "HOUR", left, right, cutoff).identity
-            row, scope = lookup.get(key), states.get(key, {})
-            reason = scope.get("reason_code")
-            score = (
-                row
-                if row and row["corte"] == cutoff and scope.get("period_end") == cutoff
-                else None
+            projected = presented_result(
+                lookup.get(key),
+                states.get(key, {}),
+                production,
+                floor=floor,
+                left=left,
+                right=right,
+                manifest=q.snapshot.manifest,
+                archive=archive_start is not None,
             )
-            official = score is not None and has_official_total(score.get("formula_version"))
-            results.append(
-                Result(
-                    production=identity,
-                    line=production["linea"],
-                    machine=production.get("id_maquina_fenix"),
-                    start=max(left, began, floor or left),
-                    cutoff=cutoff,
-                    state=("partial" if reason or not official else "complete")
-                    if score
-                    else "unavailable"
-                    if scope.get("estado") == "READY" and archive_start is not None
-                    else "pending",
-                    model=production.get("codigo_modelo_botella"),
-                    reason=reason,
-                    result_id=score["id_resultado"] if score else None,
-                    total_penalty=score["total_penalty"] if score and official else None,
-                    normalized_score=score["normalized_score"] if score and official else None,
-                    partial_subtotal=score["total_penalty"] if score and not official else None,
-                    evaluated_weight=score.get("evaluated_weight") if score else None,
-                    classification=score["estado_interpretacion"] if score and official else None,
-                )
-            )
+            results.append(projected)
+            if certificates is not None and projected.result_id:
+                certificates[key] = (lookup[key], states[key], [])
         for (line, machine), candidates in ambiguous.items():
             results.append(
                 Result(
@@ -211,55 +585,302 @@ def _project(q, open_hour, now, *, include_contributions=True, archive_start=Non
                 "quality_score_components",
                 field("id_resultado").cast("string").isin(result_ids),
                 [("id_resultado", "in", result_ids)],
+                files=authorization_files,
             )
             for component in components:
-                results[component["id_resultado"]].contributions[component["componente"]] = (
-                    component["contribucion"]
-                )
+                result_id = component["id_resultado"]
+                results[result_id].contributions[component["componente"]] = component[
+                    "contribucion"
+                ]
+                if certificates is not None:
+                    certificates[result_id][2].append(component)
         for hour in hours:
             for row in hour.results:
                 row.component_states = evaluation_states(row.contributions, row.reason)
-    published_at = datetime.fromisoformat(q.snapshot.manifest["created_at"])
     return LiveScores(
         publication_id=q.snapshot.publication_id,
         published_at=published_at,
         hours=hours,
         stale=(now - published_at).total_seconds() > 1200,
-    )
-
-
-def detail(settings, publication, result):
-    if len(publication) != 64 or any(c not in "0123456789abcdef" for c in publication):
-        raise ApplicationError("GOLD_UNAVAILABLE", "Publicación Gold inválida.", status_code=404)
-    q = query_live(settings, publication)
-    live = _project(
-        q,
-        datetime.now(ZoneInfo(settings.gold_live_timezone)).replace(
-            tzinfo=None, minute=0, second=0, microsecond=0
+        active_productions=active,
+        production_changes=(
+            _production_changes(
+                episodes, by_id, max(start, floor or start), min(at, open_hour + timedelta(hours=1))
+            )
+            if at is not None
+            else []
         ),
-        datetime.now(UTC),
-        include_contributions=False,
     )
-    if not any(row.result_id == result for hour in live.hours for row in hour.results):
-        raise ApplicationError(
-            "RESULT_NOT_FOUND", "Resultado horario no disponible.", status_code=404
+
+
+def detail(settings, publication, result, *, reads=None, moment=None):
+    if not valid_id(publication):
+        raise ApplicationError("GOLD_UNAVAILABLE", "Publicación Gold inválida.", status_code=404)
+    if not valid_id(result):
+        raise _result_unavailable()
+    opened = perf_counter()
+    q = query_live(settings, publication, reads=reads)
+    q.timings = []
+    pinned_at = perf_counter()
+    now = moment or datetime.now(UTC)
+    right = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(
+        tzinfo=None,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+    floor = live_epoch()
+    left = right - timedelta(hours=7)
+
+    def authorized(query):
+        identity = (query.snapshot.root, query.snapshot.manifest["manifest_hash"], right)
+        if reads is None:
+            score, scope = hourly_result(query, result, right, floor, left=left)
+            return score, scope, None
+        panel = reads.certificates.get(identity)
+        if panel is not None:
+            certificates, files = panel
+            certificate = certificates.get(result)
+            if certificate is None:
+                raise _result_unavailable()
+            score, scope, components = certificate
+            if floor is not None and score["fin"] <= floor:
+                raise _result_unavailable()
+            query.files.update(files)
+            return score, scope, components
+
+        def verify():
+            score, scope = hourly_result(query, result, right, floor, left=left)
+            return score, scope, tuple(query.files)
+
+        (score, scope, files), _ = reads.eligibility.get_or_compute(
+            (*identity, floor, result),
+            verify,
+            cache_if=lambda item: len(item[2]) <= 512,
         )
-    return result_details(q, result)
+        query.files.update(files)
+        return score, scope, None
+
+    score, scope, components = authorized(q)
+    revision = _revision(score, scope, q.snapshot.manifest)
+    latest = query_live(settings, reads=reads)
+    if latest.snapshot.publication_id != q.snapshot.publication_id:
+        latest.timings = []
+        current, current_scope, current_components = authorized(latest)
+        current_revision = _revision(current, current_scope, latest.snapshot.manifest)
+        if current != score or current_revision != revision:
+            raise _result_unavailable()
+        q, scope, components = latest, current_scope, current_components
+    try:
+        q.snapshot._verify_files("hourly scope", q.files)
+    except (OSError, IntegrityError, DeltaError) as exc:
+        raise _read_error(exc) from exc
+    # The revision authenticates the projected result. Pin the detail tables as
+    # well: a changed detail-only commit must never re-use an older payload.
+    proof = (
+        digest(
+            [
+                revision,
+                scope,
+                _detail_operations(q.snapshot.manifest),
+            ]
+        )
+        if revision
+        else None
+    )
+
+    def load():
+        rows = result_details(q, result, score, reads=reads, components=components)
+        rows["traceability"] = [
+            {
+                **scope,
+                "config_id": score["config_id"],
+                "reference_id": score["reference_id"],
+                "formula_version": score["formula_version"],
+            }
+        ]
+        return rows
+
+    if reads is None:
+        return load()
+    return reads.load(
+        ("live", result, right, floor), q, load, "live", opened, pinned_at, proof=proof
+    )
 
 
-def result_details(q, result):
-    return {
-        name: _rows(
+def _result_unavailable():
+    return ApplicationError("RESULT_NOT_FOUND", "Resultado horario no disponible.", status_code=404)
+
+
+def _by_key(q, name, field, value):
+    return _rows(q, name, ds.field(field).cast("string") == value, [(field, "=", value)])
+
+
+def hourly_result(q, result, right, floor, *, left=None):
+    field = ds.field
+    scope_filter = (field("scope_id").cast("string") == result) & (
+        field("source").cast("string") == "quality_scores"
+    )
+    dimensions = [("scope_id", "=", result), ("source", "=", "quality_scores")]
+    if left is not None:
+        scope_filter &= (field("period_start") >= left) & (field("period_start") < right)
+        dimensions.extend([("period_start", ">=", left), ("period_start", "<", right)])
+    scopes = _rows(q, "publication_scope_status", scope_filter, dimensions)
+    if (
+        len(scopes) != 1
+        or scopes[0]["source"] != "quality_scores"
+        or not scopes[0]["id_produccion"]
+    ):
+        raise _result_unavailable()
+    scope = scopes[0]
+    production_id = scope["id_produccion"]
+    cutoff = scope["period_end"]
+    if cutoff is None:
+        raise _result_unavailable()
+    scores = _rows(
+        q,
+        "quality_scores",
+        (field("id_resultado").cast("string") == result)
+        & (field("id_produccion").cast("string") == production_id)
+        & (field("corte") == cutoff),
+        [
+            ("id_produccion", "=", production_id),
+            ("id_resultado", "=", result),
+            ("corte", "=", cutoff),
+        ],
+    )
+    if len(scores) != 1:
+        raise _result_unavailable()
+    score = scores[0]
+    start, end, cutoff = (score[key] for key in ("inicio", "fin", "corte"))
+    if (
+        end > right
+        or (floor is not None and end <= floor)
+        or (left is not None and start < left)
+        or score["tipo_ventana"] != "HOUR"
+        or score["seleccion_id"] != "all"
+    ):
+        raise _result_unavailable()
+    if scope["period_end"] != cutoff:
+        raise _result_unavailable()
+    if left is not None:
+        productions = _rows(
             q,
-            name,
-            ds.field("id_resultado").cast("string") == result,
-            [("id_resultado", "=", result)],
+            "productions",
+            (field("fecha_inicio_zc") < end)
+            & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > start)),
+            [("fecha_inicio_zc", "<", end)],
+            pushdown=True,
         )
-        for name in (
-            "quality_score_components",
-            "mia_score_details",
-            "aql_score_details",
-            "dar_score_details",
-            "zc_score_details",
+        owners, _ = canonical_hour(productions, start, end)
+        production = owners.get(score["id_produccion"])
+        if (
+            production is None
+            or start != end - timedelta(hours=1)
+            or cutoff != min(end, production["fecha_fin_zf"] or end)
+            or result != Window(score["id_produccion"], "HOUR", start, end, cutoff).identity
+        ):
+            raise _result_unavailable()
+    return score, scope
+
+
+def ensure_hour_not_withdrawn(settings, pinned, result, *, reads=None):
+    latest = query_live(settings, reads=reads)
+    if latest.snapshot.publication_id == pinned.snapshot.publication_id:
+        return
+
+    def is_withdrawn():
+        return any(
+            AR_COVERAGE_PENDING in (row["reason_code"] or "").split(";")
+            for row in _by_key(latest, "publication_scope_status", "scope_id", result)
         )
-    }
+
+    withdrawn = (
+        reads.withdrawals.get_or_compute(
+            (latest.snapshot.root, latest.snapshot.manifest["manifest_hash"], result), is_withdrawn
+        )[0]
+        if reads
+        else is_withdrawn()
+    )
+    if withdrawn:
+        raise ApplicationError(
+            "RESULT_NOT_FOUND", "Cierre horario pendiente de cobertura AR.", status_code=404
+        )
+
+
+def result_details(q, result, score, *, reads=None, components=None):
+    parts = (
+        _by_key(q, "quality_score_components", "id_resultado", result)
+        if components is None
+        else components
+    )
+    active = {row["componente"] for row in parts}
+    tables = {"quality_score_components": parts}
+    for name, codes in (
+        ("mia_score_details", {"MIA"}),
+        ("aql_score_details", {"Critico", "Grave", "Mayor", "Menor", "Leve"}),
+        ("dar_score_details", {"DAR"}),
+        ("zc_score_details", {"ZC"}),
+    ):
+        tables[name] = (
+            _by_key(q, name, "id_resultado", result) if components is None or active & codes else []
+        )
+
+    def labels():
+        by_code = defaultdict(set)
+        for row in _rows(q, "defect_catalog", None, None):
+            label = (row["descripcion"] or row["descripcion_corta"] or "").strip()
+            if label:
+                by_code[row["espacio_codigo"], row["codigo"]].add(label)
+        return {key: next(iter(values)) for key, values in by_code.items() if len(values) == 1}
+
+    if tables["mia_score_details"] or any(
+        row["top_defect_code"] for row in tables["aql_score_details"]
+    ):
+        known = (
+            reads.labels.get_or_compute(
+                (q.snapshot.root, q.snapshot.ref("defect_catalog")["operation_id"]), labels
+            )[0]
+            if reads
+            else labels()
+        )
+        for name, namespace, key in (
+            ("mia_score_details", "fenix_mia", "codigo_defecto"),
+            ("aql_score_details", "fenix_ar", "top_defect_code"),
+        ):
+            for row in tables[name]:
+                code = row[key]
+                if code is not None:
+                    label = known.get((namespace, str(code)))
+                    row.update(
+                        defect_namespace=namespace,
+                        defect_code=int(code),
+                        defect_label=label or f"Defecto código {code}",
+                        defect_label_confirmed=bool(label),
+                    )
+    if tables["zc_score_details"]:
+        ids = sorted({row["basis_reference"] for row in tables["zc_score_details"]})
+        by_id = defaultdict(list)
+        for basis in _zc_detail_bases(q, score, ids):
+            by_id[basis["id_base_zc"]].append(basis)
+        for row in tables["zc_score_details"]:
+            bases = by_id[row["basis_reference"]]
+            # Counts are only meaningful when the referenced basis covers all samples.
+            if len(bases) == 1 and bases[0]["muestras"] == row["muestras"]:
+                row.update(theoretical_count=bases[0]["teoricos"], actual_count=bases[0]["rueda"])
+    return tables
+
+
+def _zc_detail_bases(q, score, ids):
+    # zc_bases() writes the same Window as the score. The id remains the exact
+    # key; the independent window dimensions let Delta skip unrelated files.
+    dimensions = [
+        (key, "=", score[key]) for key in ("inicio", "fin", "corte", "tipo_ventana", "seleccion_id")
+    ]
+    expression = ds.field("id_base_zc").cast("string").isin(ids)
+    for key, _, value in dimensions:
+        field = ds.field(key)
+        expression = expression & (
+            (field.cast("string") if isinstance(value, str) else field) == value
+        )
+    return _rows(q, "zc_window_bases", expression, [*dimensions, ("id_base_zc", "in", ids)])
