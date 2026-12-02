@@ -6,40 +6,51 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .common import IntegrityError, digest
+from .pipeline_lot_index import LOT_SCHEMA, LotIndex, checked_json
 from .pipeline_publications import immutable_json
 from .runtime import atomic_json
 
 
-def read_manifest(storage, name):
+def _lot_document(root, publication_id=None):
+    if publication_id is None:
+        pointer = root / "current.json"
+        if not pointer.exists():
+            return None, None
+        publication_id = json.loads(pointer.read_text(encoding="utf-8"))["publication_id"]
+    value = checked_json(root, publication_id)
+    if value.get("schema_id") not in {"fenix-lots-v1", LOT_SCHEMA}:
+        raise IntegrityError("Invalid lot publication schema")
+    return publication_id, value
+
+
+def read_manifest(
+    storage, name, *, publication_id=None, metadata_only=False, transferred_only=False
+):
     root = storage.exchange / name
-    pointer = root / "current.json"
-    if not pointer.exists():
+    _, value = _lot_document(root, publication_id)
+    if value is None:
         return None
-    identity = json.loads(pointer.read_text(encoding="utf-8"))["publication_id"]
-    if (
-        not isinstance(identity, str)
-        or len(identity) != 64
-        or any(c not in "0123456789abcdef" for c in identity)
-    ):
-        raise IntegrityError("Invalid lot publication identity")
-    value = json.loads((root / (identity + ".json")).read_text(encoding="utf-8"))
-    if digest(value) != identity or value.get("schema_id") != "fenix-lots-v1":
-        raise IntegrityError("Lot publication changed")
-    if name == "lots":
-        records = []
-        for ref in value["lots"]:
-            if (
-                not isinstance(ref["hash"], str)
-                or len(ref["hash"]) != 64
-                or any(c not in "0123456789abcdef" for c in ref["hash"])
-            ):
-                raise IntegrityError("Invalid lot record hash")
-            record = json.loads((root / "records" / (ref["hash"] + ".json")).read_text())
-            if digest(record) != ref["hash"] or record["lot_id"] != ref["lot_id"]:
-                raise IntegrityError("Lot record differs from its publication")
+    if name != "lots":
+        if value["schema_id"] != "fenix-lots-v1":
+            raise IntegrityError("Invalid lot review publication schema")
+        return value
+    if metadata_only:
+        return {key: value[key] for key in ("owner", "frontier", "schema_id")}
+    indexed = value["schema_id"] == LOT_SCHEMA
+    refs = (
+        LotIndex(root / "pages").records(value["lots_root"], transferred_only=transferred_only)
+        if indexed
+        else ((ref["lot_id"], ref["hash"], None) for ref in value["lots"])
+    )
+    records = []
+    for lot_id, identity, transferred in refs:
+        record = checked_json(root / "records", identity)
+        is_transfer = record["state"] == "TRANSFERRED_FOR_REVIEW"
+        if record["lot_id"] != lot_id or (indexed and transferred != is_transfer):
+            raise IntegrityError("Lot record differs from its publication")
+        if not transferred_only or is_transfer:
             records.append(record)
-        value = {**value, "lots": records}
-    return value
+    return {**value, "lots": records}
 
 
 def accepted_input(result, identity):
@@ -100,6 +111,42 @@ class LotJournal:
                 input_id TEXT PRIMARY KEY, lot_id TEXT NOT NULL);
         """)
 
+        if intake.lane == "live":
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS lot_publication_changes(lot_id TEXT PRIMARY KEY);
+                CREATE TRIGGER IF NOT EXISTS lot_publish_insert AFTER INSERT ON lots BEGIN
+                    INSERT OR IGNORE INTO lot_publication_changes VALUES (NEW.lot_id);
+                END;
+                CREATE TRIGGER IF NOT EXISTS lot_publish_update AFTER UPDATE ON lots
+                WHEN OLD.state IS NOT NEW.state OR OLD.first_attempt IS NOT NEW.first_attempt
+                    OR OLD.first_publication IS NOT NEW.first_publication
+                    OR OLD.retry_at IS NOT NEW.retry_at OR OLD.retry_used IS NOT NEW.retry_used
+                BEGIN
+                    INSERT OR IGNORE INTO lot_publication_changes VALUES (NEW.lot_id);
+                END;
+                CREATE TRIGGER IF NOT EXISTS lot_member_publish_insert
+                AFTER INSERT ON lot_inputs BEGIN
+                    INSERT OR IGNORE INTO lot_publication_changes VALUES (NEW.lot_id);
+                END;
+                CREATE TRIGGER IF NOT EXISTS lot_member_publish_update
+                AFTER UPDATE OF confirmation ON lot_inputs
+                WHEN OLD.confirmation IS NOT NEW.confirmation BEGIN
+                    INSERT OR IGNORE INTO lot_publication_changes VALUES (NEW.lot_id);
+                END;
+                CREATE TRIGGER IF NOT EXISTS lot_input_publish_state AFTER UPDATE OF state ON inputs
+                WHEN OLD.state IS NOT NEW.state BEGIN
+                    INSERT OR IGNORE INTO lot_publication_changes
+                    SELECT lot_id FROM lot_inputs WHERE input_id=NEW.input_id;
+                END;
+                CREATE TRIGGER IF NOT EXISTS lot_input_publish_revision AFTER INSERT ON inputs BEGIN
+                    INSERT OR IGNORE INTO lot_publication_changes
+                    SELECT lot_id FROM lot_inputs WHERE input_id=(
+                        SELECT input_id FROM inputs WHERE source_path=NEW.source_path
+                        AND rowid<NEW.rowid ORDER BY rowid DESC LIMIT 1
+                    );
+                END;
+                """)
+
     def frontier(self, pipelines, window):
         """Live owns the initial global boundary; history only accepts its publication."""
         if self.intake.lane == "live":
@@ -108,7 +155,7 @@ class LotJournal:
                 previous = window.start.isoformat()
                 self.intake.set("initial_frontier", previous)
             return datetime.fromisoformat(previous) if previous else None
-        value = read_manifest(pipelines.live, "lots")
+        value = read_manifest(pipelines.live, "lots", metadata_only=True)
         if value is None:
             return None
         owner = self.intake.setting("lot_owner")
@@ -390,49 +437,79 @@ class LotJournal:
                     ],
                 },
             )
-        lots = []
-        for row in self.db.execute(
-            "SELECT * FROM lots WHERE state!='ARCHIVED_CONFIRMED' ORDER BY lot_id"
+        root = storage.exchange / "lots"
+        root.mkdir(parents=True, exist_ok=True)
+        previous_id, previous = _lot_document(root)
+        owner = json.loads(self.intake.setting("identity"))["identity"]
+        frontier = self.intake.setting("initial_frontier")
+        if previous is not None and (
+            previous["owner"] != owner or previous["frontier"] not in (None, frontier)
         ):
-            lots.append(
-                {
-                    **dict(row),
-                    "inputs": [
-                        {
-                            k: u[k]
-                            for k in (
-                                "input_id",
-                                "family",
-                                "source_path",
-                                "descriptor",
-                                "state",
-                                "confirmation",
-                            )
-                        }
-                        for u in self.members(row["lot_id"])
-                    ],
-                }
+            raise IntegrityError("Lot publication owner or frontier differs from the journal")
+        indexed = previous is not None and previous["schema_id"] == LOT_SCHEMA
+        if indexed:
+            rows = self.db.execute(
+                "SELECT l.* FROM lot_publication_changes c CROSS JOIN lots l ON l.lot_id=c.lot_id"
             )
-        return publish(
-            storage,
-            "lots",
-            {
-                "owner": json.loads(self.intake.setting("identity"))["identity"],
-                "frontier": self.intake.setting("initial_frontier"),
-                "lots": lots,
-            },
-        )
+        else:
+            # One-time upgrade from the authoritative journal. Old pins keep their v1 files.
+            rows = self.db.execute("SELECT * FROM lots WHERE state!='ARCHIVED_CONFIRMED'")
+        (root / "records").mkdir(exist_ok=True)
+        edits = {}
+        for row in rows:
+            lot_id = row["lot_id"]
+            if row["state"] == "ARCHIVED_CONFIRMED":
+                edits[lot_id] = None
+                continue
+            record = {
+                **dict(row),
+                "inputs": [
+                    {
+                        k: unit[k]
+                        for k in (
+                            "input_id",
+                            "family",
+                            "source_path",
+                            "descriptor",
+                            "state",
+                            "confirmation",
+                        )
+                    }
+                    for unit in self.members(lot_id)
+                ],
+            }
+            identity = digest(record)
+            immutable_json(root / "records" / (identity + ".json"), record)
+            edits[lot_id] = [identity, row["state"] == "TRANSFERRED_FOR_REVIEW"]
+        value = {
+            "schema_id": LOT_SCHEMA,
+            "owner": owner,
+            "frontier": frontier,
+            "lots_root": LotIndex(root / "pages").update(
+                previous["lots_root"] if indexed else None, edits
+            ),
+        }
+        legacy = previous.get("legacy_publication") if indexed else previous_id
+        if legacy is not None:
+            value["legacy_publication"] = legacy
+        publication_id = digest(value)
+        if publication_id != previous_id:
+            immutable_json(root / (publication_id + ".json"), value)
+            atomic_json(root / "current.json", {"publication_id": publication_id})
+        # The pointer is visible before clearing the durable queue. Replaying a
+        # change after a crash writes the same content-addressed publication.
+        with self.db:
+            self.db.execute("DELETE FROM lot_publication_changes")
+        return publication_id
 
     def refresh_reviews(self, pipelines, stamp):
         """History imports failed-lot requests, never live's checkpoint or locks."""
-        value = read_manifest(pipelines.live, "lots")
+        value = read_manifest(pipelines.live, "lots", transferred_only=True)
         if value is None:
             return []
         allowed = []
         with self.db:
             for lot in value["lots"]:
-                if lot["state"] != "TRANSFERRED_FOR_REVIEW":
-                    continue
                 self.db.execute(
                     "INSERT OR IGNORE INTO historical_reviews VALUES(?,?,?,?,?,'PENDING',?,NULL)",
                     (
