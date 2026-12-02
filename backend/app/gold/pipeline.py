@@ -577,6 +577,9 @@ def _score_job(payload: dict) -> dict:
                 ar_conflicts=payload.get("ar_conflicts", ()),
                 mia_facts=(fact_rows["mia_inspections"], fact_rows["mia_rejections"]),
                 live_mia="mia_reference" in payload,
+                score_policy=payload.get("score_policy"),
+                score_root=payload.get("score_root"),
+                policy_cutoff=payload["cutoff"],
                 production_clock=clock,
                 windows_timing=windows_timing,
             )
@@ -673,6 +676,9 @@ def _score_production(
     ar_conflicts=(),
     mia_facts=(),
     live_mia=False,
+    score_policy=None,
+    score_root=None,
+    policy_cutoff=None,
     production_clock,
     windows_timing,
 ):
@@ -682,6 +688,7 @@ def _score_production(
     if not windows:
         pending.append(context.issue("quality_scores", "NO_OPERATIVE_WINDOW", p["id_produccion"]))
     segment = segments.get(p["codigo_modelo_botella"], {})
+    config_cache = {}
     for w in windows:
         clock = _Stopwatch()
         with clock.stage("mia_bases"):
@@ -731,6 +738,19 @@ def _score_production(
                 result = _preserved_result(w, previous_scores, old_tables)
         else:
             with clock.stage("calculate"):
+                window_id, window_config = config_id, config
+                if score_policy is not None:
+                    from .score_policy import window_configuration
+
+                    window_id, window_config = window_configuration(
+                        w,
+                        previous_scores.get(w.identity),
+                        policy_cutoff,
+                        (config_id, config),
+                        score_policy,
+                        score_root,
+                        config_cache,
+                    )
                 result = calculate(
                     w,
                     mia=m,
@@ -739,8 +759,8 @@ def _score_production(
                     reference=live_references.get(w.cutoff, ref)
                     if live_references is not None
                     else ref,
-                    config=config,
-                    config_id=config_id,
+                    config=window_config,
+                    config_id=window_id,
                     profile_confirmed=segment.get("estado_correspondencia") == "CONFIRMED"
                     and segment.get("estado_dar") != "PENDING",
                     configuration_status="PROVISIONAL_DAR"
@@ -1358,6 +1378,8 @@ def build(
     validate_result: bool = True,
     review_hour: lanes.HourChunk | None = None,
     mia_moments_path: Path | None = None,
+    score_policy=None,
+    score_root=None,
 ) -> tuple[SpilledTables | None, list[dict]]:
     """Score one lane. `all` is the manual full build; live and history score a chunk."""
     validate_config(config)
@@ -1748,6 +1770,8 @@ def build(
                 "coverage": snapshot.manifest["coverage"],
                 "recalculate_closed_ids": recalculate_closed_ids,
             }
+            if score_policy is not None:
+                payload.update(score_policy=score_policy, score_root=score_root)
             if hour_plan is not None:
                 payload["windows"] = score_windows[production["id_produccion"]]
             if mia_reference_mode == "live":
@@ -2066,6 +2090,7 @@ def _run(
     spill_db_bytes: int | None = None,
     current_slot_seconds: int | None = None,
     mia_reference_mode: str | None = None,
+    score_policy=None,
 ) -> dict:
     input_root, output_root = input_root.resolve(strict=True), output_root.resolve()
     if (
@@ -2084,6 +2109,17 @@ def _run(
     ):
         raise IntegrityError("Historical recalculation requires explicit productions and a reason")
     effective_config_id = digest([config, bundle])
+    if recovery is not None:
+        score_policy = recovery[1].get("score_policy")
+    if score_policy is not None:
+        score_policy = [
+            event
+            for event in score_policy
+            if datetime.fromisoformat(event["effective_from"]) <= cutoff
+        ]
+        if score_policy:
+            effective_config_id = score_policy[-1]["config_id"]
+
     if lane == "live" and recovery is None:
         caught_up = _live_caught_up(
             input_root,
@@ -2173,6 +2209,7 @@ def _run(
                     "recalculation": recalculation,
                     "lane": lane,
                     "current_slot_seconds": current_slot_seconds,
+                    "score_policy": score_policy,
                     "mia_reference_mode": mia_reference_mode,
                 }
                 state_path = output_root / "runs" / f"{state['work_id']}.json"
@@ -2224,6 +2261,8 @@ def _run(
                 current_slot_seconds=current_slot_seconds,
                 mia_reference_mode=mia_reference_mode,
                 mia_moments_path=index_path(output_root),
+                score_policy=score_policy,
+                score_root=output_root,
                 validate_result=False,  # Publisher validates the final rows before any commit.
             )
             if tables is None:
@@ -2255,7 +2294,10 @@ def _run(
                 with commit:
                     # Bounded first snapshot; the writer also supports explicit
                     # per-scope replacement.
-                    publication_config = digest([bundle, config, code_id, recalculation])
+                    publication_key = [bundle, config, code_id, recalculation]
+                    if score_policy:
+                        publication_key.append(score_policy)
+                    publication_config = digest(publication_key)
                     replace_ids = getattr(tables, "replace_ids", None)
                     hours = getattr(tables, "hours", None)
                     result_ids = getattr(tables, "result_ids", None)
