@@ -20,6 +20,7 @@ import {
   useChartWidth,
 } from "./liveChart";
 
+import { subscribeLive } from "./liveEvents";
 import { LiveDetails } from "./liveDetails";
 
 const labels: Record<string, string> = {
@@ -303,10 +304,21 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
         setError(true);
       }),
   );
+  const [events] = useState(() => new EventTarget());
+  useEffect(
+    () => subscribeLive(events, () => details.deny()),
+    [events, details],
+  );
   useEffect(() => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let running = false;
+    let changed = false;
     async function refreshArchive() {
+      if (running) {
+        changed = true;
+        return;
+      }
+      running = true;
       const authorization = details.authorization;
       try {
         const data = await api.getLiveArchive(
@@ -334,21 +346,32 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
           setArchiveError(true);
         }
       } finally {
-        if (!controller.signal.aborted && (!before || historyOnly))
-          timer = setTimeout(refreshArchive, 300000);
+        running = false;
+        if (!controller.signal.aborted && changed) {
+          changed = false;
+          void refreshArchive();
+        }
       }
     }
+    if (!before || historyOnly)
+      events.addEventListener("archive", refreshArchive);
     void refreshArchive();
     return () => {
       controller.abort();
-      clearTimeout(timer);
+      events.removeEventListener("archive", refreshArchive);
     };
-  }, [archiveKey, before, details, historyOnly]);
+  }, [archiveKey, before, details, events, historyOnly]);
   useEffect(() => {
     if (historyOnly) return;
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
+    let running = false;
+    let changed = false;
     async function refresh() {
+      if (running) {
+        changed = true;
+        return;
+      }
+      running = true;
       const authorization = details.authorization;
       try {
         const data = await api.getLiveScores(controller.signal);
@@ -373,16 +396,21 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
           setError(true);
         }
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(refresh, 30000);
+        running = false;
+        if (!controller.signal.aborted && changed) {
+          changed = false;
+          void refresh();
+        }
       }
     }
+    events.addEventListener("live", refresh);
     void refresh();
     return () => {
       controller.abort();
-      clearTimeout(timer);
+      events.removeEventListener("live", refresh);
       details.clear();
     };
-  }, [details, historyOnly]);
+  }, [details, events, historyOnly]);
   const maximum = Math.max(
     0,
     ...(view?.hours.flatMap((hour) =>
