@@ -1,0 +1,244 @@
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.domain.errors import ApplicationError
+from app.factory import create_app
+from app.gold.common import read_json
+from app.gold.metrics import Window
+from app.gold.publications import Snapshot
+from app.gold.score_control import configuration_commands, send_proposal
+from app.gold.score_policy import (
+    Proposal,
+    ScorePolicy,
+    amend,
+    configuration,
+    effective_version,
+    policy_head,
+    store_configuration,
+    window_configuration,
+)
+from app.gold.score_simulation import simulate
+
+from .test_api import gold_api as gold_api
+from .test_independent import industrial_evidence
+from .test_independent import native as native
+from .test_pipeline import CUTOFF, bundle
+from .test_pipeline import calculation as calculation
+
+NOW = datetime(2026, 11, 1, 13, tzinfo=UTC)
+CUT = CUTOFF + timedelta(minutes=10)
+
+
+def base_score(root):
+    snap = Snapshot.open(root, scoped=True)
+    scores = [row for row in snap.rows("quality_scores") if row["tipo_ventana"] == "HOUR"]
+    score = next(row for row in scores if row["formula_version"] == "shared-score-math-v1")
+    return snap, score, configuration(root, score["config_id"])
+
+
+def proposal(base, *, head=None, when=CUT, changes=None, restore=None):
+    return Proposal(
+        base=base,
+        head=head,
+        effective_from=when,
+        reason="Control de calidad",
+        changes=changes or {},
+        restore=restore,
+    )
+
+
+def test_schedule_uses_accredited_cut_and_restores_as_another_audited_version(gold_api):
+    _, root = gold_api
+    snap, score, config = base_score(root)
+    base = score["config_id"]
+    policy = ScorePolicy(root, timezone="Europe/Madrid", interval=600)
+    policy.effective(CUTOFF, base, publication=snap.publication_id)
+    active = proposal(base, changes={"weights.mia_defect": 2})
+    with pytest.raises(ApplicationError, match="futuro"):
+        policy.schedule(active.model_copy(update={"effective_from": CUTOFF}), "operador", now=NOW)
+    with pytest.raises(ApplicationError, match="autorizados"):
+        amend(config["score"], {"aql.category_limits_percent.Critico": 3.0})
+    policy.start_cut(CUTOFF)
+    event = policy.schedule(active, "operador", now=NOW)
+    assert event["actor"] == "operador"
+    assert event["id"] == policy_head(root)
+    with pytest.raises(ApplicationError, match="pendiente"):
+        policy.schedule(active.model_copy(update={"head": event["id"]}), "operador", now=NOW)
+    assert effective_version(root)["config_id"] == base
+    revised = event["config_id"]
+    assert revised != base
+
+    restarted = ScorePolicy(root, timezone="Europe/Madrid", interval=600)
+    bl = base, config["score"]
+    before = Window("id", "HOUR", CUTOFF - timedelta(hours=1), CUTOFF, CUTOFF)
+    after = Window("id", "HOUR", CUTOFF, CUTOFF + timedelta(hours=1), CUT)
+    timeline = restarted.timeline()
+    assert window_configuration(before, None, CUT, bl, timeline, root, {})[0] == base
+    assert window_configuration(after, None, CUT, bl, timeline, root, {})[0] == revised
+    original = {"config_id": base, "corte": CUT, "fin": after.end}
+    assert window_configuration(after, original, after.end, bl, timeline, root, {})[0] == base
+    intrahour = {"config_id": base, "corte": CUTOFF + timedelta(minutes=1), "fin": after.end}
+    assert window_configuration(after, intrahour, CUT, bl, timeline, root, {})[0] == revised
+
+    restarted.effective(CUT, base, publication=snap.publication_id)
+    assert effective_version(root)["config_id"] == revised
+    restore = restarted.schedule(
+        proposal(revised, head=event["id"], when=CUT + timedelta(minutes=10), restore=base),
+        "gestor",
+        now=NOW,
+    )
+    assert restore["config_id"] == base
+    assert restore["previous"] == event["id"]
+    assert configuration(root, revised)["score"]["weights"]["mia_defect"] == 2
+
+
+def test_effective_configuration_and_manager_gateway_are_independently_accredited(
+    gold_api, monkeypatch
+):
+    client, root = gold_api
+    snap, score, config = base_score(root)
+    base = score["config_id"]
+    policy = ScorePolicy(root, timezone="Europe/Madrid", interval=600)
+    policy.effective(CUTOFF, base, publication=snap.publication_id)
+    response = client.get("/api/live/configuration")
+    assert response.status_code == 200
+    assert response.json()["score"] == config["score"]
+    assert response.json()["effective"]["config_id"] == base
+    assert not response.json()["can_activate"]
+    payload = proposal(base, changes={"weights.zc": 2.5}).model_dump(mode="json")
+    assert client.post("/api/live/configuration/activate", json=payload).status_code == 403
+
+    secret = "local-unit-test-authority-not-production"
+    settings = client.app.state.settings.model_copy(update={"auth_mode": "trusted_proxy"})
+    from pydantic import SecretStr
+
+    from app.gold import score_policy_api
+
+    settings.gold_score_authority = SecretStr(secret)
+    secured = TestClient(create_app(settings))
+    headers = {"X-Forwarded-User": "gestor", "X-Forwarded-Roles": "quality_viewer,quality_manager"}
+    assert (
+        secured.post("/api/live/configuration/activate", json=payload, headers=headers).status_code
+        == 403
+    )
+
+    def send(path, validated, actor):
+        assert path == root
+        return policy.schedule(validated, actor, now=NOW)
+
+    monkeypatch.setattr(score_policy_api, "send_proposal", send)
+    headers["X-Fenix-Score-Authority"] = secret
+    result = secured.post("/api/live/configuration/activate", json=payload, headers=headers)
+    assert result.status_code == 201, result.text
+    assert result.json()["event"]["actor"] == "gestor"
+    audit = secured.get("/api/live/configuration", headers=headers).json()["events"][0]
+    assert audit["reason"] == "Control de calidad"
+    viewer = secured.get(
+        "/api/live/configuration",
+        headers={"X-Forwarded-User": "viewer", "X-Forwarded-Roles": "quality_viewer"},
+    ).json()
+    assert "actor" not in viewer["events"][0]
+
+
+def test_simulation_uses_original_references_and_exact_delta_bases(gold_api, monkeypatch):
+    client, root = gold_api
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-01T00:00:00")
+    snap, score, config = base_score(root)
+    moment = CUTOFF.replace(tzinfo=UTC) + timedelta(hours=10)
+    outputs = {path.relative_to(root) for path in root.rglob("*")}
+    same = simulate(
+        client.app.state.settings, snap.publication_id, score["id_resultado"], {}, moment=moment
+    )
+    assert same["official"] == same["simulated"]
+    assert same["reference_id"] == score["reference_id"]
+    assert same["original_config_id"] == score["config_id"]
+    changed = simulate(
+        client.app.state.settings,
+        snap.publication_id,
+        score["id_resultado"],
+        {"weights.categories.Critico": config["score"]["weights"]["categories"]["Critico"] + 1},
+        moment=moment,
+    )
+    assert changed["official"] == same["official"]
+    assert changed["simulated"]["evaluated_weight"] == same["official"]["evaluated_weight"] + 1
+    assert outputs == {path.relative_to(root) for path in root.rglob("*")}
+    assert read_json(root / "current.json")["publication_id"] == snap.publication_id
+
+
+@pytest.mark.skipif(os.name != "posix", reason="production control uses a POSIX Unix socket")
+def test_owner_command_socket(tmp_path, monkeypatch):
+    root = tmp_path / "published"
+    config_path = Path("config/customer_score.json")
+    config = read_json(config_path)
+    base = store_configuration(root, config, {})
+    policy = ScorePolicy(root, timezone="Europe/Madrid", interval=600)
+    now = datetime.now(UTC)
+    plant = now.astimezone(policy.zone).replace(tzinfo=None)
+    next_cut = plant.replace(minute=0, second=0, microsecond=0) + timedelta(hours=2)
+    policy.effective(plant, base, publication="a" * 64)
+    (tmp_path / "checkpoint").mkdir()
+    # pytest temporary directory names can exceed the AF_UNIX pathname budget.
+    monkeypatch.chdir(tmp_path)
+    from app.gold import score_control
+
+    monkeypatch.setattr(
+        score_control,
+        "command_path",
+        lambda _: Path("checkpoint/policy.sock"),
+    )
+    with configuration_commands(policy):
+        event = send_proposal(
+            root, proposal(base, when=next_cut, changes={"weights.dar": 2}), "manager"
+        )
+        assert event["actor"] == "manager"
+    assert not (tmp_path / "checkpoint/policy.sock").exists()
+
+
+def test_live_publisher_commits_new_weights_only_at_the_scheduled_cut(
+    tmp_path, native, monkeypatch
+):
+    from app.gold.pipeline import run
+
+    target = CUTOFF - timedelta(hours=1)
+    original = read_json(Path("config/customer_score.json"))
+    catalogs = bundle()
+    output = tmp_path / "published"
+    base = store_configuration(output, original, catalogs)
+    candidate = amend(original, {"weights.zc": 2.75})
+    version = store_configuration(output, candidate, catalogs)
+    event = {"config_id": version, "effective_from": target.isoformat(), "id": "test-version"}
+    evidence = industrial_evidence(
+        tmp_path / "inputs",
+        "live",
+        recent=True,
+        native=native,
+        horizon=target,
+        window_seconds=600,
+    )
+    monkeypatch.setattr("app.gold.pipeline.utc_now", lambda: "2026-11-20T12:00:00+00:00")
+    params = dict(
+        bundle=catalogs,
+        config=original,
+        cutoff=target,
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    assert (
+        run(evidence.root, output, confirmed_input=evidence, score_policy=[event], **params)[
+            "status"
+        ]
+        == "PUBLISHED"
+    )
+    snap = Snapshot.open(output, require_gold_contract=True, scoped=True)
+    scores = [row for row in snap.rows("quality_scores") if row["corte"] == target]
+    assert scores and {row["config_id"] for row in scores} == {version}
+    zc = [row for row in snap.rows("quality_score_components") if row["componente"] == "ZC"]
+    assert zc and {row["peso"] for row in zc} == {2.75}
+    assert configuration(output, base)["score"] == original

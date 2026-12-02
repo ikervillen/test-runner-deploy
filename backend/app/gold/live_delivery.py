@@ -131,16 +131,25 @@ class LiveDelivery:
             microsecond=0,
         )
         created = datetime.fromisoformat(snapshot.manifest["created_at"])
-        archive_root = self.settings.resolved_gold_root / "live-archive"
-        compact = []
-        for name in ("reader.json", "root.json", "accreditation.json"):
-            try:
-                stamp = (archive_root / name).stat()
-            except FileNotFoundError:
-                compact.append(None)
-            else:
-                compact.append([stamp.st_mtime_ns, stamp.st_size])
+        root = self.settings.resolved_gold_root
+
+        def stamps(paths):
+            result = []
+            for path in paths:
+                try:
+                    stamp = (root / path).stat()
+                except FileNotFoundError:
+                    result.append(None)
+                else:
+                    result.append([stamp.st_mtime_ns, stamp.st_size])
+            return result
+
+        compact = stamps(
+            f"live-archive/{name}" for name in ("reader.json", "root.json", "accreditation.json")
+        )
+        policy = stamps(f"score-policy/{name}" for name in ("head.json", "effective.json"))
         return {
+            "configuration": digest(policy),
             "live": digest(
                 [
                     hour.isoformat(),

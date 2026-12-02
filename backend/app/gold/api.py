@@ -30,6 +30,7 @@ from .coverage import coverage_status
 from .live_archive import archive, archived_result
 from .live_delivery import LiveDelivery
 from .live_view import LiveReadCache, LiveScores, detail, live_scores
+from .score_policy_api import register_score_policy
 from .service import GoldService
 
 
@@ -91,6 +92,7 @@ def create_gold_app(settings: Settings) -> FastAPI:
     app.add_middleware(AuthenticationMiddleware)
     app.add_middleware(RequestContextMiddleware)
     register_exception_handlers(app)
+    register_score_policy(app, settings, live_reads, delivery)
     app.include_router(score_router, prefix="/api")
     app.add_api_route("/api/metrics", health.metrics, include_in_schema=False)
 
