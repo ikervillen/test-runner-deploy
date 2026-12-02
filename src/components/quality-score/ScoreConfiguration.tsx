@@ -301,6 +301,7 @@ export function ScoreConfiguration() {
             changes={changes}
             editVersion={JSON.stringify([policy.effective.config_id, draft])}
             historyUntil={policy.history_until}
+            historyFrom={policy.history_from}
             perform={perform}
             busy={busy}
             inputStyle={inputStyle}

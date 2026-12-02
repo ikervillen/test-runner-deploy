@@ -37,16 +37,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-async function readLive<T>(path: string, signal?: AbortSignal): Promise<T> {
+async function readLive<T>(
+  path: string,
+  signal?: AbortSignal,
+  init?: RequestInit,
+  retries = 2,
+): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await request<T>(path, { signal, cache: "no-store" });
+      return await request<T>(path, { ...init, signal, cache: "no-store" });
     } catch (error) {
       const retryable =
         error instanceof ApiRequestError
           ? [429, 502, 503, 504].includes(error.status)
           : error instanceof TypeError;
-      if (!retryable || signal?.aborted || attempt >= 2) throw error;
+      if (!retryable || signal?.aborted || attempt >= retries) throw error;
       const after = error instanceof ApiRequestError && error.retryAfter;
       const delay =
         Math.min(
@@ -166,6 +171,7 @@ export type ScorePolicyView = {
   head: string | null;
   next_hour?: string;
   history_until?: string;
+  history_from?: string | null;
   score: Record<string, unknown>;
   editable: string[];
   can_activate: boolean;
@@ -217,6 +223,8 @@ export type SimulationPage = {
   complete: number;
   incomplete: number;
   unavailable: number;
+  through: string;
+  next_start: string | null;
   next_offset: number | null;
 };
 
@@ -226,12 +234,24 @@ export const api = {
     changes: Record<string, number>,
     publication: string | null,
     offset: number,
+    cursor: string | null,
+    signal?: AbortSignal,
   ) =>
-    request<SimulationPage>("/api/live/configuration/simulate", {
-      method: "POST",
-      cache: "no-store",
-      body: JSON.stringify({ ...filters, changes, publication, offset }),
-    }),
+    readLive<SimulationPage>(
+      "/api/live/configuration/simulate",
+      signal,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ...filters,
+          changes,
+          publication,
+          offset,
+          cursor,
+        }),
+      },
+      4,
+    ),
   getScorePolicy: (signal?: AbortSignal) =>
     request<ScorePolicyView>("/api/live/configuration", {
       signal,
