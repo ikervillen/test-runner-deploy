@@ -198,6 +198,7 @@ it("runs filtered historical simulations on demand and retains filters when rest
     0,
     null,
     expect.any(AbortSignal),
+    { hours: 4, size: 16 },
   );
   fireEvent.click(
     screen.getByRole("button", { name: "Restablecer valores vigentes" }),
@@ -234,6 +235,13 @@ it("validates the endpoints and processes historical shortcuts through one publi
   });
   const run = vi
     .spyOn(api, "simulateScoreRange")
+    .mockResolvedValueOnce({
+      ...partial,
+      incomplete: 0,
+      through: "2026-11-29T22:00:00",
+      next_start: "2026-11-29T22:00:00",
+      batch_hours: 2,
+    })
     .mockResolvedValueOnce(partial)
     .mockReturnValueOnce(waiting);
   render(<ScoreConfiguration />);
@@ -255,8 +263,14 @@ it("validates the endpoints and processes historical shortcuts through one publi
   fireEvent.click(screen.getByRole("button", { name: "2 días" }));
   expect(begin).toHaveValue("2026-11-29");
   fireEvent.click(screen.getByRole("button", { name: "Simular intervalo" }));
-  await waitFor(() => expect(run).toHaveBeenCalledTimes(2));
-  expect(run.mock.calls[1].slice(2, 5)).toEqual(["pin", 0, partial.next_start]);
+  await waitFor(() => expect(run).toHaveBeenCalledTimes(3));
+  expect(run.mock.calls[1].slice(2, 5)).toEqual([
+    "pin",
+    0,
+    "2026-11-29T22:00:00",
+  ]);
+  expect(run.mock.calls[1][6]).toEqual({ hours: 2, size: 16 });
+  expect(run.mock.calls[2].slice(2, 5)).toEqual(["pin", 0, partial.next_start]);
   expect(screen.getByRole("progressbar")).toHaveAttribute("value", "4");
   finish({
     ...partial,
