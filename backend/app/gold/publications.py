@@ -182,7 +182,7 @@ class Snapshot:
         on_decode=None,
         on_candidates=None,
         on_files=None,
-        pushdown: bool = False,
+        pushdown: bool | ds.Expression = False,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         # The predicate prunes by partition value and by file statistics before decoding.
@@ -223,7 +223,7 @@ class Snapshot:
             on_files(paths)
         scanner = dataset.scanner(
             columns=columns if expression is None else None,
-            filter=expression if pushdown else None,
+            filter=(expression if pushdown else None) if isinstance(pushdown, bool) else pushdown,
             batch_size=batch_size,
             # Single-threaded on purpose: batch order feeds float sums and input hashes,
             # and parity with the frozen legacy reference depends on that order.

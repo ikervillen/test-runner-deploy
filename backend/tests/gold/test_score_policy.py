@@ -282,6 +282,185 @@ def test_long_simulation_uses_bounded_slices_and_retains_the_original_pin(gold_a
         simulate_range(settings, resume, moment=moment)
 
 
+def test_range_reweight_matches_a_full_delta_replay(gold_api, monkeypatch):
+    from app.gold import score_simulation
+
+    client, root = gold_api
+    settings = client.app.state.settings
+    snap, score, _ = base_score(root)
+    monkeypatch.setenv("FENIX_LIVE_T0", score["inicio"].isoformat())
+    moment = CUTOFF.replace(tzinfo=UTC) + timedelta(hours=10)
+    actual_rows = score_simulation._window_rows
+    scanned = []
+
+    def trace(*args):
+        scanned.append(args[1])
+        return actual_rows(*args)
+
+    monkeypatch.setattr(score_simulation, "_window_rows", trace)
+    for changes, expected in (
+        ({"score.interpretation.good_max": 1.0}, set()),
+        ({"weights.zc": 2.71}, {"zc_window_bases"}),
+        ({"weights.mia_defect": 2.71}, {"mia_window_bases", "mia_window_exposures"}),
+        ({"weights.categories.Grave": 2.71}, {"ar_window_bases", "ar_window_exposures"}),
+    ):
+        full = simulate(
+            settings, snap.publication_id, score["id_resultado"], changes, moment=moment
+        )
+        scanned.clear()
+        selected = SimulationRange(
+            start=score["inicio"],
+            end=score["fin"],
+            changes=changes,
+            production=score["id_produccion"],
+        )
+        (result,) = simulate_range(settings, selected, moment=moment)["results"]
+        assert result["official"] == full["official"]
+        assert result["simulated"] == full["simulated"]
+        assert set(scanned) == expected
+
+
+@pytest.mark.parametrize("hours", [8, 24, 168, 720])
+def test_simulation_budget_splits_projection_and_components_without_losing_positions(
+    hours, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from app.gold import score_simulation as module
+
+    start = datetime(2026, 11, 24, 11)
+    end = start + timedelta(hours=hours)
+    pin = "a" * 64
+    revisions = 0
+    telemetry = []
+
+    def query(settings, publication=None, **_):
+        nonlocal revisions
+        if publication is None:
+            revisions += 1
+        latest = pin if revisions == 1 else f"{revisions:064x}"
+        return SimpleNamespace(
+            snapshot=SimpleNamespace(publication_id=publication or latest),
+            total_rows=500_000,
+        )
+
+    def project(q, request, first, stop, now):
+        if stop - first > timedelta(hours=2):
+            q.physical_budget(files=4097, table="publications")
+        return [
+            (
+                hour,
+                [
+                    (
+                        SimpleNamespace(
+                            line=f"AV{machine}",
+                            machine=machine,
+                            production=str(machine),
+                            model=None,
+                            state="complete",
+                            reason=None,
+                            cutoff=None,
+                            result_id=f"{hour.isoformat()}-{machine}",
+                        ),
+                        ({}, {}, []),
+                    )
+                    for machine in range(1, 8)
+                ],
+            )
+            for hour in (
+                first + timedelta(hours=i) for i in range((stop - first) // timedelta(hours=1))
+            )
+        ]
+
+    def components(q, ids):
+        if len(ids) > 8:
+            q.physical_budget(rows=200_001, table="quality_score_components")
+        return {}
+
+    monkeypatch.setattr(module, "simulation_floor", lambda: start)
+    monkeypatch.setattr(module, "eligible_cutoff", lambda *_: end)
+    monkeypatch.setattr(module, "query_live", query)
+    monkeypatch.setattr(module, "_slice", project)
+    monkeypatch.setattr(module, "_components", components)
+    monkeypatch.setattr(
+        module,
+        "_simulate",
+        lambda q, identity, *_a, **_k: {
+            "result_id": identity,
+            "official": {},
+            "simulated": {},
+        },
+    )
+    monkeypatch.setattr(
+        module,
+        "get_logger",
+        lambda: SimpleNamespace(warning=lambda event, **values: telemetry.append((event, values))),
+    )
+    settings = SimpleNamespace(score_query_timeout_seconds=180)
+    request = SimulationRange(start=start, end=end, changes={})
+    seen = set()
+    while True:
+        page = simulate_range(settings, request)
+        assert page["publication"] == pin
+        for result in page["results"]:
+            assert result["result_id"] not in seen
+            seen.add(result["result_id"])
+        if page["next_start"] is None:
+            assert page["through"] == end.isoformat()
+            break
+        request = request.model_copy(
+            update={
+                "publication": pin,
+                "cursor": datetime.fromisoformat(page["next_start"]),
+                "offset": page["next_offset"],
+                "batch_hours": page["batch_hours"],
+                "batch_size": page["batch_size"],
+            }
+        )
+    assert len(seen) == hours * 7
+    assert revisions > 1
+    assert [(row["phase"], row["exhausted"]) for _, row in telemetry] == [
+        ("projection", ["files"]),
+        ("components", ["rows"]),
+    ]
+
+
+def test_simulation_budget_reports_time_separately_and_does_not_skip_hour(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.gold import score_simulation as module
+
+    start = datetime(2026, 11, 24, 11)
+    end = start + timedelta(hours=8)
+    samples = iter((0, 13, 13))
+    monkeypatch.setattr(module, "monotonic", lambda: next(samples))
+    monkeypatch.setattr(module, "simulation_floor", lambda: start)
+    monkeypatch.setattr(module, "eligible_cutoff", lambda *_: end)
+    monkeypatch.setattr(
+        module,
+        "query_live",
+        lambda *_a, **_k: SimpleNamespace(
+            snapshot=SimpleNamespace(publication_id="a" * 64),
+            total_rows=500_000,
+        ),
+    )
+    monkeypatch.setattr(module, "_slice", lambda *_: [])
+    entries = []
+    monkeypatch.setattr(
+        module,
+        "get_logger",
+        lambda: SimpleNamespace(warning=lambda event, **info: entries.append(info)),
+    )
+    page = simulate_range(
+        SimpleNamespace(score_query_timeout_seconds=180),
+        SimulationRange(start=start, end=end, changes={}),
+    )
+    assert page["next_start"] == start.isoformat()
+    assert page["batch_hours"] == 2 and page["results"] == []
+    assert entries[0]["exhausted"] == ["time"]
+    assert entries[0]["decoded_rows"] == entries[0]["candidate_files"] == 0
+
+
 @pytest.mark.skipif(os.name != "posix", reason="production control uses a POSIX Unix socket")
 def test_owner_command_socket(tmp_path, monkeypatch):
     root = tmp_path / "published"
