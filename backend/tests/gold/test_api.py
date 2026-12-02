@@ -629,8 +629,8 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
     observations = []
     load = live_view.LiveReadCache.load
 
-    def trace(self, key, q, factory, *args):
-        data = load(self, key, q, factory, *args)
+    def trace(self, key, q, factory, *args, **kwargs):
+        data = load(self, key, q, factory, *args, **kwargs)
         observations.append(list(q.timings))
         return data
 
@@ -734,3 +734,178 @@ def test_archive_trend_measures_21_shifts_without_widening_history_page(gold_api
     earlier = live_archive.archive(settings, cache, before=six["next_before"], moment=moment)
     assert earlier["shifts"][-1]["start"] < six["shifts"][0]["start"]
     assert client.get("/api/live/archive?shifts=22").status_code == 422
+
+
+def test_live_delivery_coalesces_concurrent_users_on_real_delta(gold_api, monkeypatch):
+    import asyncio
+    import statistics
+    import tracemalloc
+    from collections import Counter
+    from datetime import UTC, timedelta
+    from os import environ
+    from time import perf_counter
+
+    import httpx
+
+    from app.gold import api as routes
+    from app.gold import live_view
+    from app.gold.publications import Snapshot
+
+    client, _ = gold_api
+    moment = CUTOFF.replace(tzinfo=UTC) + timedelta(minutes=5)
+    counts = Counter()
+    opened_files: list[int] = []
+    actual_rows = Snapshot.rows
+    actual_scores = live_view.live_scores
+    actual_detail = live_view.detail
+
+    def rows(snapshot, name, **kwargs):
+        original = kwargs.get("on_candidates")
+
+        def candidates(n):
+            opened_files.append(n)
+            if original:
+                original(n)
+
+        kwargs["on_candidates"] = candidates
+        counts[name] += 1
+        return actual_rows(snapshot, name, **kwargs)
+
+    def scores(settings, cache, **kwargs):
+        panel = actual_scores(settings, cache, moment=moment, **kwargs).model_copy(deep=True)
+        eligible = [
+            result
+            for hour in panel.hours
+            for result in hour.results
+            if result.result_id and result.total_penalty is not None
+        ]
+        eligible.sort(key=lambda score: score.cutoff or score.start, reverse=True)
+        for index, result in enumerate(eligible):
+            result.classification = "observed" if index < 3 else "good"
+        return panel.model_copy(update={"stale": False})
+
+    def details(settings, publication, result, **kwargs):
+        counts["detail_calls"] += 1
+        data = actual_detail(settings, publication, result, moment=moment, **kwargs)
+        counts["detail_finished"] += 1
+        return data
+
+    monkeypatch.setattr(Snapshot, "rows", rows)
+    monkeypatch.setattr(routes, "live_scores", scores)
+    monkeypatch.setattr(routes, "detail", details)
+
+    async def verify():
+        metrics = []
+        for users in (1, 5, 10, 20):
+            counts.clear()
+            opened_files.clear()
+            app = create_app(client.app.state.settings)
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+                ) as http,
+            ):
+
+                async def request(url):
+                    began = perf_counter()
+                    response = await http.get(url)
+                    return response, (perf_counter() - began) * 1000
+
+                measure_memory = environ.get("FENIX_BENCH_MEMORY") == "1"
+                if measure_memory:
+                    tracemalloc.start()
+                try:
+                    panels = await asyncio.gather(
+                        *(request("/api/live/scores") for _ in range(users))
+                    )
+                    assert all(response.status_code == 200 for response, _ in panels)
+                    assert counts["quality_scores"] == 1
+                    panel = panels[0][0].json()
+                    results = [
+                        score
+                        for hour in panel["hours"]
+                        for score in hour["results"]
+                        if score["result_id"] and score["total_penalty"] is not None
+                    ]
+                    assert results
+                    targets = [row for row in results if row["classification"] == "observed"]
+                    assert len(targets) == 3
+                    urls = [
+                        f"/api/live/scores/{panel['publication_id']}/{row['result_id']}"
+                        for row in targets
+                    ]
+                    for _ in range(500):
+                        if counts["detail_finished"] == len(urls):
+                            break
+                        await asyncio.sleep(0.01)
+                    assert counts["detail_finished"] == len(urls)
+                    await asyncio.sleep(0.05)
+                    baseline = counts["quality_score_components"]
+                    detail_scan_calls = counts["mia_score_details"]
+                    calls_before = sum(opened_files)
+                    details_http = await asyncio.gather(
+                        *(request(urls[i % len(urls)]) for i in range(users))
+                    )
+                    assert all(response.status_code == 200 for response, _ in details_http)
+                    assert counts["quality_score_components"] == baseline
+                    assert counts["mia_score_details"] == detail_scan_calls
+                    assert sum(opened_files) == calls_before
+                    _, peak = tracemalloc.get_traced_memory()
+                    backend_hits = counts["detail_calls"] - len(urls)
+                    assert min(users, len(urls)) <= backend_hits <= users
+                    panel_times = sorted(ms for _, ms in panels)
+                    detail_times = sorted(ms for _, ms in details_http)
+                    p95_idx = (95 * len(panels) + 99) // 100 - 1
+                    metrics.append(
+                        {
+                            "users": users,
+                            "panel_p50_ms": round(statistics.median(panel_times), 2),
+                            "panel_p95_ms": round(panel_times[p95_idx], 2),
+                            "warm_p50_ms": round(statistics.median(detail_times), 2),
+                            "warm_p95_ms": round(detail_times[p95_idx], 2),
+                            "warm_served": users,
+                            "backend_cache_hits": backend_hits,
+                            "initial_candidate_parquet": calls_before,
+                            "warm_parquet": sum(opened_files) - calls_before,
+                            "peak_python_kib": round(peak / 1024),
+                            "errors": 0,
+                        }
+                    )
+                finally:
+                    tracemalloc.stop()
+        print(f"FENIX_MULTIUSER {metrics}")
+
+    asyncio.run(verify())
+
+
+def test_sse_stream_reports_only_effective_revisions_and_reuses_one_observer():
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.gold.live_delivery import LiveDelivery
+
+    async def verify():
+        delivery = LiveDelivery(None, None, None)
+        first = {"live": "a", "archive": "x"}
+        second = {"live": "b", "archive": "x"}
+        delivery._version = lambda: state.version
+        state = SimpleNamespace(version=first)
+        delivery.start_observer()
+        await asyncio.sleep(0.03)
+        observer = delivery.observer
+        one, two = delivery.events(), delivery.events()
+        try:
+            assert await anext(one) == await anext(two) == "retry: 3000\n\n"
+            assert '"live": "a"' in await anext(one)
+            assert '"archive": "x"' in await anext(two)
+            assert delivery.observer is observer
+            state.version = second
+            assert '"live": "b"' in await asyncio.wait_for(anext(one), 4)
+            assert '"live": "b"' in await anext(two)
+        finally:
+            await one.aclose()
+            await two.aclose()
+            await delivery.close()
+
+    asyncio.run(verify())
