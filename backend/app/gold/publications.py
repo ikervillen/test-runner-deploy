@@ -201,6 +201,8 @@ class Snapshot:
             paths: list[str] | tuple[()] = table.file_uris(
                 file_pruning_predicate=file_pruning_predicate
             )
+            if on_candidates is not None:
+                on_candidates(len(paths))
             self._verify_files(name, paths)
             dataset = ds.dataset(
                 paths,
@@ -211,12 +213,12 @@ class Snapshot:
         else:
             dataset = table.to_pyarrow_dataset(file_pruning_predicate=file_pruning_predicate)
             paths = dataset.files if self._scoped or on_candidates is not None else ()
+            if on_candidates is not None:
+                on_candidates(len(paths))
             if self._scoped:
                 parent = within(self.root, self.ref(name)["uri"])
                 paths = [str(parent / uri) for uri in paths]
                 self._verify_files(name, paths)
-        if on_candidates is not None:
-            on_candidates(len(paths))
         if self._scoped and on_files is not None:
             on_files(paths)
         scanner = dataset.scanner(
