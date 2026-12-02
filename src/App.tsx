@@ -66,36 +66,51 @@ const DEFAULT_SCORE_PARAMETERS: ScoreParameterState = {
   status: { good_max: 40, observed_max: 80, bad_max: 120 },
 };
 
+const QUALITY_TABS = [
+  ["live", "En vivo"],
+  ["history", "Histórico"],
+  ["configuration", "Configuración"],
+] as const;
+type QualityTab = (typeof QUALITY_TABS)[number][0];
+
+function tabFromUrl(): QualityTab {
+  const value = new URLSearchParams(window.location.search).get("tab");
+  return value === "history" || value === "configuration" ? value : "live";
+}
+
 export default function App() {
-  const [tab, setTab] = useState<"live" | "history" | "configuration">("live");
+  const [tab, setTab] = useState(tabFromUrl);
+  useEffect(() => {
+    const restore = () => setTab(tabFromUrl());
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+
+  function navigate(next: QualityTab) {
+    if (next === tab) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("tab", next);
+    window.history.pushState(null, "", url);
+    setTab(next);
+  }
   return (
     <div className="min-h-screen bg-gray-50">
       <Header />
       <nav
-        className="flex gap-4 border-b bg-white px-6 py-3"
+        className="flex gap-4 border-b bg-white px-6"
         aria-label="Consulta de calidad"
       >
-        <button
-          type="button"
-          aria-pressed={tab === "live"}
-          onClick={() => setTab("live")}
-        >
-          En vivo
-        </button>
-        <button
-          type="button"
-          aria-pressed={tab === "history"}
-          onClick={() => setTab("history")}
-        >
-          Histórico
-        </button>
-        <button
-          type="button"
-          aria-pressed={tab === "configuration"}
-          onClick={() => setTab("configuration")}
-        >
-          Configuración
-        </button>
+        {QUALITY_TABS.map(([id, title]) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={tab === id}
+            className={`border-b-2 py-3 ${tab === id ? "border-[#176647] font-bold text-[#176647]" : "border-transparent"}`}
+            onClick={() => navigate(id)}
+          >
+            {title}
+          </button>
+        ))}
       </nav>
       {tab === "live" ? (
         <LiveView key="live" />

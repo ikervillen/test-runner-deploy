@@ -743,6 +743,7 @@ def test_live_delivery_coalesces_concurrent_users_on_real_delta(gold_api, monkey
     from collections import Counter
     from datetime import UTC, timedelta
     from os import environ
+    from threading import Event
     from time import perf_counter
 
     import httpx
@@ -750,8 +751,14 @@ def test_live_delivery_coalesces_concurrent_users_on_real_delta(gold_api, monkey
     from app.gold import api as routes
     from app.gold import live_view
     from app.gold.publications import Snapshot
+    from app.gold.score_policy import ScorePolicy
 
-    client, _ = gold_api
+    client, root = gold_api
+    snapshot = Snapshot.open(root, scoped=True)
+    sample_score = snapshot.rows("quality_scores")[0]
+    ScorePolicy(root, timezone="Europe/Madrid", interval=600).effective(
+        CUTOFF, sample_score["config_id"], publication=snapshot.publication_id
+    )
     moment = CUTOFF.replace(tzinfo=UTC) + timedelta(minutes=5)
     counts = Counter()
     opened_files: list[int] = []
@@ -772,7 +779,10 @@ def test_live_delivery_coalesces_concurrent_users_on_real_delta(gold_api, monkey
         return actual_rows(snapshot, name, **kwargs)
 
     def scores(settings, cache, **kwargs):
-        panel = actual_scores(settings, cache, moment=moment, **kwargs).model_copy(deep=True)
+        panel = actual_scores(settings, cache, moment=moment, **kwargs)
+        if panel is None:
+            return None
+        panel = panel.model_copy(deep=True)
         eligible = [
             result
             for hour in panel.hours
@@ -854,6 +864,44 @@ def test_live_delivery_coalesces_concurrent_users_on_real_delta(gold_api, monkey
                     _, peak = tracemalloc.get_traced_memory()
                     backend_hits = counts["detail_calls"] - len(urls)
                     assert min(users, len(urls)) <= backend_hits <= users
+                    executor = app.state.score_query_executor
+                    background, interactive, release = Event(), Event(), Event()
+
+                    def block(started, release=release):
+                        started.set()
+                        assert release.wait(5)
+
+                    job = asyncio.create_task(
+                        executor.execute(
+                            lambda started=background: block(started), low_priority=True
+                        )
+                    )
+                    assert await asyncio.to_thread(background.wait, 1)
+                    foreground = asyncio.create_task(
+                        executor.execute(lambda started=interactive: block(started))
+                    )
+                    try:
+                        assert await asyncio.to_thread(interactive.wait, 1)
+                        responses = await asyncio.wait_for(
+                            asyncio.gather(
+                                *(
+                                    request(path)
+                                    for i in range(users)
+                                    for path in (
+                                        "/api/live/configuration",
+                                        "/api/live/scores",
+                                        urls[i % len(urls)],
+                                    )
+                                )
+                            ),
+                            timeout=3,
+                        )
+                        assert all(response.status_code == 200 for response, _ in responses)
+                        assert counts["quality_scores"] == 1
+                        assert sum(opened_files) == calls_before
+                    finally:
+                        release.set()
+                        await asyncio.gather(job, foreground)
                     panel_times = sorted(ms for _, ms in panels)
                     detail_times = sorted(ms for _, ms in details_http)
                     p95_idx = (95 * len(panels) + 99) // 100 - 1

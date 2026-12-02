@@ -42,7 +42,8 @@ class ScoreQueryExecutor:
             self._interactive += 1
         try:
             async with asyncio.timeout(self._queue_timeout_seconds):
-                while self._active >= self._max_concurrency or (low_priority and self._interactive):
+                limit = max(1, self._max_concurrency - 1) if low_priority else self._max_concurrency
+                while self._active >= limit or (low_priority and self._interactive):
                     self._available.clear()
                     await self._available.wait()
                 self._active += 1

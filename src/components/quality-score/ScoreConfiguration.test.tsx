@@ -3,6 +3,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -28,6 +29,44 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   sessionStorage.clear();
+  window.history.replaceState(null, "", "/");
+});
+
+it("keeps the active tab in the URL through remount and browser history", async () => {
+  const live = vi
+    .spyOn(api, "getLiveScores")
+    .mockRejectedValue(new Error("offline"));
+  const archive = vi
+    .spyOn(api, "getLiveArchive")
+    .mockRejectedValue(new Error("offline"));
+  const config = vi.spyOn(api, "getScorePolicy").mockResolvedValue(policy);
+  window.history.replaceState(null, "", "/?tab=configuration&plant=aiala");
+  const first = render(<App />);
+  const tab = (name: string) => screen.getByRole("button", { name });
+  expect(tab("Configuración")).toHaveClass(
+    "font-bold",
+    "border-[#176647]",
+    "text-[#176647]",
+  );
+  await screen.findByTitle("hash-Gold-verificado");
+  fireEvent.click(tab("Configuración"));
+  expect(config).toHaveBeenCalledTimes(1);
+  expect(live).not.toHaveBeenCalled();
+  expect(archive).not.toHaveBeenCalled();
+  fireEvent.click(tab("Histórico"));
+  expect(window.location.search).toBe("?tab=history&plant=aiala");
+  await waitFor(() => expect(archive).toHaveBeenCalledTimes(1));
+  first.unmount();
+  render(<App />);
+  expect(tab("Histórico")).toHaveAttribute("aria-pressed", "true");
+  window.history.back();
+  await waitFor(() =>
+    expect(tab("Configuración")).toHaveAttribute("aria-pressed", "true"),
+  );
+  window.history.forward();
+  await waitFor(() =>
+    expect(tab("Histórico")).toHaveAttribute("aria-pressed", "true"),
+  );
 });
 it("adds the third tab and shows only accredited values with activation disabled for a viewer", async () => {
   vi.spyOn(api, "getLiveScores").mockRejectedValue(new Error("offline"));

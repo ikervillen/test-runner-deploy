@@ -71,8 +71,8 @@ def create_gold_app(settings: Settings) -> FastAPI:
     live_reads = LiveReadCache()
     delivery = LiveDelivery(app.state.score_query_executor, settings, live_reads)
 
-    def load_detail(publication, result):
-        return detail(settings, publication, result, reads=live_reads)
+    def load_detail(publication, result, *, cached_only=False):
+        return detail(settings, publication, result, reads=live_reads, cached_only=cached_only)
 
     @app.get("/api/live/events")
     async def live_events():
@@ -134,7 +134,10 @@ def create_gold_app(settings: Settings) -> FastAPI:
     @app.get("/api/live/scores", response_model=LiveScores)
     async def read_live() -> LiveScores:
         panel = await delivery.run(
-            ("panel",), lambda: live_scores(settings, live_cache, reads=live_reads)
+            ("panel",),
+            lambda: live_scores(settings, live_cache, reads=live_reads),
+            light=True,
+            cached=lambda: live_scores(settings, live_cache, reads=live_reads, cached_only=True),
         )
         delivery.offer(panel, load_detail)
         return panel
@@ -142,7 +145,9 @@ def create_gold_app(settings: Settings) -> FastAPI:
     @app.get("/api/live/scores/{publication}/{result}")
     async def read_detail(publication: str, result: str) -> dict[str, Any]:
         return await delivery.run(
-            ("detail", publication, result), lambda: load_detail(publication, result)
+            ("detail", publication, result),
+            lambda: load_detail(publication, result),
+            cached=lambda: load_detail(publication, result, cached_only=True),
         )
 
     @app.get("/api/live/archive")

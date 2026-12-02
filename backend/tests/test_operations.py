@@ -134,3 +134,33 @@ def test_interactive_score_waiter_runs_ahead_of_archive() -> None:
         assert sequence == ["live", "archive"]
 
     asyncio.run(scenario())
+
+
+def test_background_queries_cannot_consume_reserved_interactive_slot() -> None:
+    async def scenario() -> None:
+        started, release = threading.Event(), threading.Event()
+        second_started = threading.Event()
+        executor = ScoreQueryExecutor(
+            max_concurrency=2,
+            queue_timeout_seconds=1,
+            execution_timeout_seconds=3,
+            metrics=OperationalMetrics(),
+        )
+
+        def first() -> None:
+            started.set()
+            release.wait(2)
+
+        first_job = asyncio.create_task(executor.execute(first, low_priority=True))
+        assert await asyncio.to_thread(started.wait, 1)
+        second_job = asyncio.create_task(executor.execute(second_started.set, low_priority=True))
+        try:
+            await asyncio.sleep(0)
+            assert await executor.execute(second_started.is_set) is False
+            assert not executor.can_prefetch
+        finally:
+            release.set()
+            await asyncio.gather(first_job, second_job)
+        assert second_started.is_set()
+
+    asyncio.run(scenario())

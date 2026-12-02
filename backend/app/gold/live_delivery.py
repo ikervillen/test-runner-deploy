@@ -50,16 +50,34 @@ class LiveDelivery:
         self.version: dict | None = None
         self.changed = asyncio.Event()
 
-    async def run(self, key: tuple, operation: Callable[[], T], *, low_priority=False) -> T:
+    async def run(
+        self,
+        key: tuple,
+        operation: Callable[[], T],
+        *,
+        low_priority=False,
+        light=False,
+        cached: Callable[[], T | None] | None = None,
+    ) -> T:
         task = self.inflight.get(key)
         if task is None:
-            if len(self.inflight) >= 64:
+            if not light and len(self.inflight) >= 64:
                 raise ApplicationError(
                     "SCORE_QUERY_CAPACITY_REACHED",
                     "Capacidad de consulta agotada.",
                     status_code=429,
                 )
-            task = asyncio.create_task(self.executor.execute(operation, low_priority=low_priority))
+
+            async def read():
+                if cached is not None:
+                    value = await asyncio.to_thread(cached)
+                    if value is not None:
+                        return value
+                elif light:
+                    return await asyncio.to_thread(operation)
+                return await self.executor.execute(operation, low_priority=low_priority)
+
+            task = asyncio.create_task(read())
             self.inflight[key] = task
 
             def done(completed):

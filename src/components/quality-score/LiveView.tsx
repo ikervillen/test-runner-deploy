@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiRequestError } from "@/services/api";
 import type { LiveArchive, LiveResult, LiveScores } from "@/services/api";
 import { ArchivePosition } from "./ArchivePosition";
@@ -336,6 +336,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
   const [archiveCached, setArchiveCached] = useState(Boolean(savedArchive));
   const [archiveError, setArchiveError] = useState(false);
   const [before, setBefore] = useState<string | null>(null);
+  const previousBefore = useRef(before);
   const [savedLive] = useState(() =>
     historyOnly ? null : loadView<LiveScores>("live"),
   );
@@ -411,7 +412,10 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
     }
     if (!before || historyOnly)
       events.addEventListener("archive", refreshArchive);
-    void refreshArchive();
+    if (previousBefore.current !== before) {
+      previousBefore.current = before;
+      void refreshArchive();
+    }
     return () => {
       controller.abort();
       events.removeEventListener("archive", refreshArchive);
@@ -460,7 +464,6 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       }
     }
     events.addEventListener("live", refresh);
-    void refresh();
     return () => {
       controller.abort();
       events.removeEventListener("live", refresh);

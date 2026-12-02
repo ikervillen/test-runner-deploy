@@ -99,7 +99,6 @@ export function ScoreConfiguration() {
     }
     events.addEventListener("configuration", refresh);
     const unsubscribe = subscribeLive(events, denied);
-    void refresh();
     return () => {
       controller.abort();
       unsubscribe();

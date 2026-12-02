@@ -57,3 +57,20 @@ it("refreshes only the changed surface and purges authorization on fallback", as
   expect(Stream.current.close).toHaveBeenCalledOnce();
   stop();
 });
+
+it("starts exactly one read when SSE starts with unavailable before its first revision", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("EventSource", Stream);
+  const version = vi.spyOn(api, "getLiveRevision");
+  const events = new EventTarget();
+  const start = vi.fn();
+  events.addEventListener("configuration", start);
+  const stop = subscribeLive(events, vi.fn());
+  Stream.current.dispatchEvent(new Event("unavailable"));
+  expect(start).not.toHaveBeenCalled();
+  Stream.current.send("a", "x");
+  await vi.advanceTimersByTimeAsync(800);
+  expect(start).toHaveBeenCalledOnce();
+  expect(version).not.toHaveBeenCalled();
+  stop();
+});

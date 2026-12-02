@@ -227,7 +227,7 @@ class LiveReadCache:
             raise IntegrityError("Pointer and immutable manifest differ")
         return snapshot
 
-    def load(self, key, q, factory, kind, opened, pinned_at, *, proof=None):
+    def load(self, key, q, factory, kind, opened, pinned_at, *, proof=None, cached_only=False):
         start = perf_counter()
         hit = False
 
@@ -235,13 +235,22 @@ class LiveReadCache:
             return factory(), tuple(q.files)
 
         try:
-            (value, files), hit = self.details.get_or_compute(
-                (q.snapshot.root, proof or q.snapshot.manifest["manifest_hash"], *key),
-                read,
-                cache_if=lambda item: len(item[1]) <= 512 and len(canonical(item[0])) <= 512 * 1024,
-            )
+            identity = (q.snapshot.root, proof or q.snapshot.manifest["manifest_hash"], *key)
+            if cached_only:
+                cached = self.details.get(identity)
+                if cached is None:
+                    return None
+                (value, files), hit = cached, True
+            else:
+                (value, files), hit = self.details.get_or_compute(
+                    identity,
+                    read,
+                    cache_if=lambda item: (
+                        len(item[1]) <= 512 and len(canonical(item[0])) <= 512 * 1024
+                    ),
+                )
             if hit:
-                q.snapshot._verify_files("hourly detail", files)
+                q.snapshot._verify_files("hourly detail", set(files) | q.files)
             return value
         except (OSError, IntegrityError, DeltaError) as exc:
             raise _read_error(exc) from exc
@@ -334,7 +343,7 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
             )
 
 
-def live_scores(settings, cache, *, moment=None, reads=None):
+def live_scores(settings, cache, *, moment=None, reads=None, cached_only=False):
     now = moment or datetime.now(UTC)
     local = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(tzinfo=None)
     open_hour = local.replace(minute=0, second=0, microsecond=0)
@@ -357,7 +366,10 @@ def live_scores(settings, cache, *, moment=None, reads=None):
             )
         return view
 
-    view = cache.get_or_compute((q.snapshot.manifest["manifest_hash"], open_hour), project)[0]
+    key = (q.snapshot.manifest["manifest_hash"], open_hour)
+    view = cache.get(key) if cached_only else cache.get_or_compute(key, project)[0]
+    if view is None:
+        return None
     return view.model_copy(update={"stale": (now - view.published_at).total_seconds() > 1200})
 
 
@@ -613,7 +625,7 @@ def _project(
     )
 
 
-def detail(settings, publication, result, *, reads=None, moment=None):
+def detail(settings, publication, result, *, reads=None, moment=None, cached_only=False):
     if not valid_id(publication):
         raise ApplicationError("GOLD_UNAVAILABLE", "Publicación Gold inválida.", status_code=404)
     if not valid_id(result):
@@ -649,6 +661,9 @@ def detail(settings, publication, result, *, reads=None, moment=None):
             query.files.update(files)
             return score, scope, components
 
+        if cached_only:
+            return None
+
         def verify():
             score, scope = hourly_result(query, result, right, floor, left=left)
             return score, scope, tuple(query.files)
@@ -661,20 +676,30 @@ def detail(settings, publication, result, *, reads=None, moment=None):
         query.files.update(files)
         return score, scope, None
 
-    score, scope, components = authorized(q)
+    certificate = authorized(q)
+    if certificate is None:
+        return None
+    score, scope, components = certificate
     revision = _revision(score, scope, q.snapshot.manifest)
     latest = query_live(settings, reads=reads)
     if latest.snapshot.publication_id != q.snapshot.publication_id:
         latest.timings = []
-        current, current_scope, current_components = authorized(latest)
+        certificate = authorized(latest)
+        if certificate is None:
+            return None
+        current, current_scope, current_components = certificate
         current_revision = _revision(current, current_scope, latest.snapshot.manifest)
         if current != score or current_revision != revision:
             raise _result_unavailable()
         q, scope, components = latest, current_scope, current_components
-    try:
-        q.snapshot._verify_files("hourly scope", q.files)
-    except (OSError, IntegrityError, DeltaError) as exc:
-        raise _read_error(exc) from exc
+    if cached_only:
+        if len(q.files) > 512:
+            return None
+    else:
+        try:
+            q.snapshot._verify_files("hourly scope", q.files)
+        except (OSError, IntegrityError, DeltaError) as exc:
+            raise _read_error(exc) from exc
     # The revision authenticates the projected result. Pin the detail tables as
     # well: a changed detail-only commit must never re-use an older payload.
     proof = (
@@ -704,7 +729,14 @@ def detail(settings, publication, result, *, reads=None, moment=None):
     if reads is None:
         return load()
     return reads.load(
-        ("live", result, right, floor), q, load, "live", opened, pinned_at, proof=proof
+        ("live", result, right, floor),
+        q,
+        load,
+        "live",
+        opened,
+        pinned_at,
+        proof=proof,
+        cached_only=cached_only,
     )
 
 

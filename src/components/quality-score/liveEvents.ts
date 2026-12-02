@@ -3,17 +3,22 @@ import { api, ApiRequestError, type LiveRevision } from "@/services/api";
 export function subscribeLive(events: EventTarget, denied: () => void) {
   let revision: LiveRevision | null | undefined;
   const update = (current: LiveRevision | null) => {
-    if (revision !== undefined || current !== null) {
-      if (current?.live !== revision?.live)
-        events.dispatchEvent(new Event("live"));
-      if (current?.archive !== revision?.archive)
-        events.dispatchEvent(new Event("archive"));
-    }
-    if (current?.configuration !== revision?.configuration)
+    if (revision === undefined || current?.live !== revision?.live)
+      events.dispatchEvent(new Event("live"));
+    if (revision === undefined || current?.archive !== revision?.archive)
+      events.dispatchEvent(new Event("archive"));
+    if (
+      revision === undefined ||
+      current?.configuration !== revision?.configuration
+    )
       events.dispatchEvent(new Event("configuration"));
     revision = current;
   };
   if (typeof EventSource === "undefined") {
+    let active = true;
+    queueMicrotask(() => {
+      if (active) update(null);
+    });
     const live = setInterval(() => {
       events.dispatchEvent(new Event("live"));
       events.dispatchEvent(new Event("configuration"));
@@ -23,6 +28,7 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
       300_000,
     );
     return () => {
+      active = false;
       clearInterval(live);
       clearInterval(archive);
     };
@@ -67,11 +73,16 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
     timer = undefined;
     update(JSON.parse(data));
   };
-  stream.addEventListener("unavailable", () => update(null));
+  stream.addEventListener("unavailable", () => {
+    if (revision !== undefined) update(null);
+  });
   stream.onerror = () => {
     if (controller.signal.aborted) return;
     connected = false;
     timer ??= setTimeout(fallback, 5_000);
   };
+  // Start reads with the first revision. A slow stream falls back to one version
+  // request, so the first SSE event does not also trigger a second copy.
+  timer = setTimeout(fallback, 750);
   return stop;
 }
