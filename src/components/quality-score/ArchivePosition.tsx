@@ -38,12 +38,20 @@ export function archivePoints(
   line: string,
   machine: number,
 ) {
-  return (archive?.shifts ?? []).map((shift) => {
+  return weightedShifts(
+    archive?.shifts ?? [],
+    (row) => row.line === line && row.machine === machine,
+  );
+}
+
+export function weightedShifts(
+  shifts: LiveArchive["shifts"],
+  include: (row: LiveResult) => boolean,
+) {
+  return shifts.map((shift) => {
     const hours = shift.hours.map((hour) => ({
       ...hour,
-      results: hour.results.filter(
-        (row) => row.line === line && row.machine === machine,
-      ),
+      results: hour.results.filter(include),
     }));
     // Handovers are weighted by the duration of each official result. The resulting
     // indicator is descriptive and must never acquire an official classification.
@@ -72,6 +80,8 @@ export function ArchivePosition({
   components,
   ceiling,
   compact = false,
+  livePoints,
+  active = false,
 }: {
   archive: LiveArchive | null;
   error: boolean;
@@ -80,13 +90,15 @@ export function ArchivePosition({
   components: ReadonlyArray<readonly [string, string, string]>;
   ceiling?: number;
   compact?: boolean;
+  livePoints?: ReturnType<typeof weightedShifts>;
+  active?: boolean;
 }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [result, setResult] = useState<{
     hour: string;
     row: LiveResult;
   } | null>(null);
-  const points = archivePoints(archive, line, machine);
+  const points = livePoints ?? archivePoints(archive, line, machine);
   const current = points.find((point) => point.start === selected);
   const currentHour = current?.hours.find(
     (hour) => hour.start === result?.hour,
@@ -123,13 +135,18 @@ export function ArchivePosition({
           Histórico acumulado no disponible
         </p>
       )}
-      {archive && points.every((p) => p.value === null) && (
-        <p
-          className={`text-sm text-[#53645d] ${compact ? "absolute top-0" : ""}`}
-        >
-          Sin scores archivados para esta posición
-        </p>
-      )}
+      {(compact ? !error : archive) &&
+        points.every((p) => p.value === null) && (
+          <p
+            className={`text-sm text-[#53645d] ${compact ? "absolute top-0" : ""}`}
+          >
+            {compact
+              ? active
+                ? "Sin scores de la producción activa"
+                : "Sin producción activa acreditada"
+              : "Sin scores archivados para esta posición"}
+          </p>
+        )}
       {(points.length > 0 || compact) && (
         <>
           {!compact && (
@@ -142,7 +159,11 @@ export function ArchivePosition({
             className="block h-[260px] w-full"
             viewBox={`0 0 ${width} ${chartHeight}`}
             role="img"
-            aria-label="Tendencia provisional por turno"
+            aria-label={
+              compact
+                ? "Tendencia provisional por turno de la producción activa"
+                : "Tendencia provisional por turno"
+            }
           >
             {chartTicks(ymax).map((tick) => (
               <g key={tick}>
@@ -216,16 +237,18 @@ export function ArchivePosition({
               const previous = points[i - 1]?.value;
               return (
                 <g key={point.start}>
-                  {point.value !== null && previous != null && (
-                    <line
-                      x1={x(i - 1)}
-                      x2={x(i)}
-                      y1={y(previous)}
-                      y2={y(point.value)}
-                      stroke={chartTrace}
-                      strokeWidth="2.3"
-                    />
-                  )}
+                  {point.value !== null &&
+                    previous != null &&
+                    (!compact || points[i - 1].end === point.start) && (
+                      <line
+                        x1={x(i - 1)}
+                        x2={x(i)}
+                        y1={y(previous)}
+                        y2={y(point.value)}
+                        stroke={chartTrace}
+                        strokeWidth="2.3"
+                      />
+                    )}
                   {point.value !== null && (
                     <circle
                       cx={x(i)}
