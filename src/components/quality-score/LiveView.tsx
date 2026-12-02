@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, ApiRequestError } from "@/services/api";
 import type { LiveArchive, LiveResult, LiveScores } from "@/services/api";
-import { ArchivePosition, archivePoints } from "./ArchivePosition";
+import { ArchivePosition } from "./ArchivePosition";
 import { HourlyDetails } from "./HourlyDetails";
 import { forgetViews, loadView, saveView } from "./lastValid";
 import {
@@ -22,6 +22,15 @@ import {
 
 import { subscribeLive } from "./liveEvents";
 import { LiveDetails } from "./liveDetails";
+
+import {
+  activeProduction,
+  adjacentScore,
+  changeLabel,
+  hourMarker,
+  productionPoints,
+  useProductionArchive,
+} from "./liveProductionTrend";
 
 const labels: Record<string, string> = {
   partial: "Parcial",
@@ -101,12 +110,14 @@ const classification = (row: LiveResult) =>
 function HourlyTrend({
   hours,
   rows,
+  markers,
   ceiling,
   selected,
   onSelect,
 }: {
   hours: LiveScores["hours"];
   rows: LiveResult[][];
+  markers: ReturnType<typeof hourMarker>[];
   ceiling: number;
   selected?: string | null;
   onSelect: (row: LiveResult) => void;
@@ -135,132 +146,177 @@ function HourlyTrend({
   const x = (index: number) => left + (index + 0.5) * step;
   const y = (value: number) => bottom - (value / ceiling) * (bottom - top);
   return (
-    <svg
-      ref={ref}
-      className="block h-[260px] w-full"
-      viewBox={`0 0 ${width} ${chartHeight}`}
-      role="img"
-      aria-label="Evolución horaria de la penalización total"
-    >
-      {hours.map((hour, i) => (
-        <rect
-          key={hour.start}
-          x={left + i * step}
-          y={top}
-          width={step}
-          height={bottom - top}
-          fill={hour.state === "open" ? "#eaf2f6" : i % 2 ? "#f4f6f5" : "#fff"}
-          stroke="#dce4e0"
-          strokeWidth=".5"
-        />
-      ))}
-      {chartTicks(ceiling).map((value) => (
-        <g key={value}>
-          <line
-            x1={left}
-            x2={right}
-            y1={y(value)}
-            y2={y(value)}
-            stroke={chartGrid}
-          />
-          <text
-            x={left - 5}
-            y={y(value) + 4}
-            textAnchor="end"
-            fill={chartInk}
-            fontSize={chartLabelSize}
-            fontWeight={chartLabelWeight}
-          >
-            {number.format(value)}
-          </text>
-        </g>
-      ))}
-      <path
-        d={`M${left},${top}V${bottom}H${right}V${top}`}
-        fill="none"
-        stroke={chartAxis}
-        strokeWidth={chartAxisWidth}
-      />
-      <text
-        x={right}
-        y={top - 10}
-        textAnchor="end"
-        fill={chartTrace}
-        fontSize={chartLabelSize}
-        fontWeight={chartLabelWeight}
+    <div>
+      <svg
+        ref={ref}
+        className="block h-[260px] w-full"
+        viewBox={`0 0 ${width} ${chartHeight}`}
+        role="img"
+        aria-label="Evolución horaria de la penalización total"
       >
-        Actual
-      </text>
-      {hours.map((hour, i) => (
-        <g key={hour.start}>
-          {showTick(i) && (
+        {hours.map((hour, i) => (
+          <rect
+            key={hour.start}
+            x={left + i * step}
+            y={top}
+            width={step}
+            height={bottom - top}
+            fill={
+              markers[i].handover
+                ? "#ffec9f"
+                : markers[i].missing
+                  ? "#fff8dc"
+                  : hour.state === "open"
+                    ? "#eaf2f6"
+                    : i % 2
+                      ? "#f4f6f5"
+                      : "#fff"
+            }
+            stroke="#dce4e0"
+            strokeWidth=".5"
+          >
+            {markers[i].title && (
+              <title>
+                {stamp(hour.start)}–{stamp(hour.end)} · {markers[i].title}
+              </title>
+            )}
+          </rect>
+        ))}
+        {chartTicks(ceiling).map((value) => (
+          <g key={value}>
+            <line
+              x1={left}
+              x2={right}
+              y1={y(value)}
+              y2={y(value)}
+              stroke={chartGrid}
+            />
             <text
-              x={x(i)}
-              y={bottom + 21}
-              textAnchor="middle"
+              x={left - 5}
+              y={y(value) + 4}
+              textAnchor="end"
               fill={chartInk}
               fontSize={chartLabelSize}
               fontWeight={chartLabelWeight}
             >
-              {stamp(hour.end)}
+              {number.format(value)}
             </text>
-          )}
-          {points[i].length === 1 &&
-            i > 0 &&
-            points[i - 1].length === 1 &&
-            points[i][0].production === points[i - 1][0].production && (
-              <line
-                x1={x(i - 1)}
-                y1={y(points[i - 1][0].total_penalty!)}
-                x2={x(i)}
-                y2={y(points[i][0].total_penalty!)}
-                stroke={chartTrace}
-                strokeWidth="2.3"
-              />
+          </g>
+        ))}
+        <path
+          d={`M${left},${top}V${bottom}H${right}V${top}`}
+          fill="none"
+          stroke={chartAxis}
+          strokeWidth={chartAxisWidth}
+        />
+        <text
+          x={right}
+          y={top - 10}
+          textAnchor="end"
+          fill={chartTrace}
+          fontSize={chartLabelSize}
+          fontWeight={chartLabelWeight}
+        >
+          Actual
+        </text>
+        {hours.map((hour, i) => (
+          <g key={hour.start}>
+            {showTick(i) && (
+              <text
+                x={x(i)}
+                y={bottom + 21}
+                textAnchor="middle"
+                fill={chartInk}
+                fontSize={chartLabelSize}
+                fontWeight={chartLabelWeight}
+              >
+                {stamp(hour.end)}
+              </text>
             )}
-        </g>
-      ))}
-      {points.map((entries, i) =>
-        entries.map((row, j) => {
-          const cx = x(i) + (j - (entries.length - 1) / 2) * 8;
-          const cy = y(row.total_penalty!);
-          const highlighted = selected
-            ? selected === row.result_id
-            : row === latest;
-          return (
-            <g
-              key={row.result_id ?? row.production}
-              className="cursor-pointer"
-              onClick={() => onSelect(row)}
-            >
-              {highlighted && (
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={8.2}
-                  fill="none"
+            {points[i].length === 1 &&
+              i > 0 &&
+              points[i - 1].length === 1 &&
+              adjacentScore(
+                hours[i - 1],
+                hour,
+                points[i - 1][0],
+                points[i][0],
+              ) && (
+                <line
+                  x1={x(i - 1)}
+                  y1={y(points[i - 1][0].total_penalty!)}
+                  x2={x(i)}
+                  y2={y(points[i][0].total_penalty!)}
                   stroke={chartTrace}
-                  strokeWidth="1.4"
+                  strokeWidth="2.3"
                 />
               )}
-              <circle
-                data-result={row.result_id ?? undefined}
-                cx={cx}
-                cy={cy}
-                r={highlighted ? 5.2 : 3.7}
-                fill={classification(row)[1]}
-                stroke="white"
-                strokeWidth="1.5"
+          </g>
+        ))}
+        {points.map((entries, i) =>
+          entries.map((row, j) => {
+            const cx = x(i) + (j - (entries.length - 1) / 2) * 8;
+            const cy = y(row.total_penalty!);
+            const highlighted = selected
+              ? selected === row.result_id
+              : row === latest;
+            return (
+              <g
+                key={row.result_id ?? row.production}
+                className="cursor-pointer"
+                onClick={() => onSelect(row)}
+              >
+                {highlighted && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={8.2}
+                    fill="none"
+                    stroke={chartTrace}
+                    strokeWidth="1.4"
+                  />
+                )}
+                <circle
+                  data-result={row.result_id ?? undefined}
+                  cx={cx}
+                  cy={cy}
+                  r={highlighted ? 5.2 : 3.7}
+                  fill={classification(row)[1]}
+                  stroke="white"
+                  strokeWidth="1.5"
+                />
+                <title>
+                  {stamp(hours[i].end)} · {row.production} ·{" "}
+                  {number.format(row.total_penalty!)}
+                </title>
+              </g>
+            );
+          }),
+        )}
+      </svg>
+      {markers.some((mark) => mark.missing || mark.handover) && (
+        <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-[#53645d]">
+          {markers.some((mark) => mark.missing) && (
+            <span>
+              <span
+                aria-hidden="true"
+                className="mr-1 inline-block h-2.5 w-2.5 border border-[#d1b75c] bg-[#fff8dc]"
               />
-              <title>
-                {stamp(hours[i].end)} · {row.production} ·{" "}
-                {number.format(row.total_penalty!)}
-              </title>
-            </g>
-          );
-        }),
+              Sin score completo
+            </span>
+          )}
+          {markers.some((mark) => mark.handover) && (
+            <span>
+              <span
+                aria-hidden="true"
+                className="mr-1 inline-block h-2.5 w-2.5 border border-[#a9790d] bg-[#ffec9f]"
+              />
+              Cambio acreditado
+            </span>
+          )}
+        </div>
       )}
-    </svg>
+    </div>
   );
 }
 
@@ -411,19 +467,41 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
       details.clear();
     };
   }, [details, events, historyOnly]);
-  const maximum = Math.max(
-    0,
-    ...(view?.hours.flatMap((hour) =>
-      hour.state === "closed"
-        ? hour.results.map((row) => row.total_penalty ?? 0)
-        : [],
-    ) ?? []),
+  const oldestActive = useMemo(
+    () =>
+      historyOnly
+        ? null
+        : (positions
+            .flatMap(
+              ([line, machine]) =>
+                activeProduction(view, line, machine)?.start ?? [],
+            )
+            .sort()[0] ?? null),
+    [view, historyOnly],
+  );
+  const denyArchive = useCallback(() => details.deny(), [details]);
+  const trendArchive = useProductionArchive(archive, oldestActive, denyArchive);
+  const positionTrends = useMemo(
+    () =>
+      positions.map(([line, machine]) =>
+        productionPoints(
+          trendArchive,
+          view?.hours ?? [],
+          activeProduction(view, line, machine),
+        ),
+      ),
+    [trendArchive, view],
   );
   const ceiling = chartCeiling(
     Math.max(
-      maximum,
-      ...positions.flatMap(([line, machine]) =>
-        archivePoints(archive, line, machine).map((point) => point.value ?? 0),
+      0,
+      ...(view?.hours.flatMap((hour) =>
+        hour.state === "closed"
+          ? hour.results.map((row) => row.total_penalty ?? 0)
+          : [],
+      ) ?? []),
+      ...positionTrends.flatMap((points) =>
+        points.map((point) => point.value ?? 0),
       ),
     ),
   );
@@ -504,7 +582,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
         ))}
       {view &&
         !historyOnly &&
-        positions.map(([line, machine, label]) => {
+        positions.map(([line, machine, label], index) => {
           const position = `${line}:${machine}`;
           const chosen = chosenByPosition[position];
           const chosenHour = view.hours.find(
@@ -530,8 +608,6 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
               ),
           );
           const latestChange = changes[changes.length - 1];
-          const changeLabel = (change: (typeof changes)[number]) =>
-            `(cambio ${change.kind === "model" ? "modelo" : "producción"} ${stamp(change.at)})`;
           const active = view.active_productions?.find(
             (item) => item.line === line && item.machine === machine,
           );
@@ -554,6 +630,9 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
               : hour.results.filter(
                   (row) => row.line === line && row.machine === machine,
                 ),
+          );
+          const markers = view.hours.map((hour, i) =>
+            hourMarker(hour, rows[i], changes),
           );
           const headline = rows
             .slice()
@@ -580,7 +659,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
               className="border-b border-[#dce4e0] py-5"
             >
               <div className="mb-3 flex items-baseline justify-between gap-3">
-                <h2 className="flex min-w-0 items-baseline gap-3">
+                <h2 className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1">
                   <span className="shrink-0 text-4xl font-semibold tracking-tight md:text-[44px]">
                     {label}
                   </span>
@@ -592,7 +671,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                   </span>
                   {latestChange && (
                     <span
-                      className="shrink-0 text-xs font-semibold text-[#6b4d00]"
+                      className="shrink-0 rounded bg-[#fff4cb] px-2 py-0.5 text-sm font-bold text-[#6b4d00] md:text-base"
                       title={changes
                         .map(
                           (change) => `${change.zone} ${changeLabel(change)}`,
@@ -642,11 +721,14 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     machine={machine}
                     components={components}
                     ceiling={ceiling}
+                    livePoints={positionTrends[index]}
+                    active={Boolean(activeProduction(view, line, machine))}
                     compact
                   />
                   <HourlyTrend
                     hours={view.hours}
                     rows={rows}
+                    markers={markers}
                     ceiling={ceiling}
                     selected={currentRow?.result_id}
                     onSelect={select}
@@ -682,24 +764,18 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                     <tbody>
                       {view.hours.map((hour, i) => {
                         const entries = rows[i];
-                        const handovers = changes.filter(
-                          (change) =>
-                            change.at >= hour.start && change.at < hour.end,
-                        );
-                        const changeTitle = handovers
-                          .map(
-                            (change) => `${change.zone} ${changeLabel(change)}`,
-                          )
-                          .join(" · ");
-                        const changeClass = handovers.length
+                        const marker = markers[i];
+                        const changeClass = marker.handover
                           ? "bg-[#fff4cb]"
-                          : "";
+                          : marker.missing
+                            ? "bg-[#fff8dc]"
+                            : "";
                         if (!entries.length)
                           return (
                             <tr
                               key={hour.start}
                               className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (hour.state === "open" ? "bg-[#eaf2f6]" : "")}`}
-                              title={changeTitle || undefined}
+                              title={marker.title}
                             >
                               <th
                                 scope="row"
@@ -735,7 +811,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                               <tr
                                 key={row.production + row.start}
                                 className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (selected ? "bg-[#eaf2ef]" : "")}`}
-                                title={changeTitle || undefined}
+                                title={marker.title}
                               >
                                 <th
                                   scope="row"
@@ -743,10 +819,10 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                                   title={closureDescription(row)}
                                 >
                                   {stamp(hour.end)}
-                                  {changeTitle && (
+                                  {marker.title && (
                                     <span className="sr-only">
                                       {" "}
-                                      · {changeTitle}
+                                      · {marker.title}
                                     </span>
                                   )}
                                   {state && (

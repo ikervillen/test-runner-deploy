@@ -671,7 +671,10 @@ it("marks actual ZC and ZF hours without scores and hides a change outside Live"
   ).getAllByRole("row");
   expect(rows[1]).toHaveClass("bg-[#fff4cb]");
   expect(rows[2]).toHaveClass("bg-[#fff4cb]");
-  expect(rows[1]).toHaveAttribute("title", "ZC (cambio modelo 08:08)");
+  expect(rows[1]).toHaveAttribute(
+    "title",
+    "ZC (cambio modelo 08:08) · Sin datos publicados",
+  );
   expect(rows[2]).toHaveAttribute("title", "ZF (cambio modelo 09:14)");
   expect(b.queryByText(/cambio producción/)).not.toBeInTheDocument();
 });

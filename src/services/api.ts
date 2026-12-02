@@ -209,10 +209,16 @@ export const api = {
       `/api/live/configuration/simulate/${encodeURIComponent(publication)}/${encodeURIComponent(result)}`,
       { method: "POST", body: JSON.stringify({ changes }) },
     ),
-  getLiveArchive: (before: string | null, signal: AbortSignal, shifts?: 21) => {
+  getLiveArchive: (
+    before: string | null,
+    signal: AbortSignal,
+    shifts?: 21,
+    publication?: string,
+  ) => {
     const params = new URLSearchParams();
     if (before) params.set("before", before);
     if (shifts) params.set("shifts", String(shifts));
+    if (publication) params.set("publication", publication);
     return readLive<LiveArchive>(
       `/api/live/archive${params.size ? `?${params}` : ""}`,
       signal,
