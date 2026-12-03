@@ -45,7 +45,12 @@ export function SimulationPanel({
   inputStyle: string;
   buttonStyle: string;
 }) {
-  const [mode, setMode] = useState<"interval" | "production">("interval");
+  const [preselected] = useState(() =>
+    new URLSearchParams(location.search).get("production"),
+  );
+  const [mode, setMode] = useState<"interval" | "production">(
+    preselected ? "production" : "interval",
+  );
   const [common, setCommon] = useState(false);
   const [values, setValues] = useState({
     startDate: "",
@@ -216,6 +221,7 @@ export function SimulationPanel({
       </label>
       {mode === "production" ? (
         <SimulationProductionSelector
+          preselected={preselected}
           busy={busy}
           inputStyle={inputStyle}
           buttonStyle={buttonStyle}

@@ -24,15 +24,17 @@ export function SimulationProductionSelector({
   inputStyle,
   buttonStyle,
   compare,
+  preselected,
 }: {
   busy: boolean;
+  preselected?: string | null;
   inputStyle: string;
   buttonStyle: string;
   compare: (rows: SimulationProduction[], pin: string) => void;
 }) {
   const [query, setQuery] = useState({
-    field: "model" as Field,
-    text: "",
+    field: (preselected ? "production" : "model") as Field,
+    text: preselected ?? "",
     position: "",
     state: "",
   });
@@ -45,6 +47,42 @@ export function SimulationProductionSelector({
   const request = useRef<AbortController | null>(null);
   const pin = useRef<string | null>(null);
   useEffect(() => () => request.current?.abort(), []);
+
+  useEffect(() => {
+    if (!preselected) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    const params = new URLSearchParams({
+      field: "production",
+      text: preselected,
+    });
+    void api
+      .getSimulationProductions(params, controller.signal)
+      .then((page) => {
+        if (controller.signal.aborted) return;
+        const exact = page.rows.filter((row) => row.production === preselected);
+        pin.current = page.publication;
+        setCatalog(page);
+        setSelection(new Map(exact.map((row) => [row.production, row])));
+        if (!exact.length)
+          setError(
+            "La producción seleccionada ya no está disponible en el catálogo Gold.",
+          );
+      })
+      .catch((caught: unknown) => {
+        if (!controller.signal.aborted)
+          setError(
+            caught instanceof Error
+              ? caught.message
+              : "El catálogo Gold no está disponible.",
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
+  }, [preselected]);
 
   function edit(update: Partial<typeof query>) {
     setQuery((current) => ({ ...current, ...update }));

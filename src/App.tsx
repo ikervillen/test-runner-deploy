@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import { Header } from "@/components/Header";
 import { ScoreConfiguration } from "@/components/quality-score/ScoreConfiguration";
+import { OfficialHistory } from "@/components/quality-score/OfficialHistory";
 import { LiveView } from "@/components/quality-score/LiveView";
 import { ProductionQualityScorePanel } from "@/components/quality-score";
 import { api } from "@/services/api";
@@ -115,7 +116,7 @@ export default function App() {
       {tab === "live" ? (
         <LiveView key="live" />
       ) : tab === "history" ? (
-        <LiveView key="archive" historyOnly />
+        <OfficialHistory />
       ) : (
         <ScoreConfiguration />
       )}

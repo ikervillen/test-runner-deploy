@@ -105,6 +105,7 @@ export type LiveResult = {
     Record<string, "READY" | "WAITING_DEPENDENCY" | "NOT_APPLICABLE">
   >;
   model?: string | null;
+  configuration_version?: string | null;
   contributions: Partial<Record<string, number>>;
 };
 
@@ -148,6 +149,18 @@ export type LiveArchive = {
   eligible_until: string;
   publication: string;
   shifts: ArchivedShift[];
+  next_before: string | null;
+};
+export type HistoryBounds = {
+  plant_today?: string;
+  t0: string;
+  until: string;
+  shifts: { name: string; hour: number }[];
+};
+export type HistoryPage = {
+  publication: string;
+  hours: LiveScores["hours"];
+  changes: SimulationChange[];
   next_before: string | null;
 };
 
@@ -272,6 +285,15 @@ export type SimulationPage = {
 };
 
 export const api = {
+  getHistoryBounds: (signal: AbortSignal) =>
+    readLive<HistoryBounds>("/api/live/archive/analysis/bounds", signal),
+  getHistoryAnalysis: (params: URLSearchParams, signal: AbortSignal) =>
+    readLive<HistoryPage>(
+      `/api/live/archive/analysis?${params}`,
+      signal,
+      undefined,
+      4,
+    ),
   getSimulationProductions: (params: URLSearchParams, signal?: AbortSignal) =>
     readLive<SimulationCatalog>(
       `/api/live/configuration/productions?${params}`,

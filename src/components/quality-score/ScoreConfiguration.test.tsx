@@ -40,6 +40,10 @@ it("keeps the active tab in the URL through remount and browser history", async 
   const archive = vi
     .spyOn(api, "getLiveArchive")
     .mockRejectedValue(new Error("offline"));
+  const bounds = vi
+    .spyOn(api, "getHistoryBounds")
+    .mockRejectedValue(new Error("offline"));
+  const analysis = vi.spyOn(api, "getHistoryAnalysis");
   const config = vi.spyOn(api, "getScorePolicy").mockResolvedValue(policy);
   window.history.replaceState(null, "", "/?tab=configuration&plant=aiala");
   const first = render(<App />);
@@ -56,7 +60,9 @@ it("keeps the active tab in the URL through remount and browser history", async 
   expect(archive).not.toHaveBeenCalled();
   fireEvent.click(tab("Histórico"));
   expect(window.location.search).toBe("?tab=history&plant=aiala");
-  await waitFor(() => expect(archive).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(bounds).toHaveBeenCalledTimes(1));
+  expect(archive).not.toHaveBeenCalled();
+  expect(analysis).not.toHaveBeenCalled();
   first.unmount();
   render(<App />);
   expect(tab("Histórico")).toHaveAttribute("aria-pressed", "true");
