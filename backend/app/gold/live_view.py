@@ -300,13 +300,13 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
         nonlocal decoded
         decoded += rows
         if budget is not None:
-            budget(rows=rows)
+            budget(rows=rows, table=name)
 
     def candidate_count(files):
         nonlocal candidates
         candidates = files
         if budget is not None:
-            budget(files=files)
+            budget(files=files, table=name)
 
     try:
         return q.snapshot.rows(
@@ -447,6 +447,8 @@ def _project(
                 if episode[2] is None or episode[2] > at:
                     presence[position].add(episode[0])
     horizon = (field("inicio") >= start) & (field("fin") <= open_hour)
+    scope_horizon = (field("period_start") >= start) & (field("period_start") < open_hour)
+    bounded = bool(getattr(q, "physical_budget", None))
     scores = _rows(
         q,
         "quality_scores",
@@ -455,19 +457,19 @@ def _project(
         & (field("seleccion_id").cast("string") == "all"),
         [("inicio", ">=", start), ("fin", "<=", open_hour), ("tipo_ventana", "=", "HOUR")],
         files=authorization_files,
+        pushdown=horizon if bounded else False,
     )
     scopes = _rows(
         q,
         "publication_scope_status",
-        (field("period_start") >= start)
-        & (field("period_start") < open_hour)
-        & (field("source").cast("string") == "quality_scores"),
+        scope_horizon & (field("source").cast("string") == "quality_scores"),
         [
             ("period_start", ">=", start),
             ("period_start", "<", open_hour),
             ("source", "=", "quality_scores"),
         ],
         files=authorization_files,
+        pushdown=scope_horizon if bounded else False,
     )
     active_ids = sorted({episode[0] for group in episodes.values() for episode in group})
     before_window = (
@@ -483,7 +485,15 @@ def _project(
         window_productions | field("id_produccion").cast("string").isin(active_ids)
         if active_ids
         else window_productions,
-        [[before_window], [("id_produccion", "in", active_ids)]] if active_ids else [before_window],
+        [[before_window], [("id_produccion", "in", active_ids)]]
+        if active_ids
+        else (
+            f"fecha_inicio_zc < CAST('{open_hour.isoformat(sep=' ')}' AS TIMESTAMP(6)) AND "
+            f"(fecha_fin_zf IS NULL OR fecha_fin_zf >= "
+            f"CAST('{start.isoformat(sep=' ')}' AS TIMESTAMP(6)))"
+            if bounded
+            else [before_window]
+        ),
         pushdown=not active_ids,
         files=authorization_files,
     )

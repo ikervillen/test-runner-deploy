@@ -193,6 +193,7 @@ export function SimulationPanel({
         let publication: string | null = null;
         let cursor: string | null = null;
         let offset = 0;
+        let batch = { hours: 4, size: 16 };
         const firstHour = clock(start) + hourMs;
         const summary: Summary = {
           publication: "",
@@ -217,13 +218,26 @@ export function SimulationPanel({
             offset,
             cursor,
             request.signal,
+            batch,
           );
           if (request.signal.aborted) return;
+          const nextHour = next.next_start?.slice(0, 16);
+          const previousHour = (cursor ?? start).slice(0, 16);
+          const nextBatch = {
+            hours: next.batch_hours ?? batch.hours,
+            size: next.batch_size ?? batch.size,
+          };
+          const smaller =
+            nextBatch.hours <= batch.hours &&
+            nextBatch.size <= batch.size &&
+            (nextBatch.hours < batch.hours || nextBatch.size < batch.size);
           if (
             (publication && next.publication !== publication) ||
-            (next.next_start !== null &&
-              (cursor ?? start) === next.next_start.slice(0, 16) &&
-              offset === next.next_offset)
+            (nextHour &&
+              (nextHour < previousHour ||
+                (nextHour === previousHour &&
+                  ((next.next_offset ?? 0) < offset ||
+                    (next.next_offset === offset && !smaller)))))
           ) {
             throw new Error(
               "Gold no pudo continuar la simulación con la misma publicación.",
@@ -232,6 +246,7 @@ export function SimulationPanel({
           publication = next.publication;
           cursor = next.next_start;
           offset = next.next_offset ?? 0;
+          batch = nextBatch;
           summary.publication = publication;
           summary.complete += next.complete;
           summary.incomplete += next.incomplete;

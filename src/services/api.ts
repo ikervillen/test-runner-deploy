@@ -226,6 +226,8 @@ export type SimulationPage = {
   through: string;
   next_start: string | null;
   next_offset: number | null;
+  batch_hours?: number;
+  batch_size?: number;
 };
 
 export const api = {
@@ -236,6 +238,7 @@ export const api = {
     offset: number,
     cursor: string | null,
     signal?: AbortSignal,
+    batch = { hours: 4, size: 16 },
   ) =>
     readLive<SimulationPage>(
       "/api/live/configuration/simulate",
@@ -248,6 +251,8 @@ export const api = {
           publication,
           offset,
           cursor,
+          batch_hours: batch.hours,
+          batch_size: batch.size,
         }),
       },
       4,
