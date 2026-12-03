@@ -4,12 +4,14 @@ from datetime import UTC, datetime, timedelta
 from hmac import compare_digest
 from itertools import islice
 from threading import Lock
+from typing import Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.config import Settings
+from app.infrastructure.cache import LruCache
 
 from .common import IntegrityError, digest
 from .live_archive import eligible_cutoff
@@ -25,6 +27,7 @@ from .score_policy import (
     policy_head,
 )
 from .score_simulation import SimulationRange, simulate, simulate_range, simulation_floor
+from .simulation_catalog import production_catalog
 
 
 def next_hour(cutoff, zone, now):
@@ -44,6 +47,7 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
     root = settings.resolved_gold_root
     timezone = ZoneInfo(settings.gold_live_timezone)
     simulation_lock = Lock()
+    production_cache: LruCache = LruCache(2)
 
     def manager(request):
         principal = getattr(request.state, "principal", None)
@@ -149,4 +153,31 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
         return JSONResponse(
             await delivery.run(key, compare_page, low_priority=True),
             headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/live/configuration/productions")
+    async def compare_productions(
+        field: Literal["model", "segment", "line", "production"] = "model",
+        text: str = Query(default="", max_length=256),
+        line: str | None = Query(default=None, max_length=24),
+        machine: int | None = Query(default=None, ge=1),
+        state: Literal["active", "closed", "unknown"] | None = None,
+        publication: str | None = Query(default=None, pattern=r"^[a-f0-9]{64}$"),
+        offset: int = Query(default=0, ge=0),
+    ):
+        return await delivery.run(
+            ("simulation-productions", field, text, line, machine, state, publication, offset),
+            lambda: production_catalog(
+                settings,
+                reads,
+                production_cache,
+                field=field,
+                text=text.strip(),
+                line=line,
+                machine=machine,
+                state=state,
+                publication=publication,
+                offset=offset,
+            ),
+            low_priority=True,
         )

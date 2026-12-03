@@ -3,6 +3,8 @@
 from datetime import UTC, datetime, timedelta
 from functools import cache
 from time import monotonic
+from typing import Literal
+from zoneinfo import ZoneInfo
 
 import pyarrow.dataset as ds
 from pydantic import Field
@@ -47,6 +49,7 @@ class SimulationRange(Changes):
     offset: int = Field(default=0, ge=0)
     batch_hours: int = Field(default=SLICE_HOURS, ge=1, le=SLICE_HOURS)
     batch_size: int = Field(default=PAGE_SIZE, ge=1, le=PAGE_SIZE)
+    mode: Literal["interval", "production"] | None = None
 
     def check_range(self):
         if (
@@ -58,6 +61,7 @@ class SimulationRange(Changes):
             or self.start >= self.end
             or (self.cursor is not None and not self.start <= self.cursor < self.end)
             or ((self.offset or self.cursor is not None) and not self.publication)
+            or (self.mode == "production" and not self.production)
         ):
             raise conflict(
                 "Selecciona un intervalo válido entre horas enteras de planta.", status=422
@@ -69,11 +73,31 @@ def simulation_floor():
     return floor.replace(minute=0, second=0, microsecond=0) if floor else None
 
 
+def closed_hour(settings, now):
+    return now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(
+        tzinfo=None, minute=0, second=0, microsecond=0
+    )
+
+
 def _slice(q, request, left, right, now):
     certificates = {}
     panel = _project(
-        q, right, now, archive_start=left, include_contributions=False, certificates=certificates
+        q,
+        right,
+        now,
+        archive_start=left,
+        include_contributions=False,
+        certificates=certificates,
+        historical_changes=request.mode == "interval",
+        result_production=request.production if request.mode == "production" else None,
     )
+    if request.mode == "interval":
+        q.simulation_changes = [
+            change.model_dump(mode="json")
+            for change in panel.production_changes
+            if (request.line is None or request.line.casefold() == change.line.casefold())
+            and (request.machine is None or request.machine == change.machine)
+        ]
     return [
         (
             hour.start,
@@ -122,7 +146,11 @@ def simulate_range(settings, request, *, reads=None, moment=None):
     request.check_range()
     now = moment or datetime.now(UTC)
     floor = simulation_floor()
-    right = eligible_cutoff(settings, now)
+    right = (
+        closed_hour(settings, now)
+        if request.mode == "production"
+        else eligible_cutoff(settings, now)
+    )
     if floor is None:
         raise _result_unavailable()
     if request.end > right or request.start < floor:
@@ -177,6 +205,7 @@ def simulate_range(settings, request, *, reads=None, moment=None):
             )
 
     results: list[dict] = []
+    slots: list[dict] = []
     complete = incomplete = unavailable = 0
     lookup = cache(lambda name, field, value: _by_key(q, name, field, value))
     config = cache(lambda key: configuration(q.snapshot.root, key))
@@ -193,6 +222,18 @@ def simulate_range(settings, request, *, reads=None, moment=None):
             "next_offset": offset if hour < request.end else None,
             "batch_hours": batch_hours,
             "batch_size": batch_size,
+            **(
+                {
+                    "slots": slots,
+                    "changes": [
+                        change
+                        for change in getattr(q, "simulation_changes", [])
+                        if datetime.fromisoformat(change["at"]) < hour
+                    ],
+                }
+                if request.mode
+                else {}
+            ),
         }
 
     def limited(error, hour=left, offset=request.offset):
@@ -232,10 +273,12 @@ def simulate_range(settings, request, *, reads=None, moment=None):
     q.physical_budget = latest.physical_budget = physical_budget
     try:
         hours = _slice(q, request, left, stop, now)
-        if latest is not q and _slice_identity(hours) != _slice_identity(
-            _slice(latest, request, left, stop, now)
-        ):
-            raise conflict(stale)
+        if latest is not q:
+            current_hours = _slice(latest, request, left, stop, now)
+            if _slice_identity(hours) != _slice_identity(current_hours) or getattr(
+                q, "simulation_changes", []
+            ) != getattr(latest, "simulation_changes", []):
+                raise conflict(stale)
         physical_budget()
     except ApplicationError as error:
         return limited(error)
@@ -256,8 +299,21 @@ def simulate_range(settings, request, *, reads=None, moment=None):
     for hour, rows in hours:
         offset = request.offset if hour == left else 0
         for index, (row, certificate) in enumerate(rows[offset:], offset):
+            slot = (
+                {
+                    "hour": (hour + HOUR).isoformat(),
+                    "line": row.line,
+                    "machine": row.machine,
+                    "production": row.production,
+                    "state": row.state,
+                }
+                if request.mode
+                else None
+            )
             if row.state != "complete" or certificate is None:
                 incomplete += 1
+                if slot is not None:
+                    slots.append(slot)
                 continue
             if complete >= request.batch_size:
                 return page(hour, index)
@@ -282,6 +338,8 @@ def simulate_range(settings, request, *, reads=None, moment=None):
                 if error.status_code not in (404, 409):
                     raise
                 unavailable += 1
+                if slot is not None:
+                    slots.append({**slot, "state": "unavailable"})
             else:
                 results.append(
                     {
@@ -292,8 +350,23 @@ def simulate_range(settings, request, *, reads=None, moment=None):
                         "model": row.model,
                         "production": row.production,
                         **{key: compared[key] for key in ("result_id", "official", "simulated")},
+                        **(
+                            {
+                                "components": {
+                                    kind: {
+                                        part["componente"]: part["contribucion"]
+                                        for part in compared[f"{kind}_components"]
+                                    }
+                                    for kind in ("official", "simulated")
+                                }
+                            }
+                            if request.mode
+                            else {}
+                        ),
                     }
                 )
+                if slot is not None:
+                    slots.append(slot)
             complete += 1
     return page(stop)
 
