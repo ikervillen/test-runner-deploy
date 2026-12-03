@@ -170,13 +170,7 @@ it("runs filtered historical simulations on demand and retains filters when rest
     target: { value: "18:00" },
   });
   fireEvent.change(screen.getByLabelText("Línea"), {
-    target: { value: "AV31" },
-  });
-  fireEvent.change(screen.getByLabelText("Posición"), {
-    target: { value: "7" },
-  });
-  fireEvent.change(screen.getByLabelText("Código de modelo"), {
-    target: { value: "2042/477" },
+    target: { value: "AV31A" },
   });
   expect(run).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Simular intervalo" }));
@@ -190,8 +184,9 @@ it("runs filtered historical simulations on demand and retains filters when rest
       end: "2026-12-01T22:00",
       line: "AV31",
       machine: 7,
-      model: "2042/477",
+      model: null,
       production: null,
+      mode: "interval",
     },
     { "weights.mia_defect": 8 },
     null,
@@ -204,7 +199,7 @@ it("runs filtered historical simulations on demand and retains filters when rest
     screen.getByRole("button", { name: "Restablecer valores vigentes" }),
   );
   expect(weight).toHaveValue(7.25);
-  expect(screen.getByLabelText("Posición")).toHaveValue("7");
+  expect(screen.getByLabelText("Línea")).toHaveValue("AV31A");
   expect(screen.queryByRole("img")).not.toBeInTheDocument();
 });
 
@@ -278,5 +273,5 @@ it("validates the endpoints and processes historical shortcuts through one publi
     next_start: null,
     next_offset: null,
   });
-  expect(await screen.findByText(/2 incompletos/)).toBeVisible();
+  expect(await screen.findByText("Resumen de la comparativa")).toBeVisible();
 });

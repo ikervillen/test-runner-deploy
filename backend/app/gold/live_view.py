@@ -139,6 +139,10 @@ class ProductionChange(BaseModel):
     zone: str
     at: datetime
     kind: str
+    before_production: str | None = None
+    after_production: str | None = None
+    before_model: str | None = None
+    after_model: str | None = None
 
 
 class LiveScores(BaseModel):
@@ -402,6 +406,10 @@ def _production_changes(episodes, productions, start, end):
                     zone=zone,
                     at=at,
                     kind="model" if before and after and before != after else "production",
+                    before_production=next(iter(stops[at])),
+                    after_production=next(iter(starts[at])),
+                    before_model=before,
+                    after_model=after,
                 )
             )
     return sorted(changes, key=lambda change: (change.at, change.line, change.machine, change.zone))
@@ -418,6 +426,8 @@ def _project(
     withdrawals=None,
     certificates=None,
     authorization_files=None,
+    historical_changes=False,
+    result_production=None,
 ):
     start = archive_start if archive_start is not None else open_hour - timedelta(hours=7)
     field = ds.field
@@ -449,24 +459,38 @@ def _project(
     horizon = (field("inicio") >= start) & (field("fin") <= open_hour)
     scope_horizon = (field("period_start") >= start) & (field("period_start") < open_hour)
     bounded = bool(getattr(q, "physical_budget", None))
+    production_filter = [("id_produccion", "=", result_production)] if result_production else []
+    belongs = (
+        field("id_produccion").cast("string") == result_production if result_production else None
+    )
+    score_filter = (
+        horizon
+        & (field("tipo_ventana").cast("string") == "HOUR")
+        & (field("seleccion_id").cast("string") == "all")
+    )
+    scope_filter = scope_horizon & (field("source").cast("string") == "quality_scores")
     scores = _rows(
         q,
         "quality_scores",
-        horizon
-        & (field("tipo_ventana").cast("string") == "HOUR")
-        & (field("seleccion_id").cast("string") == "all"),
-        [("inicio", ">=", start), ("fin", "<=", open_hour), ("tipo_ventana", "=", "HOUR")],
+        score_filter & belongs if belongs is not None else score_filter,
+        [
+            ("inicio", ">=", start),
+            ("fin", "<=", open_hour),
+            ("tipo_ventana", "=", "HOUR"),
+            *production_filter,
+        ],
         files=authorization_files,
         pushdown=horizon if bounded else False,
     )
     scopes = _rows(
         q,
         "publication_scope_status",
-        scope_horizon & (field("source").cast("string") == "quality_scores"),
+        scope_filter & belongs if belongs is not None else scope_filter,
         [
             ("period_start", ">=", start),
             ("period_start", "<", open_hour),
             ("source", "=", "quality_scores"),
+            *production_filter,
         ],
         files=authorization_files,
         pushdown=scope_horizon if bounded else False,
@@ -498,6 +522,20 @@ def _project(
         files=authorization_files,
     )
     by_id = {p["id_produccion"]: p for p in productions}
+    if historical_changes:
+        for production in productions:
+            if (
+                production["estado_dato"] == "VALID"
+                and production["id_maquina_fenix"] is not None
+                and production["fecha_inicio_zf"] is not None
+            ):
+                episodes[production["linea"], production["id_maquina_fenix"], "ZF"].add(
+                    (
+                        production["id_produccion"],
+                        production["fecha_inicio_zf"],
+                        production["fecha_fin_zf"],
+                    )
+                )
     cold = defaultdict(list)
     if at is not None:
         for p in productions:
@@ -630,6 +668,8 @@ def _project(
                 episodes, by_id, max(start, floor or start), min(at, open_hour + timedelta(hours=1))
             )
             if at is not None
+            else _production_changes(episodes, by_id, max(start, floor or start), open_hour)
+            if historical_changes
             else []
         ),
     )

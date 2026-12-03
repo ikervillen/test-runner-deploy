@@ -205,6 +205,44 @@ export type SimulationFilters = {
   machine: number | null;
   model: string | null;
   production: string | null;
+  mode?: "interval" | "production";
+};
+export type SimulationChange = {
+  line: string;
+  machine: number;
+  at: string;
+  zone: string;
+  kind: string;
+  before_production: string | null;
+  after_production: string | null;
+  before_model: string | null;
+  after_model: string | null;
+};
+export type SimulationSlot = {
+  hour: string;
+  line: string;
+  machine: number | null;
+  production: string;
+  state: string;
+};
+export type SimulationProduction = {
+  production: string;
+  model: string | null;
+  segment: string | null;
+  line: string;
+  machine: number | null;
+  started: string;
+  ended: string | null;
+  state: string;
+  duration_hours: number;
+  partial_t0: boolean;
+  start: string;
+  end: string;
+};
+export type SimulationCatalog = {
+  publication: string;
+  rows: SimulationProduction[];
+  next_offset: number | null;
 };
 export type SimulationPoint = {
   result_id: string;
@@ -216,6 +254,7 @@ export type SimulationPoint = {
   production: string;
   official: ComparedScore;
   simulated: ComparedScore;
+  components?: Record<"official" | "simulated", Record<string, number>>;
 };
 export type SimulationPage = {
   publication: string;
@@ -228,9 +267,16 @@ export type SimulationPage = {
   next_offset: number | null;
   batch_hours?: number;
   batch_size?: number;
+  slots?: SimulationSlot[];
+  changes?: SimulationChange[];
 };
 
 export const api = {
+  getSimulationProductions: (params: URLSearchParams, signal?: AbortSignal) =>
+    readLive<SimulationCatalog>(
+      `/api/live/configuration/productions?${params}`,
+      signal,
+    ),
   simulateScoreRange: (
     filters: SimulationFilters,
     changes: Record<string, number>,

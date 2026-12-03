@@ -219,6 +219,61 @@ def test_interval_simulation_filters_canonical_delta_results_and_preserves_gold(
     assert before == {path.relative_to(root) for path in root.rglob("*")}
 
 
+def test_comparator_catalog_and_component_totals_use_the_same_gold_publication(
+    gold_api, monkeypatch
+):
+    client, root = gold_api
+    snapshot, score, _ = base_score(root)
+    monkeypatch.setenv("FENIX_LIVE_T0", score["inicio"].isoformat())
+    catalog = client.get(
+        "/api/live/configuration/productions",
+        params={"field": "production", "text": score["id_produccion"]},
+    )
+    assert catalog.status_code == 200, catalog.text
+    assert catalog.json()["publication"] == snapshot.publication_id
+    production = next(
+        row for row in catalog.json()["rows"] if row["production"] == score["id_produccion"]
+    )
+    assert production["production"] == score["id_produccion"]
+    comparison = client.post(
+        "/api/live/configuration/simulate",
+        json={
+            "start": score["inicio"].isoformat(),
+            "end": score["fin"].isoformat(),
+            "changes": {},
+            "mode": "production",
+            "production": production["production"],
+            "publication": catalog.json()["publication"],
+        },
+    )
+    assert comparison.status_code == 200, comparison.text
+    page = comparison.json()
+    (result,) = page["results"]
+    assert page["publication"] == snapshot.publication_id
+    assert page["slots"][0]["state"] == "complete"
+    assert result["official"] == result["simulated"]
+    assert result["components"]["official"] == result["components"]["simulated"]
+    assert round(sum(result["components"]["official"].values()), 4) == score["total_penalty"]
+
+
+def test_confirmed_handover_carries_production_and_model_on_both_sides():
+    from app.gold.live_view import _production_changes
+
+    at = datetime(2026, 12, 1, 7, 30)
+    first, last = at - timedelta(hours=1), at + timedelta(hours=1)
+    evidence = {("AV31", 7, "ZF"): {("old", first, at), ("new", at, None)}}
+    productions = {
+        "old": {"codigo_modelo_botella": "2042/477"},
+        "new": {"codigo_modelo_botella": "4637/411"},
+    }
+    (change,) = _production_changes(evidence, productions, first, last)
+    assert (change.at, change.machine, change.kind) == (at, 7, "model")
+    assert (change.before_production, change.before_model) == ("old", "2042/477")
+    assert (change.after_production, change.after_model) == ("new", "4637/411")
+    evidence["AV31", 7, "ZF"].add(("ambiguous", first, None))
+    assert _production_changes(evidence, productions, first, last) == []
+
+
 def test_long_simulation_uses_bounded_slices_and_retains_the_original_pin(gold_api, monkeypatch):
     from dataclasses import replace
 
