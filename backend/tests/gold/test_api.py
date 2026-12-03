@@ -405,7 +405,7 @@ def test_withdrawal_updates_current_delta_and_hides_pending_score_on_old_pin(
 
     from app.domain.errors import ApplicationError
     from app.gold.common import canonical
-    from app.gold.live_archive import archive, archived_result
+    from app.gold.live_archive import analysis_page, archive, archived_result
     from app.gold.live_hours import AR_COVERAGE_PENDING
     from app.gold.live_view import LiveReadCache
     from app.gold.pipeline import SCORE_TABLES
@@ -469,6 +469,24 @@ def test_withdrawal_updates_current_delta_and_hides_pending_score_on_old_pin(
     assert any(
         row["reason"] == AR_COVERAGE_PENDING and row["total_penalty"] is None for row in results
     )
+
+    analysis = analysis_page(
+        settings,
+        LruCache(4),
+        target["inicio"],
+        target["fin"],
+        1,
+        original.publication_id,
+        reads=reads,
+    )
+    withdrawn = next(
+        row
+        for hour in analysis["hours"]
+        for row in hour["results"]
+        if row["reason"] == AR_COVERAGE_PENDING
+    )
+    assert withdrawn["state"] == "withdrawn"
+    assert withdrawn["total_penalty"] is None
 
 
 def test_archive_uses_existing_delta_pins_preserves_t0_and_applies_exact_age(
@@ -957,3 +975,51 @@ def test_sse_stream_reports_only_effective_revisions_and_reuses_one_observer():
             await delivery.close()
 
     asyncio.run(verify())
+
+
+def test_history_analysis_pages_keep_exact_official_closure(gold_api, monkeypatch):
+    from datetime import timedelta
+
+    from app.gold.publications import Snapshot
+
+    client, root = gold_api
+    snapshot = Snapshot.open(root, scoped=True)
+    score = max(
+        (row for row in snapshot.rows("quality_scores") if row["tipo_ventana"] == "HOUR"),
+        key=lambda row: row["fin"],
+    )
+    end = score["fin"]
+    first = end - timedelta(hours=2)
+    t0 = first + timedelta(minutes=20)
+    monkeypatch.setattr("app.gold.live_archive.live_epoch", lambda: t0)
+    monkeypatch.setattr("app.gold.live_view.live_epoch", lambda: t0)
+    bounds = client.get("/api/live/archive/analysis/bounds")
+    assert bounds.status_code == 200
+    assert bounds.json()["t0"] == t0.isoformat()
+    query = {
+        "after": first.isoformat(),
+        "before": end.isoformat(),
+        "hours": 1,
+        "publication": snapshot.publication_id,
+        "production": score["id_produccion"],
+    }
+    address = "/api/live/archive/analysis"
+    response = client.get(address, params=query)
+    assert response.status_code == 200, response.text
+    page = response.json()
+    assert page["publication"] == snapshot.publication_id
+    matched = next(
+        x
+        for hour in page["hours"]
+        for x in hour["results"]
+        if x["result_id"] == score["id_resultado"]
+    )
+    assert matched["total_penalty"] == score["total_penalty"]
+    assert matched["configuration_version"] == score["config_id"]
+    assert matched["contributions"]
+    older = client.get(address, params=query | {"before": page["next_before"]})
+    assert older.status_code == 200, older.text
+    assert older.json()["next_before"] is None
+    assert all(hour["end"] <= page["next_before"] for hour in older.json()["hours"])
+    assert client.get(address, params=query | {"after": t0.isoformat()}).status_code == 422
+    assert Snapshot.open(root, scoped=True).publication_id == snapshot.publication_id

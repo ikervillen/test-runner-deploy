@@ -38,6 +38,7 @@ class Result(BaseModel):
     evaluated_weight: float | None = None
     classification: str | None = None
     model: str | None = None
+    configuration_version: str | None = None
     contributions: dict[str, float] = Field(default_factory=dict)
     component_states: dict[str, str] = Field(default_factory=dict)
 
@@ -428,6 +429,7 @@ def _project(
     authorization_files=None,
     historical_changes=False,
     result_production=None,
+    analysis=False,
 ):
     start = archive_start if archive_start is not None else open_hour - timedelta(hours=7)
     field = ds.field
@@ -574,6 +576,7 @@ def _project(
         )
     lookup = {r["id_resultado"]: r for r in scores}
     states = {r["scope_id"]: r for r in scopes}
+    withdrawn_ids = {row["scope_id"] for row in (withdrawals or ()) if row["scope_id"] in lookup}
     if withdrawals:
         states.update((r["scope_id"], r) for r in withdrawals)
         for row in withdrawals:
@@ -604,6 +607,11 @@ def _project(
                 manifest=q.snapshot.manifest,
                 archive=archive_start is not None,
             )
+            if analysis:
+                if key in withdrawn_ids:
+                    projected.state = "withdrawn"
+                elif projected.result_id:
+                    projected.configuration_version = lookup[key]["config_id"]
             results.append(projected)
             if certificates is not None and projected.result_id:
                 certificates[key] = (lookup[key], states[key], [])

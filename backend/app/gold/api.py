@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Literal
 
 import structlog
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.api.auth import require_role
@@ -27,7 +27,7 @@ from app.schemas.customer_quality import CustomerQualityRequest, CustomerQuality
 from app.schemas.customer_score import CustomerScoreRequest, CustomerScoreResponse
 
 from .coverage import coverage_status
-from .live_archive import archive, archived_result
+from .live_archive import analysis_bounds, analysis_page, archive, archived_result
 from .live_delivery import LiveDelivery
 from .live_view import LiveReadCache, LiveScores, detail, live_scores
 from .score_policy_api import register_score_policy
@@ -68,6 +68,7 @@ def create_gold_app(settings: Settings) -> FastAPI:
     history = GoldService(settings, history=True)
     live_cache: LruCache[tuple, LiveScores] = LruCache(8)
     archive_cache: LruCache[tuple, dict] = LruCache(16)
+    history_cache: LruCache[tuple, dict] = LruCache(24)
     live_reads = LiveReadCache()
     delivery = LiveDelivery(app.state.score_query_executor, settings, live_reads)
 
@@ -165,6 +166,33 @@ def create_gold_app(settings: Settings) -> FastAPI:
                 publication_id=publication,
                 reads=live_reads,
                 shift_count=int(shifts),
+            ),
+            low_priority=True,
+        )
+
+    @app.get("/api/live/archive/analysis/bounds")
+    async def historical_bounds() -> dict[str, Any]:
+        return analysis_bounds(settings)
+
+    @app.get("/api/live/archive/analysis")
+    async def historical_analysis(
+        after: datetime,
+        before: datetime,
+        hours: int = Query(default=24, ge=1, le=48),
+        publication: str | None = None,
+        production: str | None = Query(default=None, max_length=256),
+    ) -> dict[str, Any]:
+        return await delivery.run(
+            ("history-analysis", after, before, hours, publication, production),
+            lambda: analysis_page(
+                settings,
+                history_cache,
+                after,
+                before,
+                hours,
+                publication,
+                reads=live_reads,
+                production=production,
             ),
             low_priority=True,
         )

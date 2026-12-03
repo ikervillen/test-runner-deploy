@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from zoneinfo import ZoneInfo
 
 import pyarrow.dataset as ds
@@ -25,6 +25,142 @@ from .live_view import (
 PAGE_SHIFTS = 6
 ARCHIVE_AGE = timedelta(hours=8)
 HOUR = timedelta(hours=1)
+
+
+def analysis_bounds(settings):
+    floor = live_epoch()
+    if floor is None:
+        raise ApplicationError(
+            "LIVE_ARCHIVE_UNAVAILABLE", "T0 de Live no disponible.", status_code=503
+        )
+    now = datetime.now(UTC)
+    return {
+        "plant_today": now.astimezone(ZoneInfo(settings.gold_live_timezone)).date().isoformat(),
+        "t0": floor.isoformat(),
+        "until": eligible_cutoff(settings, now).isoformat(),
+        "shifts": [{"name": name, "hour": hour} for name, hour in SHIFT_STARTS],
+    }
+
+
+def analysis_page(settings, cache, after, before, hours, publication, *, reads, production=None):
+    now = datetime.now(UTC)
+    floor = live_epoch()
+    cutoff = eligible_cutoff(settings, now)
+    if floor is None:
+        raise ApplicationError(
+            "LIVE_ARCHIVE_UNAVAILABLE", "T0 de Live no disponible.", status_code=503
+        )
+    origin = floor.replace(minute=0, second=0, microsecond=0)
+    if (
+        any(
+            stamp.tzinfo or stamp.minute or stamp.second or stamp.microsecond
+            for stamp in (after, before)
+        )
+        or not origin <= after < before <= cutoff
+        or (publication is not None and not valid_id(publication))
+    ):
+        raise ApplicationError(
+            "INVALID_ARCHIVE_RANGE", "Intervalo histórico inválido.", status_code=422
+        )
+    first = max(after, before - hours * HOUR)
+    latest = query_live(settings, reads=reads)
+    q = (
+        query_live(settings, publication, reads=reads)
+        if publication not in (None, latest.snapshot.publication_id)
+        else latest
+    )
+    if publication and q.snapshot.publication_id != publication:
+        raise ApplicationError(
+            "INVALID_ARCHIVE_PUBLICATION",
+            "Gold no conserva la publicación seleccionada.",
+            status_code=409,
+        )
+
+    def page():
+        started = monotonic()
+        decoded = candidates = 0
+
+        def budget(*, rows=0, files=0, table=None):
+            nonlocal decoded, candidates
+            decoded += rows
+            candidates += files
+            if (
+                decoded > min(q.total_rows, 200_000)
+                or candidates > 4096
+                or monotonic() - started > 12
+            ):
+                raise ApplicationError(
+                    "HISTORY_READ_BUDGET",
+                    "El lote histórico excede el presupuesto de lectura.",
+                    status_code=413,
+                    details={"table": table},
+                )
+
+        q.physical_budget = latest.physical_budget = budget
+        field = ds.field
+        withdrawals = []
+        if q is not latest:
+            scopes = _rows(
+                latest,
+                "publication_scope_status",
+                (field("period_start") >= first)
+                & (field("period_start") < before)
+                & (field("source").cast("string") == "quality_scores"),
+                [
+                    ("period_start", ">=", first),
+                    ("period_start", "<", before),
+                    ("source", "=", "quality_scores"),
+                ],
+                pushdown=(field("period_start") >= first) & (field("period_start") < before),
+            )
+            withdrawals = [
+                row
+                for row in scopes
+                if AR_COVERAGE_PENDING in (row["reason_code"] or "").split(";")
+            ]
+        projected = _project(
+            q,
+            before,
+            now,
+            archive_start=first,
+            withdrawals=withdrawals,
+            historical_changes=True,
+            analysis=True,
+            result_production=production,
+        )
+        return {
+            "publication": q.snapshot.publication_id,
+            "hours": [
+                hour.model_copy(
+                    update={
+                        "results": [
+                            row
+                            for row in hour.results
+                            if not production or row.production == production
+                        ]
+                    }
+                ).model_dump(mode="json")
+                for hour in projected.hours
+            ],
+            "changes": [
+                change.model_dump(mode="json")
+                for change in projected.production_changes
+                if change.at < before
+            ],
+        }
+
+    return cache.get_or_compute(
+        (
+            "analysis",
+            q.snapshot.publication_id,
+            latest.snapshot.publication_id,
+            floor,
+            first,
+            before,
+            production,
+        ),
+        page,
+    )[0] | {"next_before": first.isoformat() if first > after else None}
 
 
 def shift_start(stamp):
