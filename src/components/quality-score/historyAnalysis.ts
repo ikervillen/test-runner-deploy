@@ -1,3 +1,4 @@
+import { weightedShifts } from "./ArchivePosition";
 import {
   api,
   ApiRequestError,
@@ -181,6 +182,60 @@ export function buckets(
   return result;
 }
 
+export type HistoryHorizon = "yesterday" | "24h" | "7d" | "30d" | "all";
+
+export function historyHorizon(bounds: HistoryBounds, choice: HistoryHorizon) {
+  const hourFloor = Math.floor(clock(bounds.t0) / hourMs) * hourMs;
+  const last = clock(bounds.until);
+  const day = 24 * hourMs;
+  const startOfDay =
+    Math.min(...bounds.shifts.map((shift) => shift.hour)) * hourMs;
+  const lastBoundary = Math.floor((last - startOfDay) / day) * day + startOfDay;
+  let start = hourFloor;
+  let end = last;
+
+  if (choice === "24h") start = Math.max(start, last - day);
+  if (choice === "7d" || choice === "30d") {
+    const days = choice === "7d" ? 7 : 30;
+    start = Math.max(start, lastBoundary - days * day);
+    if (lastBoundary > start) end = lastBoundary;
+  }
+  if (choice === "yesterday") {
+    const today =
+      bounds.plant_today ?? localHour(last + 8 * hourMs).slice(0, 10);
+    const boundary = clock(today + "T00:00:00") + startOfDay;
+    start = Math.max(start, boundary - day);
+    end = Math.min(last, boundary);
+  }
+  return end > start ? { start: localHour(start), end: localHour(end) } : null;
+}
+
+export function weightedPlantShifts(report: HistoryReport) {
+  const periods = buckets(report, "shift");
+  const values = weightedShifts(
+    periods.map((period) => ({
+      start: period.id,
+      end: localHour(clock(period.id) + period.size * hourMs),
+      name: period.label,
+      partial_t0: false,
+      accruing: false,
+      hours: [...groupBy(period.rows.filter(closed), (item) => item.hour)].map(
+        ([start, rows]) => ({
+          start,
+          end: rows[0].end,
+          state: "closed",
+          results: rows.map((item) => item.row),
+        }),
+      ),
+    })),
+    () => true,
+  );
+  return periods.map((period, index) => ({
+    ...period,
+    value: values[index].value,
+  }));
+}
+
 export function operationalClass(
   stats: ReturnType<typeof summary>,
 ): QualityClass | null {
@@ -193,23 +248,135 @@ export function operationalClass(
     : null;
 }
 
-// Each caller supplies the rows for one production. Shifts without a class add no points.
-export function productionCriticality(rows: Closure[], bounds: HistoryBounds) {
+type ShiftSummary = ReturnType<typeof summary>;
+const byShift = (rows: Closure[], bounds: HistoryBounds) =>
+  groupBy(rows, (item) => bucket(item.hour, "shift", bounds).id);
+
+function classifyProductionTurns(turns: Iterable<ShiftSummary>) {
   const counts: Record<QualityClass, number> = {
     good: 0,
     observed: 0,
     bad: 0,
     critical: 0,
   };
-  const turns = groupBy(rows, (item) => bucket(item.hour, "shift", bounds).id);
-  for (const turn of turns.values()) {
-    const value = operationalClass(summary(turn));
+  for (const turn of turns) {
+    const value = operationalClass(turn);
     if (value) counts[value]++;
   }
   return {
     counts,
     index: 3 * counts.critical + 2 * counts.bad + counts.observed,
   };
+}
+
+// Each caller supplies the rows for one production. Shifts without a class add no points.
+export function productionCriticality(rows: Closure[], bounds: HistoryBounds) {
+  return classifyProductionTurns(
+    Array.from(byShift(rows, bounds).values(), summary),
+  );
+}
+
+export function productionTurnDistribution(report: HistoryReport) {
+  const { bounds, filters } = report;
+  const known = new Map(
+    report.productions.map((item) => [item.production, item]),
+  );
+  const rows = groupBy(
+    report.rows.filter((item) => item.row.production),
+    (item) => item.row.production,
+  );
+  const first = Math.max(clock(filters.start), clock(bounds.t0));
+  const last = clock(filters.end);
+
+  // The catalogue identifies intervals with a production. Only an accredited closure
+  // can give a shift a quality class, including when part of the interval is missing.
+  const relevant = report.productions.filter((item) => {
+    return (
+      clock(item.start) < last &&
+      clock(item.end) > first &&
+      matches(
+        {
+          line: item.line,
+          machine: item.machine,
+          production: item.production,
+          model: item.model,
+        },
+        filters,
+        item,
+      )
+    );
+  });
+  const ids = new Set([
+    ...rows.keys(),
+    ...relevant.map((item) => item.production),
+  ]);
+
+  return [...ids]
+    .map((id) => {
+      const entries = rows.get(id) ?? [];
+      const meta = known.get(id);
+      const grouped = byShift(entries, bounds);
+      const shifts = new Map(
+        [...grouped].map(([key, closures]) => [key, summary(closures)]),
+      );
+      const productionStart = Math.max(
+        first,
+        meta ? clock(meta.started) : first,
+      );
+      const productionEnd = Math.min(
+        last,
+        meta ? clock(meta.ended ?? meta.end) : last,
+      );
+      const missing = new Set<string>();
+      if (meta) {
+        for (let cursor = productionStart; cursor < productionEnd; ) {
+          const period = bucket(localHour(cursor), "shift", bounds);
+          if (!shifts.has(period.id)) missing.add(period.id);
+          cursor = clock(period.id) + period.size * hourMs;
+        }
+      }
+      const partial: Record<QualityClass, number> = {
+        good: 0,
+        observed: 0,
+        bad: 0,
+        critical: 0,
+      };
+      let unaccredited = missing.size;
+      for (const [id, stats] of shifts) {
+        const classification = operationalClass(stats);
+        if (!classification) {
+          unaccredited++;
+          continue;
+        }
+        const period = bucket(id, "shift", bounds);
+        const start = clock(id);
+        const end = start + period.size * hourMs;
+        const duration =
+          Math.min(end, productionEnd) - Math.max(start, productionStart);
+        const completeHours = new Set(stats.official.map((item) => item.hour))
+          .size;
+        if (
+          duration < period.size * hourMs ||
+          completeHours < period.size ||
+          stats.pending
+        )
+          partial[classification]++;
+      }
+      const position = meta
+        ? physical(meta.line, meta.machine)
+        : entries[0].position;
+      return {
+        id,
+        position,
+        model: meta?.model ?? entries[0]?.row.model,
+        shifts: classifyProductionTurns(shifts.values()),
+        total: shifts.size + missing.size,
+        partial,
+        unaccredited,
+      };
+    })
+    .filter((item) => item.total > 0)
+    .sort((a, b) => b.shifts.index - a.shifts.index);
 }
 
 export function bubbleRadius(problematic: number, complete: number) {
@@ -320,7 +487,7 @@ export function changesByPeriod(report: HistoryReport, scale: Granularity) {
 }
 
 export function matches(
-  row: LiveResult,
+  row: Pick<LiveResult, "line" | "machine" | "production" | "model">,
   filters: Filters,
   production?: SimulationProduction,
 ) {

@@ -18,6 +18,8 @@ import {
 } from "./HistoryProductionViews";
 import {
   collectHistory,
+  historyHorizon,
+  type HistoryHorizon,
   type Closure,
   type Filters,
   type Granularity,
@@ -83,7 +85,8 @@ export function OfficialHistory() {
     closure: Closure;
     component?: string;
   } | null>(null);
-  const [scale, setScale] = useState<Granularity>("day");
+  const [scale, setScale] = useState<Granularity>("shift");
+  const [horizon, setHorizon] = useState<HistoryHorizon | "custom">("7d");
   const [search, setSearch] = useState("");
   const [catalog, setCatalog] = useState<SimulationCatalog | null>(null);
   const [known, setKnown] = useState<Map<string, SimulationProduction>>(
@@ -136,13 +139,8 @@ export function OfficialHistory() {
       (result) => {
         if (controller.signal.aborted) return;
         setBounds(result);
-        const lower = clock(result.t0.slice(0, 13) + ":00:00");
-        const end = clock(result.until);
-        setFilters((current) => ({
-          ...current,
-          start: localHour(Math.max(lower, end - 168 * hourMs)),
-          end: result.until,
-        }));
+        const range = historyHorizon(result, "7d");
+        if (range) setFilters((current) => ({ ...current, ...range }));
       },
       (caught) => {
         if (!controller.signal.aborted) {
@@ -181,20 +179,16 @@ export function OfficialHistory() {
   const low = bounds ? clock(bounds.t0.slice(0, 13) + ":00:00") : 0;
   const high = bounds ? clock(bounds.until) : 0;
 
-  function quick(duration: number | "yesterday" | "all") {
+  function quick(choice: HistoryHorizon) {
     if (!bounds) return;
-    let end = high;
-    let start = low;
-    if (duration === "yesterday") {
-      const today = clock(
-        (bounds.plant_today ?? localHour(high + 8 * hourMs).slice(0, 10)) +
-          "T00:00:00",
-      );
-      end = Math.min(end, today);
-      start = Math.max(start, today - 24 * hourMs);
-    } else if (typeof duration === "number")
-      start = Math.max(start, end - duration * hourMs);
-    if (end > start) patch({ start: localHour(start), end: localHour(end) });
+    const range = historyHorizon(bounds, choice);
+    if (!range) {
+      setError("Ese horizonte queda fuera del histórico disponible.");
+      return;
+    }
+    setError("");
+    patch(range);
+    setHorizon(choice);
   }
 
   async function find(append = false) {
@@ -267,8 +261,11 @@ export function OfficialHistory() {
         high,
         Math.max(...starts.map((item) => roundHour(item.end, Math.ceil))),
       );
-      if (end > start)
+      if (end > start) {
         Object.assign(update, { start: localHour(start), end: localHour(end) });
+        if (clock(filters.start) !== start || clock(filters.end) !== end)
+          setHorizon("custom");
+      }
     }
     patch(update);
   }
@@ -375,6 +372,7 @@ export function OfficialHistory() {
   ].sort();
 
   function time(which: "start" | "end", day: string, hour: string) {
+    setHorizon("custom");
     patch({ [which]: day ? `${day}T${hour || "00:00"}:00` : "" });
   }
 
@@ -514,22 +512,31 @@ export function OfficialHistory() {
             {(
               [
                 ["Ayer", "yesterday"],
-                ["Últimas 24 h", 24],
-                ["7 días", 168],
-                ["30 días", 720],
+                ["Últimas 24 h", "24h"],
+                ["7 días", "7d"],
+                ["30 días", "30d"],
                 ["Todo el histórico", "all"],
               ] as const
             ).map(([label, days]) => (
               <button
                 key={label}
                 type="button"
-                className={outline}
+                className={
+                  outline +
+                  " aria-pressed:border-[#176647] aria-pressed:bg-[#176647] aria-pressed:font-bold aria-pressed:text-white aria-pressed:disabled:opacity-100"
+                }
+                aria-pressed={horizon === days}
                 disabled={busy}
                 onClick={() => quick(days)}
               >
                 {label}
               </button>
             ))}
+            {horizon === "custom" && (
+              <span className="self-center text-sm font-semibold">
+                Intervalo personalizado
+              </span>
+            )}
             <button
               type="button"
               className={outline}
