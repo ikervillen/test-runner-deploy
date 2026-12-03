@@ -1,3 +1,4 @@
+import { qualityClass } from "./qualityClasses";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiRequestError } from "@/services/api";
 import type { LiveArchive, LiveResult, LiveScores } from "@/services/api";
@@ -96,16 +97,12 @@ const positions = [
   ["AV32", 10, "AV32B"],
 ] as const;
 
-const classification = (row: LiveResult) =>
-  ({
-    good: ["Bueno", "#157054"],
-    observed: ["Observado", "#9c740c"],
-    bad: ["Malo", "#bc4438"],
-    critical: ["Crítico", "#a82824"],
-  })[row.classification?.toLowerCase() ?? ""] ?? [
-    "Sin clasificación",
-    "#55645f",
-  ];
+const classification = (row: LiveResult) => {
+  const appearance = qualityClass(row.classification);
+  return appearance
+    ? [appearance.name, appearance.color]
+    : ["Sin clasificación", "#55645f"];
+};
 
 function HourlyTrend({
   hours,

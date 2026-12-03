@@ -14,6 +14,9 @@ import {
   positionFilter,
 } from "./simulationComparison";
 
+import { type QualityClass } from "./qualityClasses";
+export { qualityClasses as status } from "./qualityClasses";
+
 export type Granularity = "hour" | "shift" | "day";
 export type Filters = {
   start: string;
@@ -38,12 +41,6 @@ export type HistoryReport = {
   productions: SimulationProduction[];
   changes: SimulationChange[];
 };
-export const status = [
-  ["good", "Bueno", "#176647"],
-  ["observed", "Observado", "#d0a218"],
-  ["bad", "Malo", "#c74840"],
-  ["critical", "Crítico", "#8e211d"],
-] as const;
 export const parts = [
   ["MIA", "MIA"],
   ["Critico", "AQL crítico"],
@@ -56,8 +53,6 @@ export const parts = [
 ] as const;
 export const closed = (item: Closure) =>
   item.row.state === "complete" && item.row.total_penalty !== null;
-export const bad = (item: Closure) =>
-  closed(item) && ["bad", "critical"].includes(item.row.classification ?? "");
 export const amount = new Intl.NumberFormat("es-ES", {
   maximumFractionDigits: 2,
 });
@@ -68,7 +63,6 @@ export const percent = (part: number, total: number) =>
 
 export function summary(rows: Closure[]) {
   const official = rows.filter(closed);
-  const problematic = official.filter(bad).length;
   const penalty = official.reduce(
     (sum, item) => sum + item.row.total_penalty!,
     0,
@@ -81,12 +75,23 @@ export function summary(rows: Closure[]) {
         : 0),
     0,
   );
-  const distribution = Object.fromEntries(
-    status.map(([key]) => [
-      key,
-      official.filter((item) => item.row.classification === key).length,
-    ]),
-  );
+  const distribution: Record<QualityClass, number> = {
+    good: 0,
+    observed: 0,
+    bad: 0,
+    critical: 0,
+  };
+  for (const { row } of official) {
+    const value = row.classification?.toLowerCase();
+    if (
+      value === "good" ||
+      value === "observed" ||
+      value === "bad" ||
+      value === "critical"
+    )
+      distribution[value]++;
+  }
+  const problematic = distribution.bad + distribution.critical;
   const contributions = parts.map(([key, title]) => {
     const values = official.flatMap(({ row }) =>
       row.contributions[key] == null ? [] : [row.contributions[key]!],
@@ -174,6 +179,144 @@ export function buckets(
     stamp = clock(period.id) + period.size * hourMs;
   }
   return result;
+}
+
+export function operationalClass(
+  stats: ReturnType<typeof summary>,
+): QualityClass | null {
+  const counts = stats.distribution;
+  if (counts.critical) return "critical";
+  if (counts.bad) return "bad";
+  if (counts.observed) return "observed";
+  return counts.good > 0 && counts.good === stats.official.length
+    ? "good"
+    : null;
+}
+
+// Each caller supplies the rows for one production. Shifts without a class add no points.
+export function productionCriticality(rows: Closure[], bounds: HistoryBounds) {
+  const counts: Record<QualityClass, number> = {
+    good: 0,
+    observed: 0,
+    bad: 0,
+    critical: 0,
+  };
+  const turns = groupBy(rows, (item) => bucket(item.hour, "shift", bounds).id);
+  for (const turn of turns.values()) {
+    const value = operationalClass(summary(turn));
+    if (value) counts[value]++;
+  }
+  return {
+    counts,
+    index: 3 * counts.critical + 2 * counts.bad + counts.observed,
+  };
+}
+
+export function bubbleRadius(problematic: number, complete: number) {
+  const ratio = complete ? problematic / complete : 0;
+  return Math.sqrt(5 ** 2 + ratio * (20 ** 2 - 5 ** 2));
+}
+
+export function lineTurns(rows: Closure[], bounds: HistoryBounds) {
+  return [
+    ...groupBy(
+      rows,
+      (item) => item.position + "|" + bucket(item.hour, "shift", bounds).id,
+    ),
+  ].map(([key, rows]) => ({
+    key,
+    position: rows[0].position,
+    shift: bucket(rows[0].hour, "shift", bounds),
+    rows,
+    stats: summary(rows),
+  }));
+}
+
+export function priorityTurns(
+  turns: ReturnType<typeof lineTurns>,
+  lines: string[],
+) {
+  const limit = lines.length === 1 ? 5 : 3;
+  const byLine = groupBy(
+    turns.filter((turn) => turn.stats.problematic > 0),
+    (turn) => turn.position,
+  );
+  return lines.flatMap((position) => {
+    const candidates = byLine.get(position);
+    if (!candidates?.length) return [];
+    return [
+      {
+        position,
+        turns: candidates
+          .sort(
+            ({ stats: a, shift: left }, { stats: b, shift: right }) =>
+              b.distribution.critical - a.distribution.critical ||
+              b.distribution.bad - a.distribution.bad ||
+              b.distribution.observed - a.distribution.observed ||
+              b.mean! - a.mean! ||
+              b.worst! - a.worst! ||
+              right.id.localeCompare(left.id),
+          )
+          .slice(0, limit),
+      },
+    ];
+  });
+}
+
+export const shortProduction = (value: string) => {
+  const id = value.split(":").pop() ?? value;
+  return id.length > 14 ? id.slice(0, 7) + "…" + id.slice(-4) : id;
+};
+
+export function productionLabels(rows: Closure[]) {
+  return [
+    ...new Set(
+      rows.flatMap(({ row }) =>
+        row.production
+          ? [
+              `Prod. ${shortProduction(row.production)}${row.model ? " · Modelo " + row.model : ""}`,
+            ]
+          : [],
+      ),
+    ),
+  ];
+}
+
+export function changesByPeriod(report: HistoryReport, scale: Granularity) {
+  const { position, productions, model, segment } = report.filters;
+  const selected = new Set(productions);
+  const segments = new Map(
+    report.productions.map((item) => [item.production, item.segment]),
+  );
+  const first = clock(report.filters.start);
+  const last = clock(report.filters.end);
+  return groupBy(
+    report.changes.filter((change) => {
+      const at = clock(change.at);
+      const relevantProduction = [
+        change.before_production,
+        change.after_production,
+      ];
+      return (
+        at >= first &&
+        at < last &&
+        (!position || physical(change.line, change.machine) === position) &&
+        (!selected.size ||
+          relevantProduction.some((id) => id !== null && selected.has(id))) &&
+        (!model ||
+          [change.before_model, change.after_model].some(
+            (value) => value?.toLowerCase() === model.trim().toLowerCase(),
+          )) &&
+        (!segment ||
+          relevantProduction.some(
+            (id) =>
+              id !== null &&
+              segments.get(id)?.toLowerCase() === segment.trim().toLowerCase(),
+          ))
+      );
+    }),
+    (change) => bucket(change.at, scale, report.bounds).id,
+  );
 }
 
 export function matches(
@@ -267,7 +410,18 @@ export async function collectHistory(
       }
     }
     for (const change of page.changes)
-      changes.set(`${change.line}:${change.machine}:${change.at}`, change);
+      changes.set(
+        JSON.stringify([
+          change.line,
+          change.machine,
+          change.at,
+          change.zone,
+          change.kind,
+          change.before_production,
+          change.after_production,
+        ]),
+        change,
+      );
     progress(page.next_before ?? filters.start);
     if (!page.next_before) break;
     before = page.next_before;
