@@ -299,6 +299,19 @@ export function ScoreConfiguration() {
           </section>
           <SimulationPanel
             changes={changes}
+            commonChanges={() => {
+              const edited = changes();
+              return Object.fromEntries(
+                policy.editable.map((field) => {
+                  const current = leaf(policy.score, field);
+                  if (current === "")
+                    throw new Error(
+                      "Gold no acredita todos los pesos y umbrales vigentes.",
+                    );
+                  return [field, edited[field] ?? Number(current)];
+                }),
+              );
+            }}
             editVersion={JSON.stringify([policy.effective.config_id, draft])}
             historyUntil={policy.history_until}
             historyFrom={policy.history_from}
