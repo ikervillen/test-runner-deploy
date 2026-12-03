@@ -15,6 +15,9 @@ import {
   changesByPeriod,
   operationalClass,
   productionLabels,
+  productionTurnDistribution,
+  shortProduction,
+  weightedPlantShifts,
   closed,
   fmt,
   groupBy,
@@ -79,20 +82,38 @@ export function HistoryTrend({
   scale,
   elapsed,
   showShifts = false,
+  plant = false,
 }: {
   report: HistoryReport;
   scale: Granularity;
   elapsed?: string;
   showShifts?: boolean;
+  plant?: boolean;
 }) {
   const [visible, setVisible] = useState(true);
-  const periods = useMemo(
-    () =>
-      buckets(report, scale).map((period) => ({
+  const turns = plant && scale === "shift";
+  const periods = useMemo(() => {
+    if (turns)
+      return weightedPlantShifts(report).map((period) => ({
         ...period,
         stats: summary(period.rows),
-      })),
-    [report, scale],
+      }));
+    return buckets(report, scale).map((period) => {
+      const stats = summary(period.rows);
+      return { ...period, stats, value: stats.mean };
+    });
+  }, [report, scale, turns]);
+  const days = useMemo(
+    () =>
+      turns
+        ? [
+            ...groupBy(
+              periods.map((_, i) => i),
+              (i) => periods[i].id.slice(0, 10),
+            ),
+          ]
+        : [],
+    [periods, turns],
   );
   const changes = useMemo(
     () => changesByPeriod(report, scale),
@@ -102,20 +123,37 @@ export function HistoryTrend({
     10,
     Math.ceil(
       periods.reduce(
-        (value, { stats }) =>
-          Math.max(value, (scale === "hour" ? stats.worst : stats.mean) ?? 0),
+        (max, { stats, value }) =>
+          Math.max(max, (scale === "hour" ? stats.worst : value) ?? 0),
         0,
       ) / 10,
     ) * 10,
   );
-  const x = (n: number) => 56 + (812 * n) / Math.max(1, periods.length - 1);
+  const chartWidth = turns ? Math.max(900, 88 + periods.length * 27) : 900;
+  const chartLeft = 56;
+  const chartRight = chartWidth - 32;
+  const slot = (chartRight - chartLeft) / Math.max(1, periods.length);
+  const x = (n: number) =>
+    turns
+      ? chartLeft + (n + 0.5) * slot
+      : chartLeft + (812 * n) / Math.max(1, periods.length - 1);
+  const scope = [
+    report.filters.position || "Todas las líneas",
+    report.filters.model,
+    report.filters.segment,
+    report.filters.productions.length
+      ? `${report.filters.productions.length} producciones seleccionadas`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const y = (n: number) => 198 - (170 * n) / max;
   let previous = false;
   const path = periods
-    .map(({ stats }, i) => {
-      const current = stats.mean !== null;
+    .map(({ value }, i) => {
+      const current = value !== null;
       const coordinate = current
-        ? `${previous ? "L" : "M"}${x(i)},${y(stats.mean!)}`
+        ? `${previous ? "L" : "M"}${x(i)},${y(value!)}`
         : "";
       previous = current;
       return coordinate;
@@ -130,195 +168,267 @@ export function HistoryTrend({
         aria-pressed={visible}
         onClick={() => setVisible(!visible)}
       >
-        Penalización media
+        {turns ? "Penalización ponderada" : "Penalización media"}
       </button>
-      <svg
-        viewBox="0 0 900 231"
-        role="img"
-        aria-label="Evolución de la penalización media oficial"
-        className="w-full"
-      >
-        {showShifts &&
-          scale === "hour" &&
-          periods.map((period, i) => {
-            const shift = bucket(period.id, "shift", report.bounds);
-            const first =
-              i === 0 ||
-              bucket(periods[i - 1].id, "shift", report.bounds).id !== shift.id;
-            return first ? (
-              <rect
-                key={period.id}
-                x={x(i)}
-                y="28"
-                width={Math.min(868 - x(i), x(i + shift.size) - x(i))}
-                height="170"
-                fill={
-                  shift.label === "Tarde"
-                    ? "#f5f8f6"
-                    : shift.label === "Noche"
-                      ? "#e8efeb"
-                      : "#f1f5f2"
-                }
-              >
-                <title>{shift.label}</title>
-              </rect>
-            ) : null;
-          })}
-        {[0, 0.25, 0.5, 0.75, 1].map((factor) => (
-          <g key={factor}>
-            <line
-              x1="56"
-              x2="868"
-              y1={y(max * factor)}
-              y2={y(max * factor)}
-              stroke="#d7e1da"
-            />
-            <text x="49" y={y(max * factor) + 4} textAnchor="end" fontSize="12">
-              {fmt(max * factor)}
-            </text>
-          </g>
-        ))}
-        {visible && (
-          <path d={path} fill="none" stroke="#176647" strokeWidth="2" />
-        )}
-        {periods.map((period, i) => {
-          const points =
-            scale === "hour"
-              ? period.stats.official.map((item) => ({
-                  key: item.row.result_id ?? item.row.production,
-                  value: item.row.total_penalty!,
-                  appearance: qualityClass(item.row.classification),
-                  names: productionLabels([item]).join(" / "),
-                  position: item.position,
-                }))
-              : period.stats.mean === null
-                ? []
-                : [
-                    {
-                      key: period.id,
-                      value: period.stats.mean,
-                      appearance: qualityClass(operationalClass(period.stats)),
-                      names: productionLabels(period.rows).join(" / "),
-                      position: "",
-                    },
-                  ];
-          const shift = bucket(period.id, "shift", report.bounds);
-          const end = localHour(clock(period.id) + period.size * hourMs);
-          const clipped =
-            clock(period.id) <
-              Math.max(clock(report.bounds.t0), clock(report.filters.start)) ||
-            clock(end) > clock(report.filters.end);
-          const partial = clipped || period.stats.pending > 0;
-          const handovers = changes.get(period.id) ?? [];
-          const when = `${spanish(period.id)}–${spanish(end)}${scale === "day" ? "" : ` · Turno ${shift.label}`}`;
-          const distribution = status
-            .map(([key, name]) => `${name} ${period.stats.distribution[key]}`)
-            .join(" · ");
-          const coverage = `Cobertura ${period.stats.official.length}/${period.stats.expected}${partial ? " · Cobertura parcial" : ""}`;
-          return (
-            <g key={period.id}>
-              {handovers.length > 0 && (
-                <line
-                  x1={x(i)}
-                  x2={x(i)}
-                  y1="28"
-                  y2="198"
-                  stroke="#ad7911"
-                  strokeDasharray="4 3"
-                >
-                  <title>
-                    {handovers
-                      .map((change) =>
-                        [
-                          spanish(change.at),
-                          physical(change.line, change.machine),
-                          change.zone,
-                          change.before_model,
-                          "→",
-                          change.after_model,
-                        ]
-                          .filter(Boolean)
-                          .join(" "),
-                      )
-                      .join(" / ")}
-                  </title>
-                </line>
-              )}
-              {visible && !points.length && (
-                <path
-                  d={`M${x(i) - 3},198h6`}
-                  stroke={partial ? "#687872" : "#a8b2ae"}
-                  strokeWidth="3"
-                >
-                  <title>
-                    {when} ·{" "}
-                    {period.stats.pending
-                      ? "Cierre parcial o pendiente"
-                      : "Sin datos acreditados"}{" "}
-                    · {coverage}
-                  </title>
-                </path>
-              )}
-              {visible &&
-                points.map((point, index) => {
-                  const spacing = Math.min(
-                    7,
-                    812 /
-                      Math.max(1, periods.length) /
-                      Math.max(1, points.length),
-                  );
-                  const offset = (index - (points.length - 1) / 2) * spacing;
-                  return (
-                    <circle
-                      key={point.key}
-                      cx={x(i) + offset}
-                      cy={y(point.value)}
-                      r={partial ? 4.5 : 3.5}
-                      fill={point.appearance?.color ?? "#687872"}
-                      stroke={partial ? "#31413b" : "white"}
-                      strokeWidth="1.2"
-                      strokeDasharray={partial ? "2 1" : undefined}
-                    >
-                      <title>
-                        {[
-                          when,
-                          point.position,
-                          point.names,
-                          `${fmt(point.value)} puntos`,
-                          point.appearance?.name ?? "Sin clasificación",
-                          distribution,
-                          coverage,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </title>
-                    </circle>
-                  );
-                })}
-              {(i % jump === 0 || i === periods.length - 1) && (
-                <text
+      {turns && (
+        <p className="text-sm text-[#52645e]">
+          {scope} · {periods.length} turnos
+        </p>
+      )}
+      <div className="overflow-x-auto">
+        <svg
+          viewBox={`0 0 ${chartWidth} ${turns ? 254 : 231}`}
+          role="img"
+          aria-label={
+            turns
+              ? "Evolución histórica de calidad ponderada por turno"
+              : "Evolución de la penalización media oficial"
+          }
+          className="w-full"
+          style={turns ? { minWidth: chartWidth } : undefined}
+        >
+          {turns &&
+            days.map(([day, indexes], i) => {
+              const left = chartLeft + indexes[0] * slot;
+              const width = indexes.length * slot;
+              return (
+                <g key={day}>
+                  <rect
+                    x={left}
+                    y="28"
+                    width={width}
+                    height="170"
+                    fill={i % 2 ? "#f5f8f6" : "white"}
+                  />
+                  {i > 0 && (
+                    <line
+                      x1={left}
+                      x2={left}
+                      y1="28"
+                      y2="198"
+                      stroke="#bccbc3"
+                      strokeDasharray="4 3"
+                    />
+                  )}
+                  <text
+                    x={left + width / 2}
+                    y="244"
+                    textAnchor="middle"
+                    fontSize="11"
+                    fontWeight="600"
+                  >
+                    {dates(day).slice(0, 5)}
+                  </text>
+                </g>
+              );
+            })}
+          {showShifts &&
+            scale === "hour" &&
+            periods.map((period, i) => {
+              const shift = bucket(period.id, "shift", report.bounds);
+              const first =
+                i === 0 ||
+                bucket(periods[i - 1].id, "shift", report.bounds).id !==
+                  shift.id;
+              return first ? (
+                <rect
+                  key={period.id}
                   x={x(i)}
-                  y="221"
-                  textAnchor={
-                    i === 0
-                      ? "start"
-                      : i === periods.length - 1
-                        ? "end"
-                        : "middle"
+                  y="28"
+                  width={Math.min(868 - x(i), x(i + shift.size) - x(i))}
+                  height="170"
+                  fill={
+                    shift.label === "Tarde"
+                      ? "#f5f8f6"
+                      : shift.label === "Noche"
+                        ? "#e8efeb"
+                        : "#f1f5f2"
                   }
-                  fontSize="11"
                 >
-                  {elapsed
-                    ? `${fmt(Math.max(0, clock(period.id) - clock(elapsed)) / hourMs)} h`
-                    : scale === "day"
-                      ? dates(period.id).slice(0, 5)
-                      : `${dates(period.id).slice(0, 5)} ${period.id.slice(11, 16)}`}
-                </text>
-              )}
+                  <title>{shift.label}</title>
+                </rect>
+              ) : null;
+            })}
+          {[0, 0.25, 0.5, 0.75, 1].map((factor) => (
+            <g key={factor}>
+              <line
+                x1="56"
+                x2={chartRight}
+                y1={y(max * factor)}
+                y2={y(max * factor)}
+                stroke="#d7e1da"
+              />
+              <text
+                x="49"
+                y={y(max * factor) + 4}
+                textAnchor="end"
+                fontSize="12"
+              >
+                {fmt(max * factor)}
+              </text>
             </g>
-          );
-        })}
-      </svg>
+          ))}
+          {visible && (
+            <path d={path} fill="none" stroke="#176647" strokeWidth="2" />
+          )}
+          {periods.map((period, i) => {
+            const points =
+              scale === "hour"
+                ? period.stats.official.map((item) => ({
+                    key: item.row.result_id ?? item.row.production,
+                    value: item.row.total_penalty!,
+                    appearance: qualityClass(item.row.classification),
+                    names: productionLabels([item]).join(" / "),
+                    position: item.position,
+                  }))
+                : period.value === null
+                  ? []
+                  : [
+                      {
+                        key: period.id,
+                        value: period.value,
+                        appearance: qualityClass(
+                          operationalClass(period.stats),
+                        ),
+                        names: productionLabels(period.rows).join(" / "),
+                        position: "",
+                      },
+                    ];
+            const shift = bucket(period.id, "shift", report.bounds);
+            const end = localHour(clock(period.id) + period.size * hourMs);
+            const clipped =
+              clock(period.id) <
+                Math.max(
+                  clock(report.bounds.t0),
+                  clock(report.filters.start),
+                ) || clock(end) > clock(report.filters.end);
+            const partial = clipped || period.stats.pending > 0;
+            const handovers = changes.get(period.id) ?? [];
+            const when = `${spanish(period.id)}–${spanish(end)}${scale === "day" ? "" : ` · Turno ${shift.label}`}`;
+            const distribution = status
+              .map(([key, name]) => `${name} ${period.stats.distribution[key]}`)
+              .join(" · ");
+            const coverage = `Cobertura ${period.stats.official.length}/${period.stats.expected}${partial ? " · Cobertura parcial" : ""}`;
+            return (
+              <g key={period.id}>
+                {handovers.length > 0 && (
+                  <line
+                    x1={x(i)}
+                    x2={x(i)}
+                    y1="28"
+                    y2="198"
+                    stroke="#ad7911"
+                    strokeDasharray="4 3"
+                  >
+                    <title>
+                      {handovers
+                        .map((change) =>
+                          [
+                            spanish(change.at),
+                            physical(change.line, change.machine),
+                            change.zone,
+                            change.before_model,
+                            "→",
+                            change.after_model,
+                          ]
+                            .filter(Boolean)
+                            .join(" "),
+                        )
+                        .join(" / ")}
+                    </title>
+                  </line>
+                )}
+                {visible && !points.length && (
+                  <path
+                    d={`M${x(i) - 3},198h6`}
+                    stroke={partial ? "#687872" : "#a8b2ae"}
+                    strokeWidth="3"
+                  >
+                    <title>
+                      {when} ·{" "}
+                      {period.stats.pending
+                        ? "Cierre parcial o pendiente"
+                        : "Sin datos acreditados"}{" "}
+                      · {coverage}
+                      {turns && ` · ${scope}`}
+                    </title>
+                  </path>
+                )}
+                {visible &&
+                  points.map((point, index) => {
+                    const spacing = Math.min(
+                      7,
+                      812 /
+                        Math.max(1, periods.length) /
+                        Math.max(1, points.length),
+                    );
+                    const offset = (index - (points.length - 1) / 2) * spacing;
+                    return (
+                      <circle
+                        key={point.key}
+                        cx={x(i) + offset}
+                        cy={y(point.value)}
+                        r={partial ? 4.5 : 3.5}
+                        fill={point.appearance?.color ?? "#687872"}
+                        stroke={partial ? "#31413b" : "white"}
+                        strokeWidth="1.2"
+                        strokeDasharray={partial ? "2 1" : undefined}
+                      >
+                        <title>
+                          {[
+                            when,
+                            turns ? scope : point.position,
+                            point.names,
+                            `${fmt(point.value)} puntos`,
+                            point.appearance?.name ?? "Sin clasificación",
+                            distribution,
+                            coverage,
+                            turns
+                              ? `${fmt(period.stats.duration)} h acreditadas`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </title>
+                      </circle>
+                    );
+                  })}
+                {turns ? (
+                  <text x={x(i)} y="221" textAnchor="middle" fontSize="11">
+                    {period.label === "Mañana"
+                      ? "M"
+                      : period.label === "Tarde"
+                        ? "T"
+                        : "N"}
+                    <title>{period.label}</title>
+                  </text>
+                ) : (
+                  (i % jump === 0 || i === periods.length - 1) && (
+                    <text
+                      x={x(i)}
+                      y="221"
+                      textAnchor={
+                        i === 0
+                          ? "start"
+                          : i === periods.length - 1
+                            ? "end"
+                            : "middle"
+                      }
+                      fontSize="11"
+                    >
+                      {elapsed
+                        ? `${fmt(Math.max(0, clock(period.id) - clock(elapsed)) / hourMs)} h`
+                        : scale === "day"
+                          ? dates(period.id).slice(0, 5)
+                          : `${dates(period.id).slice(0, 5)} ${period.id.slice(11, 16)}`}
+                    </text>
+                  )
+                )}
+              </g>
+            );
+          })}
+        </svg>
+      </div>
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-[#52645e]">
         {status.map(([id, name, color]) => (
           <span key={id} style={{ color }}>
@@ -329,51 +439,123 @@ export function HistoryTrend({
         <span>— Sin resultado acreditado</span>
         <span>┆ Relevo acreditado</span>
       </div>
-      {scale !== "hour" && (
+      {turns ? (
         <p className="text-xs text-[#52645e]">
-          Color por máxima gravedad acreditada del{" "}
-          {scale === "day" ? "día" : "turno"}. La altura representa la media de
-          penalización.
+          M: mañana · T: tarde · N: noche. Media ponderada por duración de los
+          cierres acreditados. Color por máxima gravedad del turno. Indicador
+          descriptivo.
         </p>
+      ) : (
+        scale !== "hour" && (
+          <p className="text-xs text-[#52645e]">
+            Color por máxima gravedad acreditada del{" "}
+            {scale === "day" ? "día" : "turno"}. La altura representa la media
+            de penalización.
+          </p>
+        )
       )}
     </div>
   );
 }
 
-export function Distribution({ rows }: { rows: Closure[] }) {
-  const stats = summary(rows);
+export function Distribution({ report }: { report: HistoryReport }) {
+  const productions = useMemo(
+    () => productionTurnDistribution(report),
+    [report],
+  );
+  const categories = [
+    ...status,
+    ["unaccredited", "Sin acreditar", "#687872"] as const,
+  ];
   return (
-    <section className={panel}>
-      <h3 className="font-semibold">
-        Distribución de clasificaciones oficiales
-      </h3>
-      <div className="flex h-6 overflow-hidden rounded bg-[#edf1ef]">
-        {status.map(([id, name, color]) => {
-          const count = stats.distribution[id];
-          return count ? (
-            <span
-              key={id}
-              title={`${name}: ${count}`}
-              style={{
-                backgroundColor: color,
-                width: `${(100 * count) / stats.official.length}%`,
-              }}
-              className="text-center text-sm font-semibold text-white"
-            >
-              {count}
-            </span>
-          ) : null;
-        })}
+    <section
+      className={panel}
+      aria-label="Distribución de calidad por producción"
+    >
+      <h3 className="font-semibold">Distribución de calidad por producción</h3>
+      <p className="text-sm text-[#52645e]">
+        Turnos del intervalo seleccionado, ordenados por índice de criticidad.
+      </p>
+      {!productions.length && (
+        <p className="text-sm">
+          Sin producciones en el intervalo seleccionado.
+        </p>
+      )}
+      <div className="grid gap-3">
+        {productions.map(
+          ({ id, position, model, shifts, total, unaccredited, partial }) => {
+            const counts = { ...shifts.counts, unaccredited };
+            return (
+              <section
+                key={id}
+                aria-label={`Producción ${shortProduction(id)} · ${position}`}
+                className="space-y-1"
+              >
+                <div className="flex flex-wrap justify-between gap-x-3 text-sm">
+                  <strong>
+                    {shortProduction(id)} · {position}
+                  </strong>
+                  <span>
+                    {model ? `${model} · ` : ""}
+                    {total} turnos · Índice {shifts.index}
+                  </span>
+                </div>
+                <div className="flex h-6 overflow-hidden rounded bg-[#edf1ef]">
+                  {categories
+                    .filter(([key]) => counts[key] > 0)
+                    .map(([key, name, color]) => {
+                      const count = counts[key];
+                      const incomplete =
+                        key === "unaccredited" ? 0 : partial[key];
+                      const label = `${name} · ${count} (${percent(count, total)})${incomplete ? ` · ${incomplete} parciales` : ""}`;
+                      return (
+                        <div
+                          key={key}
+                          title={label}
+                          className="relative grid place-items-center overflow-hidden text-xs font-semibold text-white"
+                          style={{
+                            backgroundColor: color,
+                            width: `${(100 * count) / total}%`,
+                          }}
+                        >
+                          {incomplete > 0 && (
+                            <span
+                              aria-hidden="true"
+                              className="absolute inset-y-0 right-0"
+                              style={{
+                                width: `${(100 * incomplete) / count}%`,
+                                backgroundImage:
+                                  "repeating-linear-gradient(135deg, transparent 0 4px, #ffffff60 4px 6px)",
+                              }}
+                            />
+                          )}
+                          <span className="relative">{count}</span>
+                        </div>
+                      );
+                    })}
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs">
+                  {categories.map(([key, name, color]) => (
+                    <span key={key} style={{ color }}>
+                      {name} {counts[key]} ({percent(counts[key], total)})
+                      {key !== "unaccredited" &&
+                        partial[key] > 0 &&
+                        ` · ${partial[key]} parciales`}
+                    </span>
+                  ))}
+                </div>
+              </section>
+            );
+          },
+        )}
       </div>
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {status.map(([id, name, color]) => (
-          <p key={id}>
-            <span style={{ color }}>●</span> {name}{" "}
-            <strong>{stats.distribution[id]}</strong> ·{" "}
-            {percent(stats.distribution[id], stats.official.length)}
-          </p>
-        ))}
-      </div>
+      {productions.length > 0 && (
+        <p className="text-xs text-[#52645e]">
+          Las rayas identifican turnos parcialmente cubiertos dentro de su
+          categoría. El gris indica que el turno carece de clasificación
+          acreditada.
+        </p>
+      )}
     </section>
   );
 }
@@ -749,10 +931,11 @@ export function Overview({
             {[...versions].map((value) => value.slice(0, 8)).join(", ")}
           </p>
         )}
+        <h3 className="font-semibold">Evolución histórica de calidad</h3>
         <GranularityControl value={scale} change={change} />
-        <HistoryTrend report={report} scale={scale} />
+        <HistoryTrend report={report} scale={scale} plant />
       </section>
-      <Distribution rows={report.rows} />
+      <Distribution report={report} />
       <section className={panel}>
         <h3 className="font-semibold">
           Ranking de líneas por penalización media

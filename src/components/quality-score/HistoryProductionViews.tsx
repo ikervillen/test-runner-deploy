@@ -10,6 +10,7 @@ import {
   productionCriticality,
   productionLabels,
   shortProduction,
+  status,
   fmt,
   groupBy,
   percent,
@@ -209,14 +210,31 @@ export function ProductionRanking({
                   "Duración / acreditada",
                   "Cobertura",
                   "Índice de criticidad",
-                  "Turnos B / O / M / C",
-                  "Penalización media",
-                  "Peor cierre",
-                  "Malos o críticos",
-                  "Contribuyentes",
                 ].map((title) => (
                   <th key={title}>{title}</th>
                 ))}
+                {status.map(([id, , color]) => (
+                  <th
+                    key={id}
+                    scope="col"
+                    aria-sort={sort === id ? "descending" : "none"}
+                  >
+                    <button
+                      type="button"
+                      className="underline underline-offset-2"
+                      style={{ color }}
+                      onClick={() => {
+                        setSort(id);
+                        setPage(0);
+                      }}
+                    >
+                      {sorts.find(([key]) => key === id)?.[1]}
+                    </button>
+                  </th>
+                ))}
+                <th scope="col">Penalización media</th>
+                <th scope="col">Peor cierre</th>
+                <th scope="col">Malos o críticos</th>
               </tr>
             </thead>
             <tbody>
@@ -257,16 +275,17 @@ export function ProductionRanking({
                       {percent(stats.official.length, stats.expected)}
                     </td>
                     <td>{stats.official.length ? shifts.index : "—"}</td>
-                    <td title="Turnos buenos, observados, malos y críticos">
-                      {shiftCounts(shifts.counts)}
-                    </td>
+                    {status.map(([key, , color]) => (
+                      <td key={key} className="font-semibold" style={{ color }}>
+                        {shifts.counts[key]}
+                      </td>
+                    ))}
                     <td>{fmt(stats.mean)}</td>
                     <td>{fmt(stats.worst)}</td>
                     <td>
                       {stats.problematic} ·{" "}
                       {percent(stats.problematic, stats.official.length)}
                     </td>
-                    <td>{contributors(stats)}</td>
                   </tr>
                 ))}
             </tbody>
@@ -492,7 +511,7 @@ export function ProductionHistory({
           }
         />
       </section>
-      <Distribution rows={report.rows} />
+      <Distribution report={report} />
       <section className={panel}>
         <h3 className="font-semibold">
           Turnos y cierres con mayor penalización

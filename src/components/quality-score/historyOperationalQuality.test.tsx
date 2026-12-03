@@ -4,16 +4,25 @@ import {
   render,
   screen,
   within,
+  waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { HistoryBounds, SimulationProduction } from "@/services/api";
+import {
+  api,
+  type HistoryBounds,
+  type SimulationProduction,
+} from "@/services/api";
 import { HistoryQualityMap } from "./HistoryQualityMap";
-import { HistoryTrend } from "./HistoryAnalysisViews";
+import { Distribution, HistoryTrend } from "./HistoryAnalysisViews";
+import { OfficialHistory } from "./OfficialHistory";
 import { HistoryShifts, ProductionRanking } from "./HistoryProductionViews";
 import {
   bubbleRadius,
   lineTurns,
   operationalClass,
+  historyHorizon,
+  productionTurnDistribution,
+  weightedPlantShifts,
   priorityTurns,
   productionCriticality,
   summary,
@@ -116,7 +125,11 @@ const meta: SimulationProduction = {
   state: "closed",
 };
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
+});
 
 it("uses the highest accredited severity even if a partial closure has a higher class", () => {
   const pending = closure(3, "critical", { state: "partial", value: 150 });
@@ -303,4 +316,197 @@ it("limits priorities to three per line and five for one line, ordering before m
   expect(
     screen.getByRole("region", { name: "Detalle del turno" }),
   ).toHaveTextContent("Crítico");
+});
+
+it.each([
+  ["7d", 21],
+  ["30d", 90],
+] as const)(
+  "aligns %s to completed industrial days and retains all %i turn slots",
+  (choice, count) => {
+    const range = historyHorizon(
+      { ...bounds, t0: "2026-10-01T10:20:00", until: "2026-12-10T12:00:00" },
+      choice,
+    )!;
+    expect(range.end).toBe("2026-12-10T06:00:00");
+    expect(range.start.slice(11)).toBe("06:00:00");
+    const data = report([], { filters: { ...report([]).filters, ...range } });
+    expect(weightedPlantShifts(data)).toHaveLength(count);
+    expect(
+      weightedPlantShifts(data).every((period) => period.value === null),
+    ).toBe(true);
+    const { container } = render(
+      <HistoryTrend plant report={data} scale="shift" />,
+    );
+    expect(
+      screen.getByText(`Todas las líneas · ${count} turnos`),
+    ).toBeInTheDocument();
+    expect(container.querySelectorAll("circle")).toHaveLength(0);
+    expect(container.querySelectorAll("circle + text")).toHaveLength(0);
+  },
+);
+
+it("clips aligned industrial horizons at T0 and at the last available close", () => {
+  expect(
+    historyHorizon(
+      { ...bounds, until: "2026-11-25T02:00:00", plant_today: "2026-11-25" },
+      "yesterday",
+    ),
+  ).toEqual({
+    start: "2026-11-24T10:00:00",
+    end: "2026-11-25T02:00:00",
+  });
+  expect(
+    historyHorizon({ ...bounds, until: "2026-11-25T02:00:00" }, "7d"),
+  ).toEqual({
+    start: "2026-11-24T10:00:00",
+    end: "2026-11-25T02:00:00",
+  });
+  expect(
+    historyHorizon({ ...bounds, until: "2026-11-25T22:00:00" }, "24h"),
+  ).toEqual({
+    start: "2026-11-24T22:00:00",
+    end: "2026-11-25T22:00:00",
+  });
+});
+
+it("weights certified handovers and positions exactly like Live without scoring a gap", () => {
+  const prior = closure(0, "critical", {
+    value: 120,
+    cutoff: "2026-11-25T06:20:00",
+  });
+  const upcoming = closure(0, "good", { id: next, value: 30 });
+  upcoming.row.start = "2026-11-25T06:20:00";
+  const other = closure(0, "observed", {
+    id: "different",
+    position: "AV31B",
+    value: 60,
+  });
+  const partial = closure(1, "critical", { state: "partial", value: 300 });
+  const last = closure(16, "good", { value: 0 });
+  const data = report([prior, upcoming, other, partial, last], {
+    filters: { ...report([]).filters, end: stamp(24) },
+  });
+  expect(weightedPlantShifts(data).map((item) => item.value)).toEqual([
+    60,
+    null,
+    0,
+  ]);
+  const { container } = render(
+    <HistoryTrend plant report={data} scale="shift" />,
+  );
+  expect(
+    [...container.querySelectorAll("circle")].map((node) =>
+      node.getAttribute("fill"),
+    ),
+  ).toEqual(["#a82824", "#157054"]);
+  expect(
+    container
+      .querySelector("path[stroke='#176647']")
+      ?.getAttribute("d")
+      ?.match(/M/g),
+  ).toHaveLength(2);
+  expect(container.textContent).toContain("Todas las líneas · Prod. 1649");
+  expect(container.textContent).toContain("60 puntos · Crítico");
+});
+
+it("shares the production shift counts and index with ranking and shows partial and uncertified shifts", () => {
+  const rows = [
+    closure(0, "good"),
+    closure(1, "critical"),
+    closure(2, "critical"),
+    closure(8, "bad", { state: "partial" }),
+    closure(1, "good", { id: next }),
+  ];
+  const data = report(rows, {
+    productions: [{ ...meta, ended: stamp(24), end: stamp(24) }],
+    filters: { ...report([]).filters, end: stamp(24) },
+  });
+  const result = productionTurnDistribution(data);
+  expect(result.map((item) => item.id)).toEqual([production, next]);
+  expect(result[0]).toMatchObject({
+    shifts: { counts: { critical: 1, good: 0 }, index: 3 },
+    total: 3,
+    partial: { critical: 1 },
+    unaccredited: 2,
+  });
+  expect(result[0].shifts).toEqual(
+    productionCriticality(
+      rows.filter((item) => item.row.production === production),
+      bounds,
+    ),
+  );
+  render(
+    <>
+      <Distribution report={data} />
+      <ProductionRanking
+        report={data}
+        openProduction={vi.fn()}
+        open={vi.fn()}
+      />
+    </>,
+  );
+  expect(screen.getByTitle(/Crítico · 1 .*parciales/)).toBeInTheDocument();
+  expect(screen.getByTitle(/Sin acreditar · 2/)).toBeInTheDocument();
+  const ranking = screen.getByRole("table", {
+    name: "Producciones de la selección",
+  });
+  expect(
+    within(ranking).queryByRole("columnheader", { name: "Contribuyentes" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(
+    within(ranking).getByRole("button", { name: "Turnos buenos" }),
+  );
+  expect(within(ranking).getAllByRole("row")[1]).toHaveTextContent("1651");
+  expect(
+    within(ranking).getByRole("columnheader", { name: "Turnos buenos" }),
+  ).toHaveAttribute("aria-sort", "descending");
+});
+
+it("keeps the active horizon during a query and internal navigation and marks manually edited dates as custom", async () => {
+  const full = {
+    ...bounds,
+    t0: "2026-10-01T10:20:00",
+    until: "2026-12-10T12:00:00",
+  };
+  vi.spyOn(api, "getHistoryBounds").mockResolvedValue(full);
+  vi.spyOn(api, "getSimulationProductions").mockResolvedValue({
+    publication: "pinned",
+    rows: [],
+    next_offset: null,
+  });
+  const settled = vi.fn();
+  const query = vi.spyOn(api, "getHistoryAnalysis").mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        settled.mockImplementation(() =>
+          resolve({
+            publication: "pinned",
+            hours: [],
+            changes: [],
+            next_before: null,
+          }),
+        );
+      }),
+  );
+  render(<OfficialHistory />);
+  const week = await screen.findByRole("button", { name: "7 días" });
+  const month = screen.getByRole("button", { name: "30 días" });
+  expect(week).toHaveAttribute("aria-pressed", "true");
+  fireEvent.click(month);
+  expect(month).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByLabelText("Hora de fin")).toHaveValue("06:00");
+  fireEvent.click(screen.getByRole("button", { name: "Consultar histórico" }));
+  expect(month).toBeDisabled();
+  expect(month).toHaveAttribute("aria-pressed", "true");
+  await waitFor(() => expect(query).toHaveBeenCalledTimes(1));
+  settled();
+  await waitFor(() => expect(month).toBeEnabled());
+  fireEvent.click(screen.getByRole("button", { name: "Por turnos" }));
+  expect(month).toHaveAttribute("aria-pressed", "true");
+  fireEvent.change(screen.getByLabelText("Fecha de fin"), {
+    target: { value: "2026-12-09" },
+  });
+  expect(screen.getByText("Intervalo personalizado")).toBeInTheDocument();
+  expect(month).toHaveAttribute("aria-pressed", "false");
 });
