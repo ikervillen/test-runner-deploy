@@ -9,6 +9,7 @@ import pyarrow.dataset as ds
 
 from app.domain.errors import ApplicationError
 from app.domain.shifts import SHIFT_HOURS, SHIFT_STARTS
+from app.infrastructure.query_work import query_checkpoint
 
 from .common import digest, live_epoch, read_json
 from .live_hours import AR_COVERAGE_PENDING
@@ -82,6 +83,7 @@ def analysis_page(settings, cache, after, before, hours, publication, *, reads, 
 
         def budget(*, rows=0, files=0, table=None):
             nonlocal decoded, candidates
+            query_checkpoint(table=table)
             decoded += rows
             candidates += files
             if (

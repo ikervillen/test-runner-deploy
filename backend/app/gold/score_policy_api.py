@@ -119,7 +119,7 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
         return {"event": event}
 
     @app.post("/api/live/configuration/simulate/{publication}/{result}")
-    async def compare(publication: str, result: str, payload: Changes):
+    async def compare(publication: str, result: str, payload: Changes, request: Request):
         key = ("score-simulation", publication, result, digest(payload.changes))
         if key not in delivery.inflight and not delivery.executor.can_prefetch:
             raise conflict(
@@ -132,7 +132,7 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
         )
 
     @app.post("/api/live/configuration/simulate")
-    async def compare_range(payload: SimulationRange):
+    async def compare_range(payload: SimulationRange, request: Request):
         payload.check_range()
         key = ("score-simulation-range", digest(payload.model_dump(mode="json")))
         busy = "Hay otra consulta de calidad en curso. Inténtalo en unos segundos."
@@ -151,7 +151,7 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
                 simulation_lock.release()
 
         return JSONResponse(
-            await delivery.run(key, compare_page, low_priority=True),
+            await delivery.run(key, compare_page, low_priority=True, request=request),
             headers={"Cache-Control": "no-store"},
         )
 

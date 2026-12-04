@@ -133,26 +133,29 @@ def create_gold_app(settings: Settings) -> FastAPI:
         return await asyncio.to_thread(service.quality, payload)
 
     @app.get("/api/live/scores", response_model=LiveScores)
-    async def read_live() -> LiveScores:
+    async def read_live(request: Request) -> LiveScores:
         panel = await delivery.run(
             ("panel",),
             lambda: live_scores(settings, live_cache, reads=live_reads),
             light=True,
             cached=lambda: live_scores(settings, live_cache, reads=live_reads, cached_only=True),
+            request=request,
         )
         delivery.offer(panel, load_detail)
         return panel
 
     @app.get("/api/live/scores/{publication}/{result}")
-    async def read_detail(publication: str, result: str) -> dict[str, Any]:
+    async def read_detail(publication: str, result: str, request: Request) -> dict[str, Any]:
         return await delivery.run(
             ("detail", publication, result),
             lambda: load_detail(publication, result),
             cached=lambda: load_detail(publication, result, cached_only=True),
+            request=request,
         )
 
     @app.get("/api/live/archive")
     async def live_archive(
+        request: Request,
         before: datetime | None = None,
         publication: str | None = None,
         shifts: Literal["6", "21"] = "6",
@@ -167,7 +170,7 @@ def create_gold_app(settings: Settings) -> FastAPI:
                 reads=live_reads,
                 shift_count=int(shifts),
             ),
-            low_priority=True,
+            request=request,
         )
 
     @app.get("/api/live/archive/analysis/bounds")
@@ -176,6 +179,7 @@ def create_gold_app(settings: Settings) -> FastAPI:
 
     @app.get("/api/live/archive/analysis")
     async def historical_analysis(
+        request: Request,
         after: datetime,
         before: datetime,
         hours: int = Query(default=24, ge=1, le=48),
@@ -195,18 +199,22 @@ def create_gold_app(settings: Settings) -> FastAPI:
                 production=production,
             ),
             low_priority=True,
+            request=request,
         )
 
     @app.get("/api/live/archive/{publication}/{result}")
-    async def live_archive_detail(publication: str, result: str) -> dict[str, Any]:
+    async def live_archive_detail(
+        publication: str, result: str, request: Request
+    ) -> dict[str, Any]:
         return await delivery.run(
             ("archive-detail", publication, result),
             lambda: archived_result(settings, publication, result, reads=live_reads),
+            request=request,
         )
 
     @app.get("/api/history/catalog", response_model=CatalogResponse)
     async def history_catalog() -> CatalogResponse:
-        return await app.state.score_query_executor.execute(history.catalog)
+        return await app.state.score_query_executor.execute(history.catalog, low_priority=True)
 
     @app.post("/api/history/customer-score/query", response_model=CustomerScoreResponse)
     async def history_score(
@@ -214,11 +222,15 @@ def create_gold_app(settings: Settings) -> FastAPI:
     ) -> CustomerScoreResponse:
         if payload.score_config_override is not None:
             require_role(request, settings.auth_manager_role)
-        return await app.state.score_query_executor.execute(lambda: history.score(payload))
+        return await app.state.score_query_executor.execute(
+            lambda: history.score(payload), low_priority=True
+        )
 
     @app.post("/api/history/customer-quality/query", response_model=CustomerQualityResponse)
     async def history_quality(payload: CustomerQualityRequest) -> CustomerQualityResponse:
-        return await app.state.score_query_executor.execute(lambda: history.quality(payload))
+        return await app.state.score_query_executor.execute(
+            lambda: history.quality(payload), low_priority=True
+        )
 
     @app.get("/api/gold/status")
     async def availability(request: Request) -> dict[str, Any]:

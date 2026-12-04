@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from contextlib import suppress
+from threading import Event
+from time import thread_time
 from typing import TypeVar
 
 from starlette import status
@@ -10,6 +12,7 @@ from starlette import status
 from app.api.errors import ApplicationError
 
 from .metrics import OperationalMetrics
+from .query_work import QueryWork, active_query
 
 T = TypeVar("T")
 
@@ -27,6 +30,7 @@ class ScoreQueryExecutor:
     ) -> None:
         self._max_concurrency = max_concurrency
         self._active = 0
+        self._analytical_active = False
         self._interactive = 0
         self._available = asyncio.Event()
         self._queue_timeout_seconds = queue_timeout_seconds
@@ -35,7 +39,11 @@ class ScoreQueryExecutor:
 
     @property
     def can_prefetch(self) -> bool:
-        return not self._interactive and self._active < self._max_concurrency - 1
+        return (
+            not self._interactive
+            and not self._analytical_active
+            and self._active < self._max_concurrency - 1
+        )
 
     async def _acquire(self, *, low_priority: bool) -> None:
         if not low_priority:
@@ -43,10 +51,14 @@ class ScoreQueryExecutor:
         try:
             async with asyncio.timeout(self._queue_timeout_seconds):
                 limit = max(1, self._max_concurrency - 1) if low_priority else self._max_concurrency
-                while self._active >= limit or (low_priority and self._interactive):
+                while self._active >= limit or (
+                    low_priority and (self._interactive or self._analytical_active)
+                ):
                     self._available.clear()
                     await self._available.wait()
                 self._active += 1
+                if low_priority:
+                    self._analytical_active = True
         finally:
             if not low_priority:
                 self._interactive -= 1
@@ -65,13 +77,25 @@ class ScoreQueryExecutor:
             ) from error
 
         self._metrics.score_query_started()
-        task = asyncio.create_task(asyncio.to_thread(operation))
+        stop = Event()
+
+        def run() -> T:
+            token = active_query.set(QueryWork(stop, low_priority, thread_time()))
+            try:
+                return operation()
+            finally:
+                active_query.reset(token)
+
+        task = asyncio.create_task(asyncio.to_thread(run))
         try:
             response = await asyncio.wait_for(
                 asyncio.shield(task), timeout=self._execution_timeout_seconds
             )
         except TimeoutError as error:
-            task.add_done_callback(self._release_after_timeout)
+            stop.set()
+            task.add_done_callback(
+                lambda completed: self._release_after_timeout(completed, low_priority)
+            )
             self._metrics.score_query_rejected("timeout")
             raise ApplicationError(
                 "SCORE_QUERY_TIMEOUT",
@@ -80,29 +104,34 @@ class ScoreQueryExecutor:
                 details={"timeout_seconds": self._execution_timeout_seconds},
             ) from error
         except asyncio.CancelledError:
+            stop.set()
             task.add_done_callback(
-                lambda completed: self._release_after_timeout(completed, "cancelled_completed")
+                lambda completed: self._release_after_timeout(
+                    completed, low_priority, "cancelled_completed"
+                )
             )
             self._metrics.score_query_rejected("cancelled")
             raise
         except Exception:
-            self._release()
+            self._release(low_priority)
             self._metrics.score_query_finished("error")
             raise
         else:
-            self._release()
+            self._release(low_priority)
             cache_hit = getattr(getattr(response, "meta", None), "cache_hit", None)
             self._metrics.score_query_finished("success", cache_hit=cache_hit)
             return response
 
     def _release_after_timeout(
-        self, task: asyncio.Task[object], outcome: str = "timeout_completed"
+        self, task: asyncio.Task[object], low_priority: bool, outcome: str = "timeout_completed"
     ) -> None:
         with suppress(asyncio.CancelledError, Exception):
             task.exception()
-        self._release()
+        self._release(low_priority)
         self._metrics.score_query_finished(outcome)
 
-    def _release(self) -> None:
+    def _release(self, low_priority: bool) -> None:
         self._active -= 1
+        if low_priority:
+            self._analytical_active = False
         self._available.set()

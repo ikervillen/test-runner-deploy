@@ -13,6 +13,7 @@ from structlog import get_logger
 from app.domain.errors import ApplicationError
 from app.domain.score_config import SEVERITIES
 from app.domain.score_math import _ScoreConfig, _status
+from app.infrastructure.query_work import query_checkpoint
 
 from .common import IntegrityError, digest, live_epoch
 from .live_archive import eligible_cutoff
@@ -186,6 +187,7 @@ def simulate_range(settings, request, *, reads=None, moment=None):
         nonlocal decoded, candidates
         decoded += rows
         candidates += files
+        query_checkpoint(table=table)
         elapsed = monotonic() - started
         exhausted = [
             dimension

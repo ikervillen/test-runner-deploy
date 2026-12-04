@@ -223,7 +223,11 @@ class LiveReadCache:
         snapshot = self.snapshots.get_or_compute(
             (root, publication, manifest_stat.st_mtime_ns, manifest_stat.st_size),
             lambda: Snapshot.open(
-                root, publication_id=publication, require_gold_contract=True, scoped=True
+                root,
+                publication_id=publication,
+                require_gold_contract=True,
+                scoped=True,
+                table_cache_size=8,
             ),
         )[0]
         if snapshot.publication_id != publication or (

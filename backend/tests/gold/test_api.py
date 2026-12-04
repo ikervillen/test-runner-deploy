@@ -957,8 +957,9 @@ def test_sse_stream_reports_only_effective_revisions_and_reuses_one_observer():
         second = {"live": "b", "archive": "x"}
         delivery._version = lambda: state.version
         state = SimpleNamespace(version=first)
+        changed = delivery.changed
         delivery.start_observer()
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(changed.wait(), 4)
         observer = delivery.observer
         one, two = delivery.events(), delivery.events()
         try:

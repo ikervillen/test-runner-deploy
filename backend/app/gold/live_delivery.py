@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from typing import TypeVar
 from zoneinfo import ZoneInfo
 
 from deltalake.exceptions import DeltaError
+from starlette.requests import Request
 from structlog import get_logger
 
 from app.domain.errors import ApplicationError
@@ -43,6 +45,7 @@ class LiveDelivery:
     def __init__(self, executor, settings, reads):
         self.executor, self.settings, self.reads = executor, settings, reads
         self.inflight: dict[tuple, asyncio.Task] = {}
+        self.waiters: Counter[asyncio.Task] = Counter()
         self.warm_task: asyncio.Task | None = None
         self.observer: asyncio.Task | None = None
         self.targets: list[tuple[str, str, str]] = []
@@ -58,6 +61,7 @@ class LiveDelivery:
         low_priority=False,
         light=False,
         cached: Callable[[], T | None] | None = None,
+        request: Request | None = None,
     ) -> T:
         task = self.inflight.get(key)
         if task is None:
@@ -81,12 +85,40 @@ class LiveDelivery:
             self.inflight[key] = task
 
             def done(completed):
-                self.inflight.pop(key, None)
+                if self.inflight.get(key) is completed:
+                    self.inflight.pop(key, None)
                 with suppress(asyncio.CancelledError, Exception):
                     completed.exception()
 
             task.add_done_callback(done)
-        return await asyncio.shield(task)
+        self.waiters[task] += 1
+        monitor = None
+        try:
+            if request is not None:
+
+                async def disconnect():
+                    while not await request.is_disconnected():
+                        await asyncio.sleep(0.1)
+
+                monitor = asyncio.create_task(disconnect())
+                completed_tasks, _ = await asyncio.wait(
+                    (task, monitor), return_when=asyncio.FIRST_COMPLETED
+                )
+                if monitor in completed_tasks and not task.done():
+                    raise ApplicationError(
+                        "SCORE_QUERY_CANCELLED", "Consulta cancelada.", status_code=499
+                    )
+            return await asyncio.shield(task)
+        finally:
+            if monitor is not None:
+                monitor.cancel()
+            self.waiters[task] -= 1
+            if not self.waiters[task]:
+                del self.waiters[task]
+                if not task.done():
+                    if self.inflight.get(key) is task:
+                        self.inflight.pop(key, None)
+                    task.cancel()
 
     def offer(self, panel: LiveScores, load):
         # A stable revision is attempted once while visible. Uncertified or
@@ -219,7 +251,9 @@ class LiveDelivery:
                 yield ": heartbeat\n\n"
 
     async def close(self):
-        tasks = [task for task in (self.observer, self.warm_task) if task is not None]
+        tasks = set(self.inflight.values()) | {
+            task for task in (self.observer, self.warm_task) if task is not None
+        }
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
