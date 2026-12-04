@@ -1,9 +1,12 @@
+import { qualityClass } from "./qualityClasses";
 import { useMemo, useState } from "react";
 import type { SimulationProduction } from "@/services/api";
 import { physical, positions, spanish } from "./simulationComparison";
 import {
   bucket,
   bubbleRadius,
+  recurrenceColor,
+  roundedAxis,
   changesByPeriod,
   lineTurns,
   priorityTurns,
@@ -85,23 +88,57 @@ function bubbleLabels(
     string,
     { text: string; x: number; y: number; half: number }
   >();
-  for (const bubble of bubbles) {
-    const half = bubble.label.length * 3;
-    const x = Math.min(895 - half, Math.max(35 + half, bubble.x));
-    const above = bubble.y - bubble.radius;
-    const below = bubble.y + bubble.radius;
-    const y = [above - 5, below + 12, above - 18].find(
-      (y) =>
-        y >= 12 &&
-        y <= 224 &&
-        [...labels.values()].every(
-          (item) =>
-            Math.abs(item.y - y) >= 12 ||
-            Math.abs(item.x - x) > item.half + half + 3,
-        ),
+  // Reserve screen cells for circles and labels. Placement stays bounded
+  // even when a large number of productions share the same coordinates.
+  const occupied = new Set<number>();
+  const cells = (
+    x: number,
+    y: number,
+    halfWidth: number,
+    halfHeight: number,
+  ) => {
+    const ids: number[] = [];
+    for (
+      let row = Math.floor((y - halfHeight) / 8);
+      row <= Math.floor((y + halfHeight) / 8);
+      row++
+    )
+      for (
+        let column = Math.floor((x - halfWidth) / 8);
+        column <= Math.floor((x + halfWidth) / 8);
+        column++
+      )
+        ids.push(row * 120 + column);
+    return ids;
+  };
+  for (const bubble of bubbles)
+    cells(bubble.x, bubble.y, bubble.radius + 1, bubble.radius + 1).forEach(
+      (id) => occupied.add(id),
     );
-    if (y !== undefined)
-      labels.set(bubble.id, { text: bubble.label, x, y, half });
+  for (const bubble of bubbles) {
+    const half = bubble.label.length * 3.2;
+    const offsets = [0, -half - 12, half + 12, -2 * half - 12, 2 * half + 12];
+    const heights = [
+      bubble.y - bubble.radius - 12,
+      bubble.y + bubble.radius + 21,
+      bubble.y - bubble.radius - 27,
+    ];
+    const candidates = heights.flatMap((y) =>
+      offsets.map((offset) => ({
+        x: Math.min(933 - half, Math.max(75 + half, bubble.x + offset)),
+        y,
+      })),
+    );
+    const spot = candidates.find(
+      ({ x, y }) =>
+        y >= 16 &&
+        y <= 260 &&
+        cells(x, y - 4, half, 6).every((id) => !occupied.has(id)),
+    );
+    if (spot) {
+      cells(spot.x, spot.y - 4, half, 6).forEach((id) => occupied.add(id));
+      labels.set(bubble.id, { text: bubble.label, ...spot, half });
+    }
   }
   return labels;
 }
@@ -153,19 +190,19 @@ export function ProductionRanking({
     return value(b) - value(a);
   });
   const plotted = ranked.filter((item) => item.stats.official.length > 0);
-  const xMax = plotted.reduce((n, item) => Math.max(n, item.stats.duration), 1);
-  const yMax = Math.max(
-    4,
-    Math.ceil(
-      plotted.reduce((n, item) => Math.max(n, item.shifts.index), 0) / 4,
-    ) * 4,
+  const xAxis = roundedAxis(
+    plotted.reduce((max, item) => Math.max(max, item.stats.duration), 0),
+  );
+  const yAxis = roundedAxis(
+    plotted.reduce((max, item) => Math.max(max, item.shifts.index), 0),
   );
   const bubbles = plotted.map((item) => ({
     ...item,
     label: `${shortProduction(item.id)} · ${[...new Set(item.rows.map((row) => row.position))].join(" / ")}`,
-    x: 70 + (770 * item.stats.duration) / xMax,
-    y: 207 - (174 * item.shifts.index) / yMax,
+    x: 90 + (785 * item.stats.duration) / xAxis.max,
+    y: 242 - (194 * item.shifts.index) / yAxis.max,
     radius: bubbleRadius(item.stats.problematic, item.stats.official.length),
+    appearance: qualityClass(recurrenceColor(item.shifts.counts))!,
   }));
   const labels = bubbleLabels(bubbles);
   const [page, setPage] = useState(0);
@@ -202,7 +239,8 @@ export function ProductionRanking({
             <thead>
               <tr>
                 {[
-                  "Producción / modelo",
+                  "Producción",
+                  "Modelo",
                   "Segmento",
                   "Línea",
                   "Inicio / fin",
@@ -250,9 +288,8 @@ export function ProductionRanking({
                       >
                         {shortProduction(id)}
                       </button>
-                      <br />
-                      {meta?.model ?? rows[0].row.model ?? "—"}
                     </th>
+                    <td>{meta?.model ?? rows[0].row.model ?? "—"}</td>
                     <td>{meta?.segment ?? "—"}</td>
                     <td>{rows[0].position}</td>
                     <td>
@@ -317,99 +354,134 @@ export function ProductionRanking({
         <h3 className="font-semibold">
           Criticidad acumulada por turnos y duración acreditada
         </h3>
-        <svg
-          viewBox="0 0 900 264"
-          role="group"
-          aria-label="Gráfico de burbujas de producciones"
-          className="w-full"
-        >
-          {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-            <g key={f}>
-              <line
-                x1="70"
-                x2="840"
-                y1={207 - 174 * f}
-                y2={207 - 174 * f}
-                stroke="#d7e1da"
-              />
-              <text x="60" y={211 - 174 * f} textAnchor="end" fontSize="12">
-                {fmt(yMax * f)}
-              </text>
-              <text x={70 + 770 * f} y="235" textAnchor="middle" fontSize="11">
-                {fmt(xMax * f)} h
-              </text>
-            </g>
-          ))}
-          <text
-            x="18"
-            y="120"
-            transform="rotate(-90 18 120)"
-            textAnchor="middle"
-            fontSize="12"
+        <div className="overflow-x-auto">
+          <svg
+            viewBox="0 0 950 304"
+            role="group"
+            aria-label="Gráfico de burbujas de producciones"
+            className="w-full min-w-[640px]"
           >
-            Índice de criticidad
-          </text>
-          <text x="455" y="254" textAnchor="middle" fontSize="12">
-            Duración acreditada
-          </text>
-          {[...bubbles]
-            .sort((a, b) => b.radius - a.radius)
-            .map(({ id, meta, rows, stats, shifts, label, x, y, radius }) => (
-              <g
-                key={id}
-                role="button"
-                tabIndex={0}
-                aria-label={`Abrir producción ${label}`}
-                className="cursor-pointer"
-                onClick={() => openProduction(id)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    openProduction(id);
-                  }
-                }}
+            {yAxis.ticks.map((value) => {
+              const y = 242 - (194 * value) / yAxis.max;
+              return (
+                <g key={value}>
+                  <line x1="67" x2="906" y1={y} y2={y} stroke="#d7e1da" />
+                  <text x="60" y={y + 4} textAnchor="end" fontSize="12">
+                    {fmt(value)}
+                  </text>
+                </g>
+              );
+            })}
+            {xAxis.ticks.map((value) => (
+              <text
+                key={value}
+                x={90 + (785 * value) / xAxis.max}
+                y="272"
+                textAnchor="middle"
+                fontSize="11"
               >
-                <circle
-                  cx={x}
-                  cy={y}
-                  r={radius}
-                  fill="#176647"
-                  fillOpacity=".42"
-                  stroke="#176647"
-                />
-                <title>
-                  {[
-                    label,
-                    `Modelo ${meta?.model ?? rows[0].row.model ?? "—"}`,
-                    `Segmento ${meta?.segment ?? "—"}`,
-                    `Duración acreditada ${fmt(stats.duration)} h`,
-                    `Cobertura ${stats.official.length}/${stats.expected} (${percent(stats.official.length, stats.expected)})`,
-                    `Turnos ${shiftCounts(shifts.counts)} (buenos/observados/malos/críticos)`,
-                    `Índice ${shifts.index}`,
-                    `Cierres malos o críticos: ${percent(stats.problematic, stats.official.length)}`,
-                    `Contribuyentes: ${contributors(stats)}`,
-                  ].join(" · ")}
-                </title>
-              </g>
+                {fmt(value)} h
+              </text>
             ))}
-          {[...labels].map(([id, label]) => (
             <text
-              pointerEvents="none"
-              key={id}
-              x={label.x}
-              y={label.y}
+              x="18"
+              y="120"
+              transform="rotate(-90 18 120)"
               textAnchor="middle"
-              fontSize="10"
-              aria-hidden="true"
+              fontSize="12"
             >
-              {label.text}
+              Índice de criticidad
             </text>
+            <text x="480" y="294" textAnchor="middle" fontSize="12">
+              Duración acreditada
+            </text>
+            {[...bubbles]
+              .sort((a, b) => b.radius - a.radius)
+              .map(
+                ({
+                  id,
+                  meta,
+                  rows,
+                  stats,
+                  shifts,
+                  label,
+                  x,
+                  y,
+                  radius,
+                  appearance,
+                }) => (
+                  <g
+                    key={id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Abrir producción ${label}`}
+                    className="cursor-pointer"
+                    onClick={() => openProduction(id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        openProduction(id);
+                      }
+                    }}
+                  >
+                    <circle
+                      cx={x}
+                      cy={y}
+                      r={radius}
+                      fill={appearance.color}
+                      fillOpacity=".55"
+                      stroke={appearance.color}
+                    />
+                    <title>
+                      {[
+                        label,
+                        `Modelo ${meta?.model ?? rows[0].row.model ?? "—"}`,
+                        `Segmento ${meta?.segment ?? "—"}`,
+                        `Duración acreditada ${fmt(stats.duration)} h`,
+                        `Cobertura ${stats.official.length}/${stats.expected} (${percent(stats.official.length, stats.expected)})`,
+                        `Turnos ${shiftCounts(shifts.counts)} (buenos/observados/malos/críticos)`,
+                        `Índice ${shifts.index}`,
+                        `Recurrencia descriptiva: ${appearance.name}`,
+                        `Cierres malos o críticos: ${percent(stats.problematic, stats.official.length)}`,
+                        `Contribuyentes: ${contributors(stats)}`,
+                      ].join(" · ")}
+                    </title>
+                  </g>
+                ),
+              )}
+            {[...labels].map(([id, label]) => (
+              <text
+                pointerEvents="none"
+                key={id}
+                x={label.x}
+                y={label.y}
+                textAnchor="middle"
+                fontSize="10"
+                aria-hidden="true"
+              >
+                {label.text}
+              </text>
+            ))}
+          </svg>
+        </div>
+        <div
+          className="flex flex-wrap gap-3 text-xs"
+          aria-label="Color de recurrencia descriptiva"
+        >
+          {status.map(([id, name, color]) => (
+            <span key={id} style={{ color }}>
+              ●{" "}
+              {id === "good"
+                ? "Verde si no alcanza ningún umbral"
+                : `≥3 turnos de clase ${name}`}
+            </span>
           ))}
-        </svg>
+        </div>
         <p className="text-xs text-[#52645e]">
           Más arriba, mayor criticidad acumulada (3 por turno crítico, 2 por
           malo y 1 por observado). Más a la derecha, mayor duración. Más área,
-          mayor proporción de cierres malos o críticos.
+          mayor proporción de cierres malos o críticos. El color indica
+          recurrencia descriptiva, con prioridad de Crítico, Malo y Observado.
         </p>
       </section>
       <Causes report={report} open={open} />
@@ -453,11 +525,28 @@ export function ProductionHistory({
           <a
             className="rounded bg-[#176647] px-3 py-1 text-white"
             href={configLink}
+            onClick={(event) => {
+              if (
+                event.ctrlKey ||
+                event.metaKey ||
+                event.altKey ||
+                event.shiftKey
+              )
+                return;
+              event.preventDefault();
+              const url = new URL(location.href);
+              url.searchParams.set("tab", "configuration");
+              url.searchParams.set("production", production);
+              history.pushState(null, "", url);
+              window.dispatchEvent(new PopStateEvent("popstate"));
+            }}
           >
             Simular esta producción
           </a>
         </div>
-        <h2 className="text-xl font-semibold">Producción {production}</h2>
+        <h2 className="text-xl font-semibold">
+          Producción {shortProduction(production)}
+        </h2>
         <p>
           {meta ? physical(meta.line, meta.machine) : report.rows[0]?.position}{" "}
           · {meta?.model ?? report.rows[0]?.row.model ?? "Modelo pendiente"} ·{" "}
@@ -573,7 +662,8 @@ export function HistoryShifts({
     .map(([, , position]) => position)
     .filter(
       (position) =>
-        !report.filters.position || position === report.filters.position,
+        !report.filters.positions.length ||
+        report.filters.positions.includes(position),
     );
   const indicators = groupBy(
     report.rows,
@@ -758,7 +848,7 @@ export function HistoryShifts({
               rows: detailRows,
               filters: {
                 ...report.filters,
-                position: selected.position,
+                positions: [selected.position],
                 start: detailRows[0].hour,
                 end: detailRows[detailRows.length - 1].end,
               },

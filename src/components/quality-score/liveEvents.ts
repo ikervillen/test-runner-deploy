@@ -6,7 +6,9 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
     if (revision === undefined || current?.live !== revision?.live)
       events.dispatchEvent(new Event("live"));
     if (revision === undefined || current?.archive !== revision?.archive)
-      events.dispatchEvent(new Event("archive"));
+      events.dispatchEvent(
+        new CustomEvent("archive", { detail: current?.archive }),
+      );
     if (
       revision === undefined ||
       current?.configuration !== revision?.configuration

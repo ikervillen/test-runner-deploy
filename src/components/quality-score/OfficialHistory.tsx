@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   ApiRequestError,
   type HistoryBounds,
-  type SimulationCatalog,
   type SimulationProduction,
 } from "@/services/api";
 import {
@@ -19,6 +18,9 @@ import {
 import {
   collectHistory,
   historyHorizon,
+  loadHistoryCatalog,
+  matches,
+  shortProduction,
   type HistoryHorizon,
   type Closure,
   type Filters,
@@ -29,11 +31,10 @@ import {
   clock,
   hourMs,
   localHour,
-  physical,
-  positionFilter,
   positions,
   spanish,
 } from "./simulationComparison";
+import { HistoryMultiSelect } from "./HistoryMultiSelect";
 import { subscribeLive } from "./liveEvents";
 
 const views = [
@@ -65,15 +66,15 @@ const message = (error: unknown) =>
     ? error.message
     : "Gold no pudo completar la consulta.";
 
-export function OfficialHistory() {
+export function OfficialHistory({ active = true }: { active?: boolean }) {
   const [view, setView] = useState(valueFromUrl);
   const [bounds, setBounds] = useState<HistoryBounds | null>(null);
   const [filters, setFilters] = useState<Filters>({
     start: "",
     end: "",
-    position: "",
+    positions: [],
     model: "",
-    segment: "",
+    segments: [],
     productions: [],
   });
   const [report, setReport] = useState<HistoryReport | null>(null);
@@ -88,10 +89,13 @@ export function OfficialHistory() {
   const [scale, setScale] = useState<Granularity>("shift");
   const [horizon, setHorizon] = useState<HistoryHorizon | "custom">("7d");
   const [search, setSearch] = useState("");
-  const [catalog, setCatalog] = useState<SimulationCatalog | null>(null);
-  const [known, setKnown] = useState<Map<string, SimulationProduction>>(
-    new Map(),
-  );
+  const [catalog, setCatalog] = useState<Awaited<
+    ReturnType<typeof loadHistoryCatalog>
+  > | null>(null);
+  const [listing, setListing] = useState<{
+    term: string;
+    limit: number;
+  } | null>(null);
   const [progress, setProgress] = useState("");
   const [busy, setBusy] = useState(false);
   const [finding, setFinding] = useState(false);
@@ -100,6 +104,9 @@ export function OfficialHistory() {
   const request = useRef<AbortController | null>(null);
   const discovery = useRef<AbortController | null>(null);
   const revision = useRef(0);
+  const archiveVersion = useRef<string>();
+  const catalogRevision = useRef(-1);
+  const boundsReady = useRef(false);
 
   const purge = useCallback(() => {
     request.current?.abort();
@@ -109,51 +116,76 @@ export function OfficialHistory() {
     setProduction(null);
     setCatalog(null);
     setDetail(null);
-    setKnown(new Map());
+    setListing(null);
+    catalogRevision.current = -1;
+    boundsReady.current = true;
     setFilters((current) => ({
       ...current,
       model: "",
-      segment: "",
+      segments: [],
       productions: [],
     }));
     setError("La autorización de Gold ya no está disponible.");
   }, []);
   useEffect(() => {
+    if (!active) return;
     const controller = new AbortController();
     const events = new EventTarget();
-    let first = true;
-    const updated = () => {
-      if (first) {
-        first = false;
-        return;
+    let seen = false;
+    let refreshing = false;
+    const refreshBounds = () => {
+      if (refreshing) return;
+      refreshing = true;
+      void api
+        .getHistoryBounds(controller.signal)
+        .then(
+          (result) => {
+            if (controller.signal.aborted) return;
+            const initial = !boundsReady.current;
+            boundsReady.current = true;
+            setBounds(result);
+            if (initial) {
+              const range = historyHorizon(result, "7d");
+              if (range) setFilters((current) => ({ ...current, ...range }));
+            }
+          },
+          (caught) => {
+            if (controller.signal.aborted) return;
+            if (denied(caught)) purge();
+            else if (!boundsReady.current) setError(message(caught));
+          },
+        )
+        .finally(() => {
+          refreshing = false;
+        });
+    };
+    const updated = (event: Event) => {
+      const current = (event as CustomEvent<string | undefined>).detail;
+      const changed = current
+        ? !!archiveVersion.current && current !== archiveVersion.current
+        : seen && !(event instanceof CustomEvent);
+      if (current) archiveVersion.current = current;
+      seen = true;
+      if (changed) {
+        revision.current++;
+        setStale(true);
+        refreshBounds();
       }
-      revision.current++;
-      setStale(true);
     };
     events.addEventListener("archive", updated);
     const stop = subscribeLive(events, () => {
       controller.abort();
       purge();
     });
-    void api.getHistoryBounds(controller.signal).then(
-      (result) => {
-        if (controller.signal.aborted) return;
-        setBounds(result);
-        const range = historyHorizon(result, "7d");
-        if (range) setFilters((current) => ({ ...current, ...range }));
-      },
-      (caught) => {
-        if (!controller.signal.aborted) {
-          if (denied(caught)) purge();
-          else setError(message(caught));
-        }
-      },
-    );
+    if (!boundsReady.current) refreshBounds();
     const restore = () => {
+      if (new URLSearchParams(location.search).get("tab") !== "history") return;
       setView(valueFromUrl());
       setProduction(null);
       setDetail(null);
     };
+    if (new URLSearchParams(location.search).get("tab") === "history")
+      setView(valueFromUrl());
     addEventListener("popstate", restore);
     return () => {
       controller.abort();
@@ -162,7 +194,7 @@ export function OfficialHistory() {
       stop();
       removeEventListener("popstate", restore);
     };
-  }, [purge]);
+  }, [active, purge]);
 
   function navigate(next: View) {
     if (next === view) return;
@@ -191,57 +223,44 @@ export function OfficialHistory() {
     setHorizon(choice);
   }
 
-  async function find(append = false) {
-    discovery.current?.abort();
+  async function find(show = false) {
+    if (!active || busy || discovery.current) return;
+    if (show) setListing({ term: search.trim().toLowerCase(), limit: 30 });
+    if (catalog && catalogRevision.current === revision.current) return;
     const controller = new AbortController();
+    const observed = revision.current;
     discovery.current = controller;
     setError("");
     setFinding(true);
     try {
-      const { line, machine } = positionFilter(filters.position);
-      const params = new URLSearchParams({
-        field: search.trim()
-          ? "production"
-          : filters.model
-            ? "model"
-            : filters.segment
-              ? "segment"
-              : "production",
-        text: search.trim() || filters.model || filters.segment,
-      });
-      if (line) params.set("line", line);
-      if (machine !== null) params.set("machine", String(machine));
-      if (append && catalog?.next_offset != null) {
-        params.set("publication", catalog.publication);
-        params.set("offset", String(catalog.next_offset));
+      const result = await loadHistoryCatalog(controller.signal);
+      if (!controller.signal.aborted) {
+        catalogRevision.current = observed;
+        setCatalog(result);
       }
-      let next = await api.getSimulationProductions(params, controller.signal);
-      if (!append && !next.rows.length && search.trim()) {
-        params.set("field", "model");
-        next = await api.getSimulationProductions(params, controller.signal);
-      }
-      if (controller.signal.aborted) return;
-      setKnown(
-        (previous) =>
-          new Map([
-            ...previous,
-            ...next.rows.map((row) => [row.production, row] as const),
-          ]),
-      );
-      setCatalog(
-        append && catalog
-          ? { ...next, rows: [...catalog.rows, ...next.rows] }
-          : next,
-      );
     } catch (caught) {
       if (!controller.signal.aborted) {
         if (denied(caught)) purge();
         else setError(message(caught));
       }
     } finally {
-      if (!controller.signal.aborted) setFinding(false);
+      if (discovery.current === controller) {
+        discovery.current = null;
+        setFinding(false);
+      }
     }
   }
+
+  const known = useMemo(
+    () =>
+      new Map(
+        (catalog?.productions ?? report?.productions ?? []).map((row) => [
+          row.production,
+          row,
+        ]),
+      ),
+    [catalog, report],
+  );
 
   function select(row: SimulationProduction) {
     const removing = filters.productions.includes(row.production);
@@ -271,16 +290,17 @@ export function OfficialHistory() {
   }
 
   async function queryHistory(id?: string) {
-    if (!bounds || request.current) return;
+    if (!active || !bounds || request.current || (!id && discovery.current))
+      return;
     let target = filters;
     if (id && report) {
       const meta = report.productions.find((item) => item.production === id);
       target = {
         ...report.filters,
         productions: [id],
-        position: "",
+        positions: [],
         model: "",
-        segment: "",
+        segments: [],
       };
       if (meta)
         target = {
@@ -318,7 +338,11 @@ export function OfficialHistory() {
         target,
         controller.signal,
         setProgress,
-        id && report ? report : undefined,
+        id && report
+          ? report
+          : catalogRevision.current === before
+            ? (catalog ?? undefined)
+            : undefined,
         id,
       );
       if (controller.signal.aborted) return;
@@ -327,13 +351,11 @@ export function OfficialHistory() {
         setReport(data);
         setProduction(null);
         setStale(before !== revision.current);
-        setKnown(
-          (previous) =>
-            new Map([
-              ...previous,
-              ...data.productions.map((row) => [row.production, row] as const),
-            ]),
-        );
+        setCatalog({
+          publication: data.publication,
+          productions: data.productions,
+        });
+        catalogRevision.current = before;
       }
     } catch (caught) {
       if (!controller.signal.aborted) {
@@ -348,29 +370,29 @@ export function OfficialHistory() {
   }
   const open: OpenClosure = (closure, component) =>
     setDetail({ closure, component });
-  const line = positionFilter(filters.position);
-  const related = [...known.values()].filter(
-    (row) =>
-      (!line.line ||
-        (row.line === line.line && row.machine === line.machine)) &&
-      (!filters.productions.length ||
-        filters.productions.includes(row.production)),
-  );
-  const models = [
-    ...new Set(
-      related
-        .filter((row) => !filters.segment || row.segment === filters.segment)
-        .flatMap((row) => (row.model ? [row.model] : [])),
-    ),
-  ].sort();
+  const catalogRows = [...known.values()];
   const segments = [
     ...new Set(
-      related
-        .filter((row) => !filters.model || row.model === filters.model)
-        .flatMap((row) => (row.segment ? [row.segment] : [])),
+      catalogRows.flatMap((row) => (row.segment ? [row.segment] : [])),
     ),
+  ]
+    .sort((a, b) => a.localeCompare(b, "es"))
+    .map((value) => ({ value, label: value.replace(/_+/g, " ") }));
+  const related = catalogRows.filter((row) =>
+    matches(row, { ...filters, model: "", productions: [] }, row),
+  );
+  const models = [
+    ...new Set(related.flatMap((row) => (row.model ? [row.model] : []))),
   ].sort();
-
+  const candidates = listing
+    ? related.filter(
+        (row) =>
+          matches(row, { ...filters, productions: [] }, row) &&
+          (!listing.term ||
+            row.production.toLowerCase().includes(listing.term) ||
+            row.model?.toLowerCase().includes(listing.term)),
+      )
+    : [];
   function time(which: "start" | "end", day: string, hour: string) {
     setHorizon("custom");
     patch({ [which]: day ? `${day}T${hour || "00:00"}:00` : "" });
@@ -452,19 +474,15 @@ export function OfficialHistory() {
                 </label>
               </div>
             ))}
-            <label>
-              Línea
-              <select
-                className={field}
-                value={filters.position}
-                onChange={(event) => patch({ position: event.target.value })}
-              >
-                <option value="">Todas</option>
-                {positions.map(([, , position]) => (
-                  <option key={position}>{position}</option>
-                ))}
-              </select>
-            </label>
+            <HistoryMultiSelect
+              name="Líneas"
+              options={positions.map(([, , position]) => ({
+                value: position,
+                label: position,
+              }))}
+              selection={filters.positions}
+              change={(positions) => patch({ positions })}
+            />
             <label>
               Modelo de botella
               <input
@@ -480,21 +498,14 @@ export function OfficialHistory() {
                 ))}
               </datalist>
             </label>
-            <label>
-              Segmento
-              <input
-                className={field}
-                list="history-segments"
-                value={filters.segment}
-                placeholder="Todos"
-                onChange={(event) => patch({ segment: event.target.value })}
-              />
-              <datalist id="history-segments">
-                {segments.map((segment) => (
-                  <option key={segment} value={segment} />
-                ))}
-              </datalist>
-            </label>
+            <HistoryMultiSelect
+              name="Segmentos"
+              options={segments}
+              selection={filters.segments}
+              loading={finding}
+              change={(segments) => patch({ segments })}
+              open={() => void find()}
+            />
             <label>
               Producciones
               <input
@@ -503,7 +514,7 @@ export function OfficialHistory() {
                 placeholder="Identificador o modelo"
                 onChange={(event) => {
                   setSearch(event.target.value);
-                  setCatalog(null);
+                  setListing(null);
                 }}
               />
             </label>
@@ -541,7 +552,7 @@ export function OfficialHistory() {
               type="button"
               className={outline}
               disabled={busy || finding}
-              onClick={() => void find()}
+              onClick={() => void find(true)}
             >
               Buscar en catálogo
             </button>
@@ -551,11 +562,11 @@ export function OfficialHistory() {
               Buscando producciones en Gold…
             </p>
           )}
-          {catalog && (
+          {listing && (
             <div className="space-y-2 border-t pt-2 text-sm">
-              {catalog.rows.length ? (
+              {candidates.length ? (
                 <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                  {catalog.rows.map((row) => (
+                  {candidates.slice(0, listing.limit).map((row) => (
                     <label key={row.production} className="flex gap-2">
                       <input
                         type="checkbox"
@@ -564,9 +575,8 @@ export function OfficialHistory() {
                         onChange={() => select(row)}
                       />
                       <span>
-                        {row.production} · {row.model ?? "Modelo pendiente"} ·{" "}
-                        {physical(row.line, row.machine)} ·{" "}
-                        {spanish(row.started)}
+                        {shortProduction(row.production)} ·{" "}
+                        {row.model ?? "Modelo pendiente"}
                       </span>
                     </label>
                   ))}
@@ -574,12 +584,14 @@ export function OfficialHistory() {
               ) : (
                 <p>Sin producciones para la búsqueda indicada.</p>
               )}
-              {catalog.next_offset !== null && (
+              {candidates.length > listing.limit && (
                 <button
                   type="button"
                   className={outline}
                   disabled={busy || finding}
-                  onClick={() => void find(true)}
+                  onClick={() =>
+                    setListing({ ...listing, limit: listing.limit + 30 })
+                  }
                 >
                   Ver más producciones
                 </button>
@@ -602,7 +614,8 @@ export function OfficialHistory() {
                     })
                   }
                 >
-                  {id} ×
+                  {shortProduction(id)} ·{" "}
+                  {known.get(id)?.model ?? "Modelo pendiente"} ×
                 </button>
               ))}
               <button
@@ -660,13 +673,14 @@ export function OfficialHistory() {
         <p className="text-sm text-[#52645e]">
           Consulta aplicada {spanish(report.filters.start)}–
           {spanish(report.filters.end)} ·{" "}
-          {report.filters.position || "Todas las líneas"}
+          {report.filters.positions.join(", ") || "Todas las líneas"}
           {report.filters.model && ` · ${report.filters.model}`}
-          {report.filters.segment && ` · ${report.filters.segment}`}. Medias
-          descriptivas de cierres oficiales.
+          {!!report.filters.segments.length &&
+            ` · ${report.filters.segments.join(", ")}`}
+          . Medias descriptivas de cierres oficiales.
         </p>
       )}
-      {detail && report && (
+      {active && detail && report && (
         <OfficialDetail
           selected={detail}
           publication={production?.report.publication ?? report.publication}

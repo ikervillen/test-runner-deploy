@@ -7,13 +7,7 @@ import {
   type SimulationChange,
   type SimulationProduction,
 } from "@/services/api";
-import {
-  clock,
-  hourMs,
-  localHour,
-  physical,
-  positionFilter,
-} from "./simulationComparison";
+import { clock, hourMs, localHour, physical } from "./simulationComparison";
 
 import { type QualityClass } from "./qualityClasses";
 export { qualityClasses as status } from "./qualityClasses";
@@ -22,9 +16,9 @@ export type Granularity = "hour" | "shift" | "day";
 export type Filters = {
   start: string;
   end: string;
-  position: string;
+  positions: string[];
   model: string;
-  segment: string;
+  segments: string[];
   productions: string[];
 };
 export type Closure = {
@@ -210,8 +204,7 @@ export function historyHorizon(bounds: HistoryBounds, choice: HistoryHorizon) {
   return end > start ? { start: localHour(start), end: localHour(end) } : null;
 }
 
-export function weightedPlantShifts(report: HistoryReport) {
-  const periods = buckets(report, "shift");
+export function weightedPeriods(periods: ReturnType<typeof buckets>) {
   const values = weightedShifts(
     periods.map((period) => ({
       start: period.id,
@@ -234,6 +227,19 @@ export function weightedPlantShifts(report: HistoryReport) {
     ...period,
     value: values[index].value,
   }));
+}
+
+export function roundedAxis(max: number) {
+  const ideal = Math.max(1, max / 4);
+  const magnitude = 10 ** Math.floor(Math.log10(ideal));
+  const step =
+    ([1, 2, 2.5, 5, 10].find((value) => value * magnitude >= ideal) ?? 10) *
+    magnitude;
+  const ticks = Array.from(
+    { length: Math.max(1, Math.ceil(max / step)) + 1 },
+    (_, index) => index * step,
+  );
+  return { max: ticks[ticks.length - 1], ticks };
 }
 
 export function operationalClass(
@@ -379,6 +385,15 @@ export function productionTurnDistribution(report: HistoryReport) {
     .sort((a, b) => b.shifts.index - a.shifts.index);
 }
 
+export function recurrenceColor(
+  counts: Record<QualityClass, number>,
+): QualityClass {
+  if (counts.critical >= 3) return "critical";
+  if (counts.bad >= 3) return "bad";
+  if (counts.observed >= 3) return "observed";
+  return "good";
+}
+
 export function bubbleRadius(problematic: number, complete: number) {
   const ratio = complete ? problematic / complete : 0;
   return Math.sqrt(5 ** 2 + ratio * (20 ** 2 - 5 ** 2));
@@ -450,7 +465,12 @@ export function productionLabels(rows: Closure[]) {
 }
 
 export function changesByPeriod(report: HistoryReport, scale: Granularity) {
-  const { position, productions, model, segment } = report.filters;
+  const {
+    positions,
+    productions,
+    model,
+    segments: selectedSegments,
+  } = report.filters;
   const selected = new Set(productions);
   const segments = new Map(
     report.productions.map((item) => [item.production, item.segment]),
@@ -467,19 +487,19 @@ export function changesByPeriod(report: HistoryReport, scale: Granularity) {
       return (
         at >= first &&
         at < last &&
-        (!position || physical(change.line, change.machine) === position) &&
+        (!positions.length ||
+          positions.includes(physical(change.line, change.machine))) &&
         (!selected.size ||
           relevantProduction.some((id) => id !== null && selected.has(id))) &&
         (!model ||
           [change.before_model, change.after_model].some(
             (value) => value?.toLowerCase() === model.trim().toLowerCase(),
           )) &&
-        (!segment ||
-          relevantProduction.some(
-            (id) =>
-              id !== null &&
-              segments.get(id)?.toLowerCase() === segment.trim().toLowerCase(),
-          ))
+        (!selectedSegments.length ||
+          relevantProduction.some((id) => {
+            const segment = id && segments.get(id);
+            return !!segment && selectedSegments.includes(segment);
+          }))
       );
     }),
     (change) => bucket(change.at, scale, report.bounds).id,
@@ -491,19 +511,35 @@ export function matches(
   filters: Filters,
   production?: SimulationProduction,
 ) {
-  const place = positionFilter(filters.position);
   return (
-    (!place.line ||
-      (row.line === place.line && row.machine === place.machine)) &&
+    (!filters.positions.length ||
+      filters.positions.includes(physical(row.line, row.machine))) &&
     (!filters.productions.length ||
       filters.productions.includes(row.production)) &&
     (!filters.model ||
       (row.model ?? production?.model ?? "").toLowerCase() ===
         filters.model.trim().toLowerCase()) &&
-    (!filters.segment ||
-      production?.segment?.toLowerCase() ===
-        filters.segment.trim().toLowerCase())
+    (!filters.segments.length ||
+      (!!production?.segment && filters.segments.includes(production.segment)))
   );
+}
+
+export async function loadHistoryCatalog(signal: AbortSignal) {
+  const productions: SimulationProduction[] = [];
+  let publication = "";
+  let offset: number | null = 0;
+  do {
+    const params = new URLSearchParams({ offset: String(offset) });
+    if (publication) params.set("publication", publication);
+    const page = await api.getSimulationProductions(params, signal);
+    signal.throwIfAborted();
+    if (publication && page.publication !== publication)
+      throw new Error("Gold cambió la publicación del catálogo.");
+    publication = page.publication;
+    productions.push(...page.rows);
+    offset = page.next_offset;
+  } while (offset !== null);
+  return { publication, productions };
 }
 
 export async function collectHistory(
@@ -514,22 +550,8 @@ export async function collectHistory(
   existing?: { publication: string; productions: SimulationProduction[] },
   exactProduction?: string,
 ): Promise<HistoryReport> {
-  const productions = existing?.productions ?? [];
-  let publication = existing?.publication ?? "";
-  if (!existing) {
-    let offset: number | null = 0;
-    do {
-      const params = new URLSearchParams({ offset: String(offset) });
-      if (publication) params.set("publication", publication);
-      const page = await api.getSimulationProductions(params, signal);
-      signal.throwIfAborted();
-      if (publication && page.publication !== publication)
-        throw new Error("Gold cambió la publicación del catálogo.");
-      publication = page.publication;
-      productions.push(...page.rows);
-      offset = page.next_offset;
-    } while (offset !== null);
-  }
+  const { publication, productions } =
+    existing ?? (await loadHistoryCatalog(signal));
   const catalog = new Map(productions.map((row) => [row.production, row]));
   const rows: Closure[] = [];
   const changes = new Map<string, SimulationChange>();
@@ -543,7 +565,10 @@ export async function collectHistory(
       hours: String(hours),
       publication,
     });
-    if (exactProduction) params.set("production", exactProduction);
+    const single =
+      exactProduction ??
+      (filters.productions.length === 1 ? filters.productions[0] : null);
+    if (single) params.set("production", single);
     let page;
     try {
       page = await api.getHistoryAnalysis(params, signal);

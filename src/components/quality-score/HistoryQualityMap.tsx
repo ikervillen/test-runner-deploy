@@ -5,6 +5,7 @@ import {
   closed,
   fmt,
   groupBy,
+  matches,
   operationalClass,
   productionLabels,
   summary,
@@ -65,17 +66,8 @@ export function HistoryQualityMap({
   );
   const changes = useMemo(() => changesByPeriod(report, "shift"), [report]);
   const manufacturing = useMemo(() => {
-    const { productions, model, segment } = report.filters;
-    const ids = new Set(productions);
-    const matches = (actual: string | null, wanted: string) =>
-      !wanted || actual?.toLowerCase() === wanted.trim().toLowerCase();
     return groupBy(
-      report.productions.filter(
-        (item) =>
-          (!ids.size || ids.has(item.production)) &&
-          matches(item.model, model) &&
-          matches(item.segment, segment),
-      ),
+      report.productions.filter((item) => matches(item, report.filters, item)),
       (item) => physical(item.line, item.machine),
     );
   }, [report]);
@@ -88,7 +80,8 @@ export function HistoryQualityMap({
     .filter(
       (line) =>
         (!initialLine || line === initialLine) &&
-        (!report.filters.position || line === report.filters.position),
+        (!report.filters.positions.length ||
+          report.filters.positions.includes(line)),
     );
   const size = 9;
   const index = Math.min(
