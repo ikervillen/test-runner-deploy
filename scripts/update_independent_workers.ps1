@@ -612,9 +612,12 @@ if ($LiveFlowOnly) {
         Invoke-Docker compose -p $project -f $activeFile stop --timeout ([int]$site.drain_seconds) gold-live
         $goldMount = @($compose.services.'gold-live'.volumes | Where-Object source -ceq 'live-gold')
         if ($goldMount.Count -ne 1) { throw 'El montaje Gold no está acreditado.' }
-        $preflight = 'from pathlib import Path; import json, sys; root = Path(sys.argv[1]) / ''published'' / ''operations''; assert all(json.loads(p.read_text())[''state''] == ''ACKNOWLEDGED'' for p in root.glob(''*.json'')), ''Gold still has an unfinished publication'''
-        Invoke-Docker compose -p $project -f $candidate run --rm --no-deps --pull never `
-            --entrypoint python gold-live -B -c $preflight $goldMount[0].target
+        $pendingGold = (Invoke-Docker compose -p $project -f $candidate run --rm --no-deps --pull never `
+            --entrypoint python gold-live -B -m deployment.gold_cutover $goldMount[0].target) -join ''
+        if ($pendingGold -and $pendingGold -cnotmatch '^[a-f0-9]{64}$') {
+            throw 'El preflight Gold no devolvio una operacion reconocida.'
+        }
+        if ($pendingGold) { Write-Output "Gold reanudara la publicacion pendiente $pendingGold." }
         if ($IncludeIngestion) {
             $ingestionUpdated = $true
             Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
@@ -645,6 +648,24 @@ if ($LiveFlowOnly) {
         }
         $activeFrontend = Get-Worker 'frontend'
         if ($activeFrontend.Image -cne $frontendId) { throw 'La imagen frontend activa difiere.' }
+        if ($pendingGold) {
+            $activeGold = Get-Worker 'gold-live'
+            $journal = "$($goldMount[0].target)/published/operations/$pendingGold.json"
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(600)
+            do {
+                $status = (Invoke-Docker exec $activeGold.Id python -B -c `
+                    'from pathlib import Path; import json, sys; print(json.loads(Path(sys.argv[1]).read_bytes())[sys.argv[2]])' $journal state) -join ''
+                if ($status -ceq 'ACKNOWLEDGED') { break }
+                if ($status -cnotin @('PREPARED', 'VERIFIED')) {
+                    throw "Estado inesperado de Gold para $pendingGold (estado $status)."
+                }
+                Start-Sleep -Seconds 10
+            } while ([DateTimeOffset]::UtcNow -lt $deadline)
+            if ($status -cne 'ACKNOWLEDGED') {
+                throw "Gold no confirmo la publicacion pendiente $pendingGold (estado $status)."
+            }
+            Write-Output "Gold confirmo la publicacion recuperada $pendingGold."
+        }
         Write-Output "Aplicación disponible en el puerto publicado: $($ports[0]) | $($t0[0]) | rollback: $activeFile"
     } catch {
         if ($writerCutover) {
