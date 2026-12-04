@@ -1,13 +1,23 @@
+import { qualityClass } from "./qualityClasses";
 import { useMemo, useState } from "react";
 import type { SimulationProduction } from "@/services/api";
 import { physical, positions, spanish } from "./simulationComparison";
 import {
   bucket,
+  bubbleRadius,
+  recurrenceColor,
+  roundedAxis,
+  changesByPeriod,
+  lineTurns,
+  priorityTurns,
+  productionCriticality,
+  productionLabels,
+  shortProduction,
+  status,
   fmt,
   groupBy,
   percent,
   summary,
-  type Closure,
   type Granularity,
   type HistoryReport,
 } from "./historyAnalysis";
@@ -25,10 +35,10 @@ const table =
   "w-full whitespace-nowrap text-left text-sm tabular-nums [&_td]:p-2 [&_th]:p-2 [&_tbody_tr]:border-t";
 const badge = "rounded border border-[#afc3b9] px-3 py-1 text-sm";
 
-function contributors(rows: Closure[]) {
+function contributors(stats: ReturnType<typeof summary>) {
   return (
-    summary(rows)
-      .contributions.filter((item) => item.sum > 0)
+    stats.contributions
+      .filter((item) => item.sum > 0)
       .sort((a, b) => b.sum - a.sum)
       .slice(0, 3)
       .map((item) => item.title)
@@ -43,6 +53,11 @@ const stage = (record?: SimulationProduction) =>
       : "Estado pendiente";
 
 const sorts = [
+  ["criticality", "Índice de criticidad"],
+  ["critical", "Turnos críticos"],
+  ["bad", "Turnos malos"],
+  ["observed", "Turnos observados"],
+  ["good", "Turnos buenos"],
   ["mean", "Penalización media"],
   ["worst", "Peor cierre"],
   ["duration", "Horas acreditadas"],
@@ -51,6 +66,82 @@ const sorts = [
   ["count", "Cierres acreditados"],
 ] as const;
 type Sort = (typeof sorts)[number][0];
+
+const shiftCounts = ({
+  good,
+  observed,
+  bad,
+  critical,
+}: ReturnType<typeof productionCriticality>["counts"]) =>
+  [good, observed, bad, critical].join(" / ");
+
+function bubbleLabels(
+  bubbles: {
+    id: string;
+    label: string;
+    x: number;
+    y: number;
+    radius: number;
+  }[],
+) {
+  const labels = new Map<
+    string,
+    { text: string; x: number; y: number; half: number }
+  >();
+  // Reserve screen cells for circles and labels. Placement stays bounded
+  // even when a large number of productions share the same coordinates.
+  const occupied = new Set<number>();
+  const cells = (
+    x: number,
+    y: number,
+    halfWidth: number,
+    halfHeight: number,
+  ) => {
+    const ids: number[] = [];
+    for (
+      let row = Math.floor((y - halfHeight) / 8);
+      row <= Math.floor((y + halfHeight) / 8);
+      row++
+    )
+      for (
+        let column = Math.floor((x - halfWidth) / 8);
+        column <= Math.floor((x + halfWidth) / 8);
+        column++
+      )
+        ids.push(row * 120 + column);
+    return ids;
+  };
+  for (const bubble of bubbles)
+    cells(bubble.x, bubble.y, bubble.radius + 1, bubble.radius + 1).forEach(
+      (id) => occupied.add(id),
+    );
+  for (const bubble of bubbles) {
+    const half = bubble.label.length * 3.2;
+    const offsets = [0, -half - 12, half + 12, -2 * half - 12, 2 * half + 12];
+    const heights = [
+      bubble.y - bubble.radius - 12,
+      bubble.y + bubble.radius + 21,
+      bubble.y - bubble.radius - 27,
+    ];
+    const candidates = heights.flatMap((y) =>
+      offsets.map((offset) => ({
+        x: Math.min(933 - half, Math.max(75 + half, bubble.x + offset)),
+        y,
+      })),
+    );
+    const spot = candidates.find(
+      ({ x, y }) =>
+        y >= 16 &&
+        y <= 260 &&
+        cells(x, y - 4, half, 6).every((id) => !occupied.has(id)),
+    );
+    if (spot) {
+      cells(spot.x, spot.y - 4, half, 6).forEach((id) => occupied.add(id));
+      labels.set(bubble.id, { text: bubble.label, ...spot, half });
+    }
+  }
+  return labels;
+}
 
 export function ProductionRanking({
   report,
@@ -61,7 +152,7 @@ export function ProductionRanking({
   openProduction: (id: string) => void;
   open: OpenClosure;
 }) {
-  const [sort, setSort] = useState<Sort>("mean");
+  const [sort, setSort] = useState<Sort>("criticality");
   const metadata = useMemo(
     () => new Map(report.productions.map((row) => [row.production, row])),
     [report],
@@ -77,22 +168,43 @@ export function ProductionRanking({
         id,
         meta: metadata.get(id),
         stats: summary(rows),
+        shifts: productionCriticality(rows, report.bounds),
         rows,
       })),
     [report, metadata],
   );
   const ranked = [...rank].sort((a, b) => {
     const value = (item: typeof a) =>
-      sort === "coverage"
-        ? item.stats.official.length / item.stats.expected
-        : sort === "count"
-          ? item.stats.official.length
-          : (item.stats[sort] ?? -Infinity);
+      sort === "criticality"
+        ? item.shifts.index
+        : sort === "critical" ||
+            sort === "bad" ||
+            sort === "observed" ||
+            sort === "good"
+          ? item.shifts.counts[sort]
+          : sort === "coverage"
+            ? item.stats.official.length / item.stats.expected
+            : sort === "count"
+              ? item.stats.official.length
+              : (item.stats[sort] ?? -Infinity);
     return value(b) - value(a);
   });
-  const plotted = ranked.filter((item) => item.stats.mean !== null);
-  const xMax = plotted.reduce((n, item) => Math.max(n, item.stats.duration), 1);
-  const yMax = plotted.reduce((n, item) => Math.max(n, item.stats.mean!), 1);
+  const plotted = ranked.filter((item) => item.stats.official.length > 0);
+  const xAxis = roundedAxis(
+    plotted.reduce((max, item) => Math.max(max, item.stats.duration), 0),
+  );
+  const yAxis = roundedAxis(
+    plotted.reduce((max, item) => Math.max(max, item.shifts.index), 0),
+  );
+  const bubbles = plotted.map((item) => ({
+    ...item,
+    label: `${shortProduction(item.id)} · ${[...new Set(item.rows.map((row) => row.position))].join(" / ")}`,
+    x: 90 + (785 * item.stats.duration) / xAxis.max,
+    y: 242 - (194 * item.shifts.index) / yAxis.max,
+    radius: bubbleRadius(item.stats.problematic, item.stats.official.length),
+    appearance: qualityClass(recurrenceColor(item.shifts.counts))!,
+  }));
+  const labels = bubbleLabels(bubbles);
   const [page, setPage] = useState(0);
   const step = 25,
     shown = Math.min(page, Math.max(0, Math.ceil(ranked.length / step) - 1));
@@ -127,26 +239,46 @@ export function ProductionRanking({
             <thead>
               <tr>
                 {[
-                  "Producción / modelo",
+                  "Producción",
+                  "Modelo",
                   "Segmento",
                   "Línea",
                   "Inicio / fin",
                   "Estado",
                   "Duración / acreditada",
                   "Cobertura",
-                  "Media",
-                  "Peor cierre",
-                  "Malos o críticos",
-                  "Contribuyentes",
+                  "Índice de criticidad",
                 ].map((title) => (
                   <th key={title}>{title}</th>
                 ))}
+                {status.map(([id, , color]) => (
+                  <th
+                    key={id}
+                    scope="col"
+                    aria-sort={sort === id ? "descending" : "none"}
+                  >
+                    <button
+                      type="button"
+                      className="underline underline-offset-2"
+                      style={{ color }}
+                      onClick={() => {
+                        setSort(id);
+                        setPage(0);
+                      }}
+                    >
+                      {sorts.find(([key]) => key === id)?.[1]}
+                    </button>
+                  </th>
+                ))}
+                <th scope="col">Penalización media</th>
+                <th scope="col">Peor cierre</th>
+                <th scope="col">Malos o críticos</th>
               </tr>
             </thead>
             <tbody>
               {ranked
                 .slice(shown * step, (shown + 1) * step)
-                .map(({ id, meta, stats, rows }) => (
+                .map(({ id, meta, stats, shifts, rows }) => (
                   <tr key={id}>
                     <th scope="row">
                       <button
@@ -154,11 +286,10 @@ export function ProductionRanking({
                         className="underline"
                         onClick={() => openProduction(id)}
                       >
-                        {id}
+                        {shortProduction(id)}
                       </button>
-                      <br />
-                      {meta?.model ?? rows[0].row.model ?? "—"}
                     </th>
+                    <td>{meta?.model ?? rows[0].row.model ?? "—"}</td>
                     <td>{meta?.segment ?? "—"}</td>
                     <td>{rows[0].position}</td>
                     <td>
@@ -180,13 +311,18 @@ export function ProductionRanking({
                       {stats.official.length}/{stats.expected} ·{" "}
                       {percent(stats.official.length, stats.expected)}
                     </td>
+                    <td>{stats.official.length ? shifts.index : "—"}</td>
+                    {status.map(([key, , color]) => (
+                      <td key={key} className="font-semibold" style={{ color }}>
+                        {shifts.counts[key]}
+                      </td>
+                    ))}
                     <td>{fmt(stats.mean)}</td>
                     <td>{fmt(stats.worst)}</td>
                     <td>
                       {stats.problematic} ·{" "}
                       {percent(stats.problematic, stats.official.length)}
                     </td>
-                    <td>{contributors(rows)}</td>
                   </tr>
                 ))}
             </tbody>
@@ -216,74 +352,136 @@ export function ProductionRanking({
           </div>
         )}
         <h3 className="font-semibold">
-          Penalización media y duración acreditada
+          Criticidad acumulada por turnos y duración acreditada
         </h3>
-        <svg
-          viewBox="0 0 900 252"
-          role="img"
-          aria-label="Gráfico de burbujas de producciones"
-          className="w-full"
-        >
-          {[0, 0.25, 0.5, 0.75, 1].map((f) => (
-            <g key={f}>
-              <line
-                x1="58"
-                x2="866"
-                y1={208 - 180 * f}
-                y2={208 - 180 * f}
-                stroke="#d7e1da"
-              />
-              <text x="52" y={212 - 180 * f} textAnchor="end" fontSize="12">
-                {fmt(yMax * f)}
-              </text>
-              <text x={58 + 808 * f} y="229" textAnchor="middle" fontSize="11">
-                {fmt(xMax * f)} h
-              </text>
-            </g>
-          ))}
-          {plotted.map(({ id, rows, stats }) => {
-            const label = `${id} · ${rows[0].position}`;
-            const x = 58 + (808 * stats.duration) / xMax;
-            const y = 208 - (180 * stats.mean!) / yMax;
-            return (
-              <g
-                key={id}
-                role="button"
-                tabIndex={0}
-                aria-label={`Abrir producción ${label}`}
-                className="cursor-pointer"
-                onClick={() => openProduction(id)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    openProduction(id);
-                  }
-                }}
+        <div className="overflow-x-auto">
+          <svg
+            viewBox="0 0 950 304"
+            role="group"
+            aria-label="Gráfico de burbujas de producciones"
+            className="w-full min-w-[640px]"
+          >
+            {yAxis.ticks.map((value) => {
+              const y = 242 - (194 * value) / yAxis.max;
+              return (
+                <g key={value}>
+                  <line x1="67" x2="906" y1={y} y2={y} stroke="#d7e1da" />
+                  <text x="60" y={y + 4} textAnchor="end" fontSize="12">
+                    {fmt(value)}
+                  </text>
+                </g>
+              );
+            })}
+            {xAxis.ticks.map((value) => (
+              <text
+                key={value}
+                x={90 + (785 * value) / xAxis.max}
+                y="272"
+                textAnchor="middle"
+                fontSize="11"
               >
-                <circle
-                  cx={x}
-                  cy={y}
-                  r={5 + (15 * stats.problematic) / stats.official.length}
-                  fill="#176647"
-                  fillOpacity=".42"
-                  stroke="#176647"
-                />
-                <text x={x} y={y - 11} textAnchor="middle" fontSize="10">
-                  {id.split(":").pop()} · {rows[0].position}
-                </text>
-                <title>
-                  {label} · {fmt(stats.duration)} horas · media{" "}
-                  {fmt(stats.mean)} ·{" "}
-                  {percent(stats.problematic, stats.official.length)} malos o
-                  críticos
-                </title>
-              </g>
-            );
-          })}
-        </svg>
+                {fmt(value)} h
+              </text>
+            ))}
+            <text
+              x="18"
+              y="120"
+              transform="rotate(-90 18 120)"
+              textAnchor="middle"
+              fontSize="12"
+            >
+              Índice de criticidad
+            </text>
+            <text x="480" y="294" textAnchor="middle" fontSize="12">
+              Duración acreditada
+            </text>
+            {[...bubbles]
+              .sort((a, b) => b.radius - a.radius)
+              .map(
+                ({
+                  id,
+                  meta,
+                  rows,
+                  stats,
+                  shifts,
+                  label,
+                  x,
+                  y,
+                  radius,
+                  appearance,
+                }) => (
+                  <g
+                    key={id}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Abrir producción ${label}`}
+                    className="cursor-pointer"
+                    onClick={() => openProduction(id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        openProduction(id);
+                      }
+                    }}
+                  >
+                    <circle
+                      cx={x}
+                      cy={y}
+                      r={radius}
+                      fill={appearance.color}
+                      fillOpacity=".55"
+                      stroke={appearance.color}
+                    />
+                    <title>
+                      {[
+                        label,
+                        `Modelo ${meta?.model ?? rows[0].row.model ?? "—"}`,
+                        `Segmento ${meta?.segment ?? "—"}`,
+                        `Duración acreditada ${fmt(stats.duration)} h`,
+                        `Cobertura ${stats.official.length}/${stats.expected} (${percent(stats.official.length, stats.expected)})`,
+                        `Turnos ${shiftCounts(shifts.counts)} (buenos/observados/malos/críticos)`,
+                        `Índice ${shifts.index}`,
+                        `Recurrencia descriptiva: ${appearance.name}`,
+                        `Cierres malos o críticos: ${percent(stats.problematic, stats.official.length)}`,
+                        `Contribuyentes: ${contributors(stats)}`,
+                      ].join(" · ")}
+                    </title>
+                  </g>
+                ),
+              )}
+            {[...labels].map(([id, label]) => (
+              <text
+                pointerEvents="none"
+                key={id}
+                x={label.x}
+                y={label.y}
+                textAnchor="middle"
+                fontSize="10"
+                aria-hidden="true"
+              >
+                {label.text}
+              </text>
+            ))}
+          </svg>
+        </div>
+        <div
+          className="flex flex-wrap gap-3 text-xs"
+          aria-label="Color de recurrencia descriptiva"
+        >
+          {status.map(([id, name, color]) => (
+            <span key={id} style={{ color }}>
+              ●{" "}
+              {id === "good"
+                ? "Verde si no alcanza ningún umbral"
+                : `≥3 turnos de clase ${name}`}
+            </span>
+          ))}
+        </div>
         <p className="text-xs text-[#52645e]">
-          Cada burbuja representa una producción. El tamaño aumenta con la
-          proporción de cierres malos o críticos.
+          Más arriba, mayor criticidad acumulada (3 por turno crítico, 2 por
+          malo y 1 por observado). Más a la derecha, mayor duración. Más área,
+          mayor proporción de cierres malos o críticos. El color indica
+          recurrencia descriptiva, con prioridad de Crítico, Malo y Observado.
         </p>
       </section>
       <Causes report={report} open={open} />
@@ -327,11 +525,28 @@ export function ProductionHistory({
           <a
             className="rounded bg-[#176647] px-3 py-1 text-white"
             href={configLink}
+            onClick={(event) => {
+              if (
+                event.ctrlKey ||
+                event.metaKey ||
+                event.altKey ||
+                event.shiftKey
+              )
+                return;
+              event.preventDefault();
+              const url = new URL(location.href);
+              url.searchParams.set("tab", "configuration");
+              url.searchParams.set("production", production);
+              history.pushState(null, "", url);
+              window.dispatchEvent(new PopStateEvent("popstate"));
+            }}
           >
             Simular esta producción
           </a>
         </div>
-        <h2 className="text-xl font-semibold">Producción {production}</h2>
+        <h2 className="text-xl font-semibold">
+          Producción {shortProduction(production)}
+        </h2>
         <p>
           {meta ? physical(meta.line, meta.machine) : report.rows[0]?.position}{" "}
           · {meta?.model ?? report.rows[0]?.row.model ?? "Modelo pendiente"} ·{" "}
@@ -385,7 +600,7 @@ export function ProductionHistory({
           }
         />
       </section>
-      <Distribution rows={report.rows} />
+      <Distribution report={report} />
       <section className={panel}>
         <h3 className="font-semibold">
           Turnos y cierres con mayor penalización
@@ -438,29 +653,8 @@ export function HistoryShifts({
     position: string;
     key: string;
     name: string;
-    rows: Closure[];
   } | null>(null);
-  const [page, setPage] = useState(0);
-  const turns = useMemo(
-    () =>
-      [
-        ...groupBy(report.rows, (row) => {
-          const shift = bucket(row.hour, "shift", report.bounds);
-          return `${row.position}|${shift.id}`;
-        }),
-      ]
-        .map(([key, rows]) => ({
-          key,
-          position: rows[0].position,
-          shift: bucket(rows[0].hour, "shift", report.bounds),
-          rows,
-          stats: summary(rows),
-        }))
-        .sort(
-          (a, b) => (b.stats.mean ?? -Infinity) - (a.stats.mean ?? -Infinity),
-        ),
-    [report],
-  );
+  const turns = useMemo(() => lineTurns(report.rows, report.bounds), [report]);
   const names = report.bounds.shifts.map((shift) =>
     shift.name === "Manana" ? "Mañana" : shift.name,
   );
@@ -468,20 +662,34 @@ export function HistoryShifts({
     .map(([, , position]) => position)
     .filter(
       (position) =>
-        !report.filters.position || position === report.filters.position,
+        !report.filters.positions.length ||
+        report.filters.positions.includes(position),
     );
   const indicators = groupBy(
     report.rows,
     (row) => bucket(row.hour, "shift", report.bounds).label,
   );
-  const step = 20;
+  const priorities = priorityTurns(turns, lines);
+  const detailRows = !selected
+    ? []
+    : selected.key === selected.name
+      ? (indicators.get(selected.name) ?? []).filter(
+          (row) => row.position === selected.position,
+        )
+      : (turns.find(
+          (turn) =>
+            turn.position === selected.position &&
+            turn.shift.id === selected.key,
+        )?.rows ?? []);
   const chosen = selected
-    ? report.changes.filter(
-        (change) =>
-          physical(change.line, change.machine) === selected.position &&
-          (selected.key === selected.name ||
-            bucket(change.at, "shift", report.bounds).id === selected.key),
-      )
+    ? [...changesByPeriod(report, "shift").values()]
+        .flat()
+        .filter(
+          (change) =>
+            physical(change.line, change.machine) === selected.position &&
+            (selected.key === selected.name ||
+              bucket(change.at, "shift", report.bounds).id === selected.key),
+        )
     : [];
   return (
     <div className="space-y-4">
@@ -533,7 +741,7 @@ export function HistoryShifts({
                             className={badge}
                             type="button"
                             onClick={() =>
-                              setSelected({ position, key: name, name, rows })
+                              setSelected({ position, key: name, name })
                             }
                           >
                             {fmt(stats.mean)} · {stats.official.length}/
@@ -553,96 +761,101 @@ export function HistoryShifts({
       </section>
       <section className={panel}>
         <h3 className="font-semibold">Turnos prioritarios para revisión</h3>
-        <ul className="space-y-1">
-          {turns.slice(page * step, (page + 1) * step).map((turn) => (
-            <li key={turn.key} className="border-b pb-1">
-              <button
-                type="button"
-                className="flex w-full flex-wrap justify-between text-left"
-                onClick={() =>
-                  setSelected({
-                    position: turn.position,
-                    key: turn.shift.id,
-                    name: turn.shift.label,
-                    rows: turn.rows,
-                  })
-                }
-              >
-                <span>
-                  <strong>
-                    {turn.position} · {turn.shift.label} ·{" "}
-                    {spanish(turn.shift.id)}
-                  </strong>
-                  <br />
-                  {[
-                    ...new Set(
-                      turn.rows
-                        .filter((item) => item.row.production)
-                        .map(
-                          (item) =>
-                            `${item.row.production} ${item.row.model ?? ""}`,
-                        ),
-                    ),
-                  ].join(" · ") || "Producción pendiente"}
-                  <br />
-                  Contribuyentes {contributors(turn.rows)}
-                </span>
-                <span>
-                  {fmt(turn.stats.mean)} · {turn.stats.official.length}/
-                  {turn.stats.expected} cierres · {turn.stats.problematic} malos
-                  o críticos
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
-        {turns.length > step && (
-          <div className="flex gap-2">
-            <button
-              type="button"
-              className={badge}
-              disabled={!page}
-              onClick={() => setPage(page - 1)}
-            >
-              Anterior
-            </button>
-            <button
-              type="button"
-              className={badge}
-              disabled={(page + 1) * step >= turns.length}
-              onClick={() => setPage(page + 1)}
-            >
-              Siguiente
-            </button>
-          </div>
+        {!priorities.length && (
+          <p className="text-sm">
+            No hay turnos con cierres malos o críticos en esta selección.
+          </p>
         )}
+        <div className="grid gap-3 xl:grid-cols-2">
+          {priorities.map(({ position, turns }) => (
+            <section
+              key={position}
+              aria-label={`Turnos prioritarios de ${position}`}
+              className="rounded border border-[#d6e1d9] p-3"
+            >
+              <h4 className="font-semibold">{position}</h4>
+              <ol className="divide-y">
+                {turns.map((turn) => (
+                  <li key={turn.key} className="py-2">
+                    <div className="flex flex-wrap items-start justify-between gap-2 text-sm">
+                      <div>
+                        <strong>
+                          {spanish(turn.shift.id)} · {turn.shift.label}
+                        </strong>
+                        <p>
+                          {productionLabels(turn.rows).join(" / ") ||
+                            "Producción pendiente"}
+                        </p>
+                        <p className="text-xs">
+                          Contribuyentes {contributors(turn.stats)}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        className={badge}
+                        aria-label={`Ver detalle de ${position} · ${spanish(turn.shift.id)} · ${turn.shift.label}`}
+                        onClick={() =>
+                          setSelected({
+                            position,
+                            key: turn.shift.id,
+                            name: turn.shift.label,
+                          })
+                        }
+                      >
+                        Ver detalle
+                      </button>
+                    </div>
+                    <p className="text-xs">
+                      {turn.stats.distribution.critical} críticos ·{" "}
+                      {turn.stats.distribution.bad} malos ·{" "}
+                      {turn.stats.distribution.observed} observados
+                      {" · "}Cobertura {turn.stats.official.length}/
+                      {turn.stats.expected} (
+                      {percent(turn.stats.official.length, turn.stats.expected)}
+                      ){" · "}Peor cierre {fmt(turn.stats.worst)} · Media{" "}
+                      {fmt(turn.stats.mean)}
+                    </p>
+                  </li>
+                ))}
+              </ol>
+            </section>
+          ))}
+        </div>
       </section>
-      {selected && (
+      {selected && detailRows.length > 0 && (
         <section className={panel} aria-label="Detalle del turno">
           <h3 className="font-semibold">
             {selected.position} · {selected.name}
             {selected.key !== selected.name && ` · ${spanish(selected.key)}`}
           </h3>
           {chosen.map((change) => (
-            <p key={change.at} className="rounded bg-[#fff4cb] p-2">
-              Relevo acreditado · {spanish(change.at)} ·{" "}
-              {change.before_production} {change.before_model} →{" "}
-              {change.after_production} {change.after_model}
+            <p
+              key={`${change.at}:${change.zone}:${change.before_production}:${change.after_production}`}
+              className="rounded bg-[#fff4cb] p-2"
+            >
+              Relevo acreditado · {spanish(change.at)} · {change.zone} ·{" "}
+              {change.before_production &&
+                shortProduction(change.before_production)}{" "}
+              {change.before_model} →{" "}
+              {change.after_production &&
+                shortProduction(change.after_production)}{" "}
+              {change.after_model}
             </p>
           ))}
           <HistoryTrend
             report={{
               ...report,
-              rows: selected.rows,
+              rows: detailRows,
               filters: {
                 ...report.filters,
-                start: selected.rows[0].hour,
-                end: selected.rows[selected.rows.length - 1].end,
+                positions: [selected.position],
+                start: detailRows[0].hour,
+                end: detailRows[detailRows.length - 1].end,
               },
             }}
             scale="hour"
           />
-          <ClosureTable rows={selected.rows} open={open} />
+          <ClosureTable rows={detailRows} open={open} />
         </section>
       )}
       <Causes report={report} open={open} />

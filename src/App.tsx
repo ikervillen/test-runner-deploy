@@ -81,6 +81,10 @@ function tabFromUrl(): QualityTab {
 
 export default function App() {
   const [tab, setTab] = useState(tabFromUrl);
+  const [historyVisited, setHistoryVisited] = useState(tab === "history");
+  useEffect(() => {
+    if (tab === "history") setHistoryVisited(true);
+  }, [tab]);
   useEffect(() => {
     const restore = () => setTab(tabFromUrl());
     window.addEventListener("popstate", restore);
@@ -113,12 +117,12 @@ export default function App() {
           </button>
         ))}
       </nav>
-      {tab === "live" ? (
-        <LiveView key="live" />
-      ) : tab === "history" ? (
-        <OfficialHistory />
-      ) : (
-        <ScoreConfiguration />
+      {tab === "live" && <LiveView key="live" />}
+      {tab === "configuration" && <ScoreConfiguration />}
+      {(historyVisited || tab === "history") && (
+        <div hidden={tab !== "history"}>
+          <OfficialHistory active={tab === "history"} />
+        </div>
       )}
     </div>
   );
