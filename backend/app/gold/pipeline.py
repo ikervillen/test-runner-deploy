@@ -45,6 +45,7 @@ from .evidence import Evidence, operational_expression
 from .fingerprint import source_fingerprint
 from .freshness import source_freshness
 from .incremental import Prepared, window_key
+from .memory import memory_stage
 from .metrics import Window, ar_bases, live_windows, mia_bases, production_windows, zc_bases
 from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
@@ -2227,9 +2228,12 @@ def _run(
             calculation_time = datetime.fromisoformat(state["calculation_time"]).replace(
                 tzinfo=None
             )
-            previous = (
-                Snapshot.open(output_root) if (output_root / "current.json").exists() else None
-            )
+            with memory_stage("open_previous_publication"):
+                previous = (
+                    Snapshot.open(output_root, table_cache_size=2 if lane == "live" else None)
+                    if (output_root / "current.json").exists()
+                    else None
+                )
             previous_id = previous.publication_id if previous else None
             if (
                 recovery is not None
@@ -2241,30 +2245,31 @@ def _run(
                 since, _ = _mark_live_since(output_root, cutoff)
                 copied_until = _read_copied(output_root)
             statistics: dict[str, Any] = {}
-            tables, coverage = build(
-                snap,
-                bundle=bundle,
-                config=config,
-                cutoff=cutoff,
-                previous=previous,
-                calculation_time=calculation_time,
-                max_rows_per_source=max_rows_per_source,
-                max_total_rows=max_total_rows,
-                statistics=statistics,
-                recalculate_closed_ids=set(recalculate_closed_ids or []),
-                lane=lane,
-                since=since,
-                copied_until=copied_until,
-                reference_snapshot=reference_snapshot,
-                spill_root=spill_root,
-                spill_db_bytes=spill_db_bytes,
-                current_slot_seconds=current_slot_seconds,
-                mia_reference_mode=mia_reference_mode,
-                mia_moments_path=index_path(output_root),
-                score_policy=score_policy,
-                score_root=output_root,
-                validate_result=False,  # Publisher validates the final rows before any commit.
-            )
+            with memory_stage("build_results"):
+                tables, coverage = build(
+                    snap,
+                    bundle=bundle,
+                    config=config,
+                    cutoff=cutoff,
+                    previous=previous,
+                    calculation_time=calculation_time,
+                    max_rows_per_source=max_rows_per_source,
+                    max_total_rows=max_total_rows,
+                    statistics=statistics,
+                    recalculate_closed_ids=set(recalculate_closed_ids or []),
+                    lane=lane,
+                    since=since,
+                    copied_until=copied_until,
+                    reference_snapshot=reference_snapshot,
+                    spill_root=spill_root,
+                    spill_db_bytes=spill_db_bytes,
+                    current_slot_seconds=current_slot_seconds,
+                    mia_reference_mode=mia_reference_mode,
+                    mia_moments_path=index_path(output_root),
+                    score_policy=score_policy,
+                    score_root=output_root,
+                    validate_result=False,  # Publisher validates the final rows before any commit.
+                )
             if tables is None:
                 if recovery is not None:
                     raise IntegrityError("Recovery did not reproduce the prepared publication")

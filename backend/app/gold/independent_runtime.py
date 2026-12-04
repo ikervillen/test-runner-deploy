@@ -11,7 +11,7 @@ import threading
 from contextlib import nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 
 import portalocker
 import pyarrow as pa
@@ -20,6 +20,7 @@ from .catalogs import load_independent_bundle
 from .common import IntegrityError, atomic_json, canonical, digest, read_json
 from .evidence import Evidence
 from .independent_inputs import cutoff, export
+from .memory import memory_stage, release_idle_memory, worker_memory
 from .pipeline import run
 from .publications import Snapshot, commit_scope
 from .score_control import configuration_commands
@@ -175,10 +176,11 @@ class Worker:
         path, operation = pending[0]
         identity = operation["operation_id"]
         if (output / "current.json").exists():
-            actual = Snapshot.open(output, require_gold_contract=True)
+            actual = Snapshot.open(output, require_gold_contract=True, scoped=True)
             if actual.publication_id == identity:
-                for ref in actual.manifest["tables"]:
-                    actual.table(ref["name"])
+                Snapshot.open(
+                    output, publication_id=identity, require_gold_contract=True, table_cache_size=0
+                )
                 operation["state"] = "ACKNOWLEDGED"
                 atomic_json(path, operation)
                 return identity
@@ -244,15 +246,19 @@ class Worker:
 
     def cycle(self):
         started = monotonic()
-        recovered = self.recover_publication() if self.lane == "live" else None
+        with memory_stage("recover_publication"):
+            recovered = self.recover_publication() if self.lane == "live" else None
         began_export = monotonic()
-        evidence = export(
-            self.pipelines,
-            self.lane,
-            self.source,
-            ar_categories=self.catalogs["defect_categories"] if self.lane == "live" else None,
-            score_config_id=digest([self.score, self.catalogs]) if self.lane == "live" else None,
-        )
+        with memory_stage("export"):
+            evidence = export(
+                self.pipelines,
+                self.lane,
+                self.source,
+                ar_categories=self.catalogs["defect_categories"] if self.lane == "live" else None,
+                score_config_id=digest([self.score, self.catalogs])
+                if self.lane == "live"
+                else None,
+            )
         began_publish = monotonic()
         confirmed_cut = cutoff(evidence)
         result = self.publish(
@@ -295,6 +301,15 @@ class Worker:
                 raise IntegrityError("Gold owner reports a failed cycle") from None
             return result
 
+    @staticmethod
+    def _heartbeat(status):
+        marker = os.environ.get("FENIX_GOLD_HEARTBEAT")
+        if marker:
+            path = Path(marker)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(f"{os.getpid()} {int(time())} {status}\n", encoding="ascii")
+            temporary.replace(path)
+
     def run(self, *, once=False):
         from .common import utc_now
 
@@ -306,22 +321,30 @@ class Worker:
         )
         with portalocker.Lock(self.root / "checkpoint" / "worker.lock", timeout=0), commands:
             self.prepare_spill()
+            cycle = 0
             while not self.stop.is_set():
-                try:
-                    result = self.cycle()
-                except Exception as exc:
-                    result = {
-                        "status": "FAILED",
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    }
-                    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
-                        result.update(
-                            spill_directory=str(self.spill_root),
-                            spill_disk_free_bytes=shutil.disk_usage(self.spill_root).free,
-                        )
+                cycle += 1
+                self._heartbeat("WORKING")
+                with worker_memory(self.lane, cycle) if self.lane == "live" else nullcontext():
+                    try:
+                        result = self.cycle()
+                    except Exception as exc:
+                        result = {
+                            "status": "FAILED",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
+                            result.update(
+                                spill_directory=str(self.spill_root),
+                                spill_disk_free_bytes=shutil.disk_usage(self.spill_root).free,
+                            )
+                    if self.lane == "live":
+                        with memory_stage("idle_allocator_release"):
+                            release_idle_memory()
                 result.update(lane=self.lane, time=utc_now())
                 atomic_json(self.root / "checkpoint" / "health.json", result)
+                self._heartbeat("FAILED" if result["status"] == "FAILED" else "READY")
                 print(canonical(result).decode("utf-8"), flush=True)
                 if once:
                     if result["status"] == "FAILED":

@@ -24,6 +24,8 @@ import pyarrow.fs as fs
 from deltalake import CommitProperties, DeltaTable, write_deltalake
 from deltalake.transaction import Transaction
 
+from app.infrastructure.query_work import active_query, query_checkpoint
+
 from .common import (
     IntegrityError,
     atomic_json,
@@ -34,6 +36,7 @@ from .common import (
     utc_now,
     within,
 )
+from .memory import memory_stage
 from .schemas import KEYS, SCHEMAS, check_row, make_table, partition_columns, schema_id
 from .write_telemetry import (
     allocated_bytes,
@@ -71,12 +74,18 @@ def envelope(root: Path, publication_id: str | None = None) -> tuple[dict, dict]
     return pointer, manifest
 
 
+def _delta_open(path, *, table, **kwargs):
+    with memory_stage("delta_open", table=table):
+        return DeltaTable(path, **kwargs)
+
+
 @dataclass(frozen=True)
 class Snapshot:
     root: Path
     manifest: dict
     _verified_tables: dict = field(default_factory=dict, compare=False, repr=False)
     _scoped: bool = field(default=False, compare=False, repr=False)
+    _table_cache_size: int | None = field(default=None, compare=False, repr=False)
     _table_lock: Any = field(default_factory=Lock, compare=False, repr=False)
 
     @classmethod
@@ -87,10 +96,11 @@ class Snapshot:
         publication_id: str | None = None,
         require_gold_contract: bool = False,
         scoped: bool = False,
+        table_cache_size: int | None = None,
     ) -> Snapshot:
         root = root.resolve(strict=True)
         _, manifest = envelope(root, publication_id)
-        snapshot = cls(root, manifest, _scoped=scoped)
+        snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
 
@@ -120,14 +130,19 @@ class Snapshot:
         return result
 
     def table(self, name: str) -> DeltaTable:
+        query_checkpoint(table=name)
         with self._table_lock:
             return self._table(name)
 
     def _table(self, name: str) -> DeltaTable:
         if name in self._verified_tables:
-            return self._verified_tables[name]
+            cached = self._verified_tables.pop(name)
+            self._verified_tables[name] = cached
+            return cached
         ref = self.ref(name)
-        table = DeltaTable(str(within(self.root, ref["uri"])), version=ref["delta_version"])
+        table = _delta_open(
+            str(within(self.root, ref["uri"])), table=name, version=ref["delta_version"]
+        )
         if table.metadata().id != ref["table_id"]:
             raise IntegrityError(f"{name}: Delta table identity changed")
         if schema_id(pa.schema(table.schema().to_arrow())) != ref["schema_id"]:
@@ -160,7 +175,13 @@ class Snapshot:
             raise IntegrityError(f"{name}: receipt does not confirm the committed version")
         if not self._scoped:
             self._verify_files(name, table.file_uris())
-        self._verified_tables[name] = table
+        if self._table_cache_size != 0:
+            if (
+                self._table_cache_size is not None
+                and len(self._verified_tables) >= self._table_cache_size
+            ):
+                self._verified_tables.pop(next(iter(self._verified_tables)))
+            self._verified_tables[name] = table
         return table
 
     def _verify_files(self, name, paths):
@@ -185,6 +206,7 @@ class Snapshot:
         pushdown: bool | ds.Expression = False,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
+        query_checkpoint(table=name)
         # The predicate prunes by partition value and by file statistics before decoding.
         # Timestamp pushdown skips the rest of a table. String filters stay after the
         # read: Arrow 23 has no kernel for string_view comparisons written by Delta MERGE.
@@ -221,6 +243,10 @@ class Snapshot:
                 self._verify_files(name, paths)
         if self._scoped and on_files is not None:
             on_files(paths)
+        work = active_query.get()
+        readahead = (
+            {"batch_readahead": 1, "fragment_readahead": 1} if work and work.analytical else {}
+        )
         scanner = dataset.scanner(
             columns=columns if expression is None else None,
             filter=(expression if pushdown else None) if isinstance(pushdown, bool) else pushdown,
@@ -228,8 +254,10 @@ class Snapshot:
             # Single-threaded on purpose: batch order feeds float sums and input hashes,
             # and parity with the frozen legacy reference depends on that order.
             use_threads=False,
+            **readahead,
         )
         for batch in scanner.to_batches():
+            query_checkpoint(batch.nbytes, name)
             if on_decode is not None:
                 on_decode(batch.num_rows)
             # Arrow 23 cannot prune every statistics kind written by Delta MERGE.
@@ -315,9 +343,9 @@ def promote_cas(root: Path, our_refs: list[dict], *, lock_timeout: float = 60, *
             merged = dict(latest)
             for name, ref in our.items():
                 target = root / "tables" / name
-                if (target / "_delta_log").exists() and DeltaTable(str(target)).version() != ref[
-                    "delta_version"
-                ]:
+                if (target / "_delta_log").exists() and _delta_open(
+                    str(target), table=name
+                ).version() != ref["delta_version"]:
                     raise CommitConflict(name)
                 merged[name] = ref
             from .contracts import CONTRACTS
@@ -668,9 +696,12 @@ class Publisher:
             select = list(result_ids) if fact_bounds is not None and result_ids else None
             previous_scores = {
                 r["id_resultado"]: r
-                for r in Snapshot(self.root, previous).rows(
+                for r in Snapshot(self.root, previous, _scoped=select is not None).rows(
                     "quality_scores",
-                    expression=ds.field("id_resultado").isin(select) if select else None,
+                    expression=ds.field("id_resultado").cast("string").isin(select)
+                    if select
+                    else None,
+                    file_pruning_predicate=[("id_resultado", "in", select)] if select else None,
                 )
             }
 
@@ -752,7 +783,11 @@ class Publisher:
             )
             ref = state["receipts"].get(name)
             if ref is None:
-                current = DeltaTable(str(target)) if (target / "_delta_log").exists() else None
+                current = (
+                    _delta_open(str(target), table=name)
+                    if (target / "_delta_log").exists()
+                    else None
+                )
                 last = current.history(1)[0] if current else {}
                 delete_predicate = chunk_delete_predicate(
                     name, replace_ids, hours, result_ids, fact_bounds
@@ -895,25 +930,28 @@ class Publisher:
                                     else delete(predicate=delete_predicate)
                                 )
                             try:
-                                merge.execute()
+                                with memory_stage("delta_merge", table=name):
+                                    merge.execute()
                                 break
                             except CommitFailedError:
                                 if _attempt == 7:
                                     raise
-                                current = DeltaTable(str(target))
+                                current = _delta_open(str(target), table=name)
                                 if sparse_data is not None and current.version() != before_version:
                                     raise
+                            finally:
+                                del merge
                         timings["merge_wall_ms"] = round(
                             (time.perf_counter() - merge_start) * 1000, 2
                         )
-                        after = DeltaTable(str(target))
+                        after = _delta_open(str(target), table=name)
                         if after.version() == before_version:
                             if name not in prior_refs:
                                 raise IntegrityError("No-op commit has no confirmed output receipt")
                             ref = prior_refs[name]
                     self.failpoint(f"commit:{name}")
                 if ref is None:
-                    current = DeltaTable(str(target))
+                    current = _delta_open(str(target), table=name)
                     ref = reference(self.root, name, f"tables/{name}", current.version(), operation)
                 state["receipts"][name] = ref
                 atomic_json(journal, state)
@@ -1133,7 +1171,11 @@ class Publisher:
             scoped_hash = digest([hashes[name], scope])
             ref = state["receipts"].get(name)
             if ref is None:
-                current = DeltaTable(str(target)) if (target / "_delta_log").exists() else None
+                current = (
+                    _delta_open(str(target), table=name)
+                    if (target / "_delta_log").exists()
+                    else None
+                )
                 last = current.history(1)[0] if current else {}
                 if current is not None and last.get("gold_operation_id") != operation:
                     accepted = prior_refs.get(name)
@@ -1201,18 +1243,22 @@ class Publisher:
                             for column in scope:
                                 delete_scope = delete_scope.replace(f'"{column}"', f't."{column}"')
                         merge_start = time.perf_counter()
-                        merger.when_not_matched_by_source_delete(predicate=delete_scope).execute()
+                        with memory_stage("delta_merge", table=name):
+                            merger.when_not_matched_by_source_delete(
+                                predicate=delete_scope
+                            ).execute()
+                        del merger
                         timings["merge_wall_ms"] = round(
                             (time.perf_counter() - merge_start) * 1000, 2
                         )
-                        after = DeltaTable(str(target))
+                        after = _delta_open(str(target), table=name)
                         if after.version() == before_version:
                             if name not in prior_refs:
                                 raise IntegrityError("No-op commit has no confirmed output receipt")
                             ref = prior_refs[name]
                     self.failpoint(f"commit:{name}")
                 if ref is None:
-                    current = DeltaTable(str(target))
+                    current = _delta_open(str(target), table=name)
                     ref = reference(self.root, name, f"tables/{name}", current.version(), operation)
                 state["receipts"][name] = ref
                 atomic_json(journal, state)
