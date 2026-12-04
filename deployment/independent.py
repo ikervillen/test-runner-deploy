@@ -348,22 +348,21 @@ def render(site, pipelines, *, with_history=False):
         gold["volumes"] += [
             mount(other, store, read_only=True) for store in ("silver", "exchange", "gold")
         ]
+        gold["environment"]["FENIX_GOLD_HEARTBEAT"] = "/tmp/fenix-gold-heartbeat"
+        gold["environment"]["FENIX_GOLD_HEALTH_MAX_AGE"] = str(
+            max(1200, 2 * pipelines.policy.latency_seconds + pipelines.policy.poll_seconds)
+        )
         gold["healthcheck"] = {
-            "test": [
-                "CMD",
-                "python",
-                "-m",
-                "app.gold.independent_runtime",
-                *gold["command"],
-                "--health",
-            ],
+            "test": ["CMD", "/bin/sh", "/opt/app/deployment/gold_health.sh"],
             "interval": f"{pipelines.policy.poll_seconds}s",
-            "timeout": f"{pipelines.policy.poll_seconds}s",
+            "timeout": "2s",
             "start_period": f"{pipelines.policy.latency_seconds}s",
             "retries": site["health_retries"],
         }
+        gold["cpu_shares"] = 1024
         services[f"gold-{lane}"] = gold
     api = base("backend")
+    api["cpu_shares"] = 256
     api.update(
         entrypoint=["python", "-m", "uvicorn"],
         command=["main:app", "--host", "0.0.0.0", "--port", str(site["api_port"])],

@@ -123,11 +123,19 @@ def test_cli_writes_compose_only_after_read_only_host_preflight(stack, tmp_path)
     assert services["gold-live"]["cpus"] == "2"
     assert services["gold-live"]["mem_limit"] == "4g"
     assert services["backend"]["environment"]["APP_GOLD_HISTORY_ENABLED"] == "false"
+    assert services["backend"]["cpu_shares"] == 256
     for name in ("ingesta-history", "gold-history"):
         assert services[name]["profiles"] == ["history"]
     assert services["ingesta-history"]["pids_limit"] == 128
     for lane in ("live", "history"):
-        assert "--health" in services[f"gold-{lane}"]["healthcheck"]["test"]
+        gold = services[f"gold-{lane}"]
+        assert gold["healthcheck"]["test"] == [
+            "CMD",
+            "/bin/sh",
+            "/opt/app/deployment/gold_health.sh",
+        ]
+        assert gold["environment"]["FENIX_GOLD_HEARTBEAT"] == "/tmp/fenix-gold-heartbeat"
+        assert gold["cpu_shares"] == 1024
         assert services[f"ingesta-{lane}"]["healthcheck"]["test"][4] == "health"
     output.unlink()
     info_file.write_text(json.dumps({"NCPU": 1, "MemTotal": 16 * 1024**3}))
