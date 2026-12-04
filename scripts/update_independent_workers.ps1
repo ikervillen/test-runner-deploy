@@ -378,6 +378,7 @@ if ($FrontendOnly -or $ApplicationOnly) {
             }
         }
         $backend.image = $tag
+        $backend | Add-Member -NotePropertyName cpu_shares -NotePropertyValue 256 -Force
         $compose.services.backend = $backend
     }
     $candidate = Join-Path (Split-Path -Parent $activeFile) "compose.$($Revision.Substring(0, 12)).json"
@@ -505,6 +506,18 @@ if ($ApplicationLive) {
         logging=@{driver='local'; options=@{'max-size'='10m'; 'max-file'='3'}}
     }
     $compose.services | Add-Member -NotePropertyName 'frontend' -NotePropertyValue $frontend -Force
+}
+
+foreach ($name in @('gold-live', 'gold-history')) {
+    if ($name -notin $services) { continue }
+    $goldService = $compose.services.$name
+    $goldService.environment | Add-Member -NotePropertyName FENIX_GOLD_HEARTBEAT -NotePropertyValue '/tmp/fenix-gold-heartbeat' -Force
+    $goldService.healthcheck.test = @('CMD', '/bin/sh', '/opt/app/deployment/gold_health.sh')
+    $goldService.healthcheck.timeout = '2s'
+    $goldService | Add-Member -NotePropertyName cpu_shares -NotePropertyValue 1024 -Force
+}
+if ('backend' -in $services) {
+    $compose.services.backend | Add-Member -NotePropertyName cpu_shares -NotePropertyValue 256 -Force
 }
 
 $activeDirectory = Split-Path -Parent $activeFile
