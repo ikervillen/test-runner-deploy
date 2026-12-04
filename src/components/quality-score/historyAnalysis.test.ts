@@ -50,9 +50,9 @@ const closure: Closure = {
 const filters: Filters = {
   start: "2026-11-24T10:00:00",
   end: bounds.until,
-  position: "AV31A",
+  positions: ["AV31A"],
   model: "",
-  segment: "",
+  segments: [],
   productions: [],
 };
 
