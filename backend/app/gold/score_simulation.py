@@ -142,7 +142,24 @@ def _slice_identity(hours):
     ]
 
 
-def simulate_range(settings, request, *, reads=None, moment=None):
+def _versions(query, *names):
+    return tuple(
+        (ref["table_id"], ref["delta_version"], ref["operation_id"])
+        for name in names
+        for ref in (query.snapshot.ref(name),)
+    )
+
+
+def simulate_range(
+    settings,
+    request,
+    *,
+    reads=None,
+    moment=None,
+    projections=None,
+    references=None,
+    configurations=None,
+):
     """Reproduce one bounded slice on the same immutable pin across the report."""
     request.check_range()
     now = moment or datetime.now(UTC)
@@ -209,8 +226,47 @@ def simulate_range(settings, request, *, reads=None, moment=None):
     results: list[dict] = []
     slots: list[dict] = []
     complete = incomplete = unavailable = 0
-    lookup = cache(lambda name, field, value: _by_key(q, name, field, value))
-    config = cache(lambda key: configuration(q.snapshot.root, key))
+
+    @cache
+    def lookup(name, field, value):
+        def load():
+            return _by_key(q, name, field, value)
+
+        if references is None or name not in ("mia_reference_sets", "mia_reference_values"):
+            return load()
+        key = (name, _versions(q, name), field, value)
+        return references.get_or_compute(key, load, cache_if=lambda rows: len(rows) <= 4096)[0]
+
+    @cache
+    def config(key):
+        if configurations is None:
+            return configuration(q.snapshot.root, key)
+        return configurations.get_or_compute(key, lambda: configuration(q.snapshot.root, key))[0]
+
+    vector_names = ("productions", "quality_scores", "publication_scope_status")
+
+    def projection(query):
+        def load():
+            hours = _slice(query, request, left, stop, now)
+            return hours, getattr(query, "simulation_changes", [])
+
+        if projections is None:
+            hours, changes = load()
+        else:
+            key = (
+                _versions(query, *vector_names),
+                live_epoch(),
+                left,
+                stop,
+                request.line,
+                request.machine,
+                request.model,
+                request.production,
+                request.mode,
+            )
+            hours, changes = projections.get_or_compute(key, load)[0]
+        query.simulation_changes = changes
+        return hours
 
     def page(hour, offset=0, *, batch_hours=request.batch_hours, batch_size=request.batch_size):
         return {
@@ -274,9 +330,9 @@ def simulate_range(settings, request, *, reads=None, moment=None):
 
     q.physical_budget = latest.physical_budget = physical_budget
     try:
-        hours = _slice(q, request, left, stop, now)
-        if latest is not q:
-            current_hours = _slice(latest, request, left, stop, now)
+        hours = projection(q)
+        if latest is not q and _versions(latest, *vector_names) != _versions(q, *vector_names):
+            current_hours = projection(latest)
             if _slice_identity(hours) != _slice_identity(current_hours) or getattr(
                 q, "simulation_changes", []
             ) != getattr(latest, "simulation_changes", []):

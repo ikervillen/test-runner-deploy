@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Event
-from time import thread_time
+from time import monotonic, thread_time
 
 from app.domain.errors import ApplicationError
 
 _ANALYTICAL_BYTES = 192 * 1024**2
 _ANALYTICAL_CPU_SECONDS = 8.0
+_ANALYTICAL_WALL_SECONDS = 12.0
 
 
 @dataclass
@@ -19,6 +20,7 @@ class QueryWork:
     analytical: bool
     cpu_start: float
     decoded_bytes: int = 0
+    started: float = field(default_factory=monotonic)
 
 
 active_query: ContextVar[QueryWork | None] = ContextVar("gold_query_work", default=None)
@@ -38,6 +40,8 @@ def query_checkpoint(decoded_bytes: int = 0, table: str | None = None) -> None:
         exhausted.append("bytes")
     if thread_time() - work.cpu_start > _ANALYTICAL_CPU_SECONDS:
         exhausted.append("cpu")
+    if monotonic() - work.started > _ANALYTICAL_WALL_SECONDS:
+        exhausted.append("time")
     if exhausted:
         raise ApplicationError(
             "ANALYTICAL_QUERY_BUDGET",

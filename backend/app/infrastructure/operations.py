@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from threading import Event
@@ -31,6 +32,7 @@ class ScoreQueryExecutor:
         self._max_concurrency = max_concurrency
         self._active = 0
         self._analytical_active = False
+        self._analytical_waiters: deque[object] = deque()
         self._interactive = 0
         self._available = asyncio.Event()
         self._queue_timeout_seconds = queue_timeout_seconds
@@ -42,17 +44,26 @@ class ScoreQueryExecutor:
         return (
             not self._interactive
             and not self._analytical_active
+            and not self._analytical_waiters
             and self._active < self._max_concurrency - 1
         )
 
     async def _acquire(self, *, low_priority: bool) -> None:
-        if not low_priority:
+        ticket = object()
+        if low_priority:
+            self._analytical_waiters.append(ticket)
+        else:
             self._interactive += 1
         try:
             async with asyncio.timeout(self._queue_timeout_seconds):
                 limit = max(1, self._max_concurrency - 1) if low_priority else self._max_concurrency
                 while self._active >= limit or (
-                    low_priority and (self._interactive or self._analytical_active)
+                    low_priority
+                    and (
+                        self._interactive
+                        or self._analytical_active
+                        or self._analytical_waiters[0] is not ticket
+                    )
                 ):
                     self._available.clear()
                     await self._available.wait()
@@ -60,9 +71,11 @@ class ScoreQueryExecutor:
                 if low_priority:
                     self._analytical_active = True
         finally:
-            if not low_priority:
+            if low_priority:
+                self._analytical_waiters.remove(ticket)
+            else:
                 self._interactive -= 1
-                self._available.set()
+            self._available.set()
 
     async def execute(self, operation: Callable[[], T], *, low_priority: bool = False) -> T:
         try:
@@ -87,10 +100,13 @@ class ScoreQueryExecutor:
                 active_query.reset(token)
 
         task = asyncio.create_task(asyncio.to_thread(run))
+        limit = (
+            min(self._execution_timeout_seconds, 14)
+            if low_priority
+            else self._execution_timeout_seconds
+        )
         try:
-            response = await asyncio.wait_for(
-                asyncio.shield(task), timeout=self._execution_timeout_seconds
-            )
+            response = await asyncio.wait_for(asyncio.shield(task), timeout=limit)
         except TimeoutError as error:
             stop.set()
             task.add_done_callback(
@@ -101,7 +117,7 @@ class ScoreQueryExecutor:
                 "SCORE_QUERY_TIMEOUT",
                 "La consulta de calidad ha superado el tiempo maximo permitido.",
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                details={"timeout_seconds": self._execution_timeout_seconds},
+                details={"timeout_seconds": limit},
             ) from error
         except asyncio.CancelledError:
             stop.set()

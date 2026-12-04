@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from time import perf_counter
 from zoneinfo import ZoneInfo
 
+import pyarrow as pa
 import pyarrow.dataset as ds
 import structlog
 from deltalake.exceptions import DeltaError
@@ -338,7 +339,7 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
                 else {}
             ),
         )
-    except (OSError, IntegrityError, DeltaError) as exc:
+    except (OSError, IntegrityError, DeltaError, pa.ArrowException) as exc:
         raise _read_error(exc) from exc
     finally:
         if timings is not None:

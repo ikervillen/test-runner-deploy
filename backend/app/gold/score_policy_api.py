@@ -3,7 +3,6 @@
 from datetime import UTC, datetime, timedelta
 from hmac import compare_digest
 from itertools import islice
-from threading import Lock
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -11,6 +10,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse
 
 from app.config import Settings
+from app.domain.errors import ApplicationError
 from app.infrastructure.cache import LruCache
 
 from .common import IntegrityError, digest
@@ -25,6 +25,7 @@ from .score_policy import (
     effective_version,
     event_history,
     policy_head,
+    valid_id,
 )
 from .score_simulation import SimulationRange, simulate, simulate_range, simulation_floor
 from .simulation_catalog import production_catalog
@@ -46,8 +47,11 @@ def next_hour(cutoff, zone, now):
 def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
     root = settings.resolved_gold_root
     timezone = ZoneInfo(settings.gold_live_timezone)
-    simulation_lock = Lock()
-    production_cache: LruCache = LruCache(2)
+    production_cache: LruCache = LruCache(4)
+    projection_cache: LruCache = LruCache(32)
+    reference_cache: LruCache = LruCache(12)
+    configuration_cache: LruCache = LruCache(8)
+    audit_cache: LruCache = LruCache(4)
 
     def manager(request):
         principal = getattr(request.state, "principal", None)
@@ -68,30 +72,51 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
         def read():
             try:
                 version = effective_version(root)
+                pin = version["publication_id"]
+                config_id = version["config_id"]
+                if not valid_id(pin) or not valid_id(config_id):
+                    raise IntegrityError("Invalid effective configuration receipt")
                 snapshot = reads.snapshot(root, None)
-                if snapshot.publication_id != version["publication_id"]:
-                    raise IntegrityError(
-                        "Effective configuration receipt does not match the published pin"
-                    )
-                config = configuration(root, version["config_id"])
+                pending = snapshot.publication_id != pin
+                if pending:
+                    # Promotion and its effective receipt are atomic individually. In
+                    # the gap, the last certified policy remains useful for consultation.
+                    reads.snapshot(root, pin)
+                config = configuration_cache.get_or_compute(
+                    config_id, lambda: configuration(root, config_id)
+                )[0]
                 head = policy_head(root)
-                events = list(islice(event_history(root, head), 30))
-            except (OSError, ValueError, KeyError, IntegrityError) as exc:
+                events = audit_cache.get_or_compute(
+                    head, lambda: list(islice(event_history(root, head), 30))
+                )[0]
+                now = datetime.now(UTC)
+                floor = simulation_floor()
+                upcoming = next_hour(version["cutoff"], timezone, now).isoformat()
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                IntegrityError,
+                ApplicationError,
+            ) as exc:
                 raise conflict(
                     "Gold no acredita una configuración para la publicación actual.", status=503
                 ) from exc
-            now = datetime.now(UTC)
-            floor = simulation_floor()
             return {
                 "effective": version,
+                "publication_pending": pending,
                 "score": config["score"],
                 "head": head,
-                "next_hour": next_hour(version["cutoff"], timezone, now).isoformat(),
+                "next_hour": upcoming,
                 "history_until": eligible_cutoff(settings, now).isoformat(),
                 "history_from": floor.isoformat() if floor else None,
                 "editable": list(EDITABLE),
                 "can_activate": bool(
-                    can_manage and version["cutoff"] and command_path(root).is_socket()
+                    not pending
+                    and can_manage
+                    and version["cutoff"]
+                    and command_path(root).is_socket()
                 ),
                 "events": events
                 if can_manage
@@ -102,7 +127,7 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
             }
 
         return JSONResponse(
-            await delivery.run(("score-policy", can_manage), read, light=True),
+            await delivery.run(("score-policy", can_manage), read, light=True, request=request),
             headers={"Cache-Control": "no-store"},
         )
 
@@ -115,40 +140,46 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
                 "La activación requiere un gestor acreditado por la pasarela.", status=403
             )
         principal = request.state.principal
-        event = await asyncio.to_thread(send_proposal, root, proposal, principal.user)
+
+        def activate_accredited():
+            try:
+                accredited = effective_version(root)["publication_id"]
+                publication = reads.snapshot(root, None).publication_id
+            except (OSError, ValueError, KeyError, IntegrityError, ApplicationError) as exc:
+                raise conflict("Gold no acredita la configuración vigente.", status=503) from exc
+            if accredited != publication:
+                raise conflict(
+                    "Gold aún está acreditando la configuración de su nueva publicación."
+                )
+            return send_proposal(root, proposal, principal.user)
+
+        event = await asyncio.to_thread(activate_accredited)
         return {"event": event}
 
     @app.post("/api/live/configuration/simulate/{publication}/{result}")
     async def compare(publication: str, result: str, payload: Changes, request: Request):
         key = ("score-simulation", publication, result, digest(payload.changes))
-        if key not in delivery.inflight and not delivery.executor.can_prefetch:
-            raise conflict(
-                "Hay consultas de calidad en curso. Inténtalo en unos segundos.", status=429
-            )
         return await delivery.run(
             key,
             lambda: simulate(settings, publication, result, payload.changes, reads=reads),
             low_priority=True,
+            request=request,
         )
 
     @app.post("/api/live/configuration/simulate")
     async def compare_range(payload: SimulationRange, request: Request):
         payload.check_range()
         key = ("score-simulation-range", digest(payload.model_dump(mode="json")))
-        busy = "Hay otra consulta de calidad en curso. Inténtalo en unos segundos."
-        if key not in delivery.inflight and (
-            not delivery.executor.can_prefetch
-            or any(active[0] == key[0] for active in delivery.inflight)
-        ):
-            raise conflict(busy, status=429)
 
         def compare_page():
-            if not simulation_lock.acquire(blocking=False):
-                raise conflict(busy, status=429)
-            try:
-                return simulate_range(settings, payload, reads=reads)
-            finally:
-                simulation_lock.release()
+            return simulate_range(
+                settings,
+                payload,
+                reads=reads,
+                projections=projection_cache,
+                references=reference_cache,
+                configurations=configuration_cache,
+            )
 
         return JSONResponse(
             await delivery.run(key, compare_page, low_priority=True, request=request),
@@ -157,6 +188,7 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
 
     @app.get("/api/live/configuration/productions")
     async def compare_productions(
+        request: Request,
         field: Literal["model", "segment", "line", "production"] = "model",
         text: str = Query(default="", max_length=256),
         line: str | None = Query(default=None, max_length=24),
@@ -180,4 +212,5 @@ def register_score_policy(app: FastAPI, settings: Settings, reads, delivery):
                 offset=offset,
             ),
             low_priority=True,
+            request=request,
         )

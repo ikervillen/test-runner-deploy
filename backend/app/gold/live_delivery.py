@@ -46,6 +46,7 @@ class LiveDelivery:
         self.executor, self.settings, self.reads = executor, settings, reads
         self.inflight: dict[tuple, asyncio.Task] = {}
         self.waiters: Counter[asyncio.Task] = Counter()
+        self.analytical: set[asyncio.Task] = set()
         self.warm_task: asyncio.Task | None = None
         self.observer: asyncio.Task | None = None
         self.targets: list[tuple[str, str, str]] = []
@@ -65,7 +66,9 @@ class LiveDelivery:
     ) -> T:
         task = self.inflight.get(key)
         if task is None:
-            if not light and len(self.inflight) >= 64:
+            if (not light and len(self.inflight) >= 64) or (
+                low_priority and len(self.analytical) >= 8
+            ):
                 raise ApplicationError(
                     "SCORE_QUERY_CAPACITY_REACHED",
                     "Capacidad de consulta agotada.",
@@ -83,8 +86,11 @@ class LiveDelivery:
 
             task = asyncio.create_task(read())
             self.inflight[key] = task
+            if low_priority:
+                self.analytical.add(task)
 
             def done(completed):
+                self.analytical.discard(completed)
                 if self.inflight.get(key) is completed:
                     self.inflight.pop(key, None)
                 with suppress(asyncio.CancelledError, Exception):
