@@ -13,6 +13,7 @@ export class ApiRequestError extends Error {
     message: string,
     readonly status: number,
     readonly retryAfter?: string | null,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -32,6 +33,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       `${body.error?.message ?? `Error HTTP ${response.status}`}${requestId}`,
       response.status,
       response.headers?.get("Retry-After"),
+      body.error?.code,
     );
   }
   return (await response.json()) as T;
@@ -49,7 +51,12 @@ async function readLive<T>(
     } catch (error) {
       const retryable =
         error instanceof ApiRequestError
-          ? [429, 502, 503, 504].includes(error.status)
+          ? [429, 502, 503, 504].includes(error.status) &&
+            ![
+              "SIMULATION_ATOMIC_SCOPE_UNAVAILABLE",
+              "ANALYTICAL_QUERY_BUDGET",
+              "SCORE_QUERY_TIMEOUT",
+            ].includes(error.code ?? "")
           : error instanceof TypeError;
       if (!retryable || signal?.aborted || attempt >= retries) throw error;
       const after = error instanceof ApiRequestError && error.retryAfter;
@@ -175,6 +182,7 @@ type ScorePolicyEvent = {
   reason?: string;
 };
 export type ScorePolicyView = {
+  publication_pending?: boolean;
   effective: {
     config_id: string;
     publication_id: string;
@@ -326,10 +334,7 @@ export const api = {
       4,
     ),
   getScorePolicy: (signal?: AbortSignal) =>
-    request<ScorePolicyView>("/api/live/configuration", {
-      signal,
-      cache: "no-store",
-    }),
+    readLive<ScorePolicyView>("/api/live/configuration", signal),
   activateScorePolicy: (proposal: ScoreProposal) =>
     request<{ event: ScorePolicyEvent }>("/api/live/configuration/activate", {
       method: "POST",

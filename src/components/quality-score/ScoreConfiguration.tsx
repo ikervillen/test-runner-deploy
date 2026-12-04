@@ -53,12 +53,14 @@ export function ScoreConfiguration() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [policyError, setPolicyError] = useState("");
   const version = useRef<string>();
   const denied = useCallback(() => {
     version.current = undefined;
     setPolicy(null);
     setDraft({});
     setReview(null);
+    setPolicyError("");
     setError("Autorización de Gold no disponible.");
   }, []);
 
@@ -84,10 +86,11 @@ export function ScoreConfiguration() {
         }
         version.current = identity;
         setPolicy(updated);
+        setPolicyError("");
       } catch (caught) {
         if (!controller.signal.aborted) {
           if (isDenied(caught)) denied();
-          else setError(errorMessage(caught));
+          else setPolicyError(errorMessage(caught));
         }
       } finally {
         pending = false;
@@ -191,9 +194,9 @@ export function ScoreConfiguration() {
   return (
     <main className="space-y-5 px-6 py-6 text-[#182c25]">
       <h1 className="text-3xl font-semibold">Configuración de calidad</h1>
-      {error && (
+      {(error || policyError) && (
         <p role="alert" className="text-sm text-red-800">
-          {error}
+          {error || policyError}
         </p>
       )}
       {notice && (
@@ -201,11 +204,20 @@ export function ScoreConfiguration() {
           {notice}
         </p>
       )}
-      {!policy && !error && (
+      {!policy && !error && !policyError && (
         <p role="status">Consultando la configuración vigente…</p>
       )}
       {policy && (
         <>
+          {policy.publication_pending && (
+            <p
+              role="status"
+              className="rounded border border-amber-300 bg-amber-50 p-2 text-sm"
+            >
+              Mostrando la última configuración acreditada. Gold aún no ha
+              confirmado la configuración de su nueva publicación.
+            </p>
+          )}
           <p className="text-sm">
             Versión Gold{" "}
             <span title={policy.effective.config_id} className="font-mono">
@@ -235,7 +247,11 @@ export function ScoreConfiguration() {
                 <thead>
                   <tr className="border-b border-[#cbd8d1]">
                     <th>Concepto</th>
-                    <th>Vigente</th>
+                    <th>
+                      {policy.publication_pending
+                        ? "Último acreditado"
+                        : "Vigente"}
+                    </th>
                     <th>Editado</th>
                   </tr>
                 </thead>

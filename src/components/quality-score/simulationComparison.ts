@@ -1,5 +1,6 @@
 import {
   api,
+  ApiRequestError,
   type SimulationChange,
   type SimulationFilters,
   type SimulationPoint,
@@ -84,15 +85,35 @@ export async function collectComparison(
       batch = { hours: 4, size: 16 };
     do {
       signal.throwIfAborted();
-      const page = await api.simulateScoreRange(
-        filters,
-        weights,
-        publication,
-        offset,
-        cursor,
-        signal,
-        batch,
-      );
+      let page;
+      for (;;) {
+        try {
+          page = await api.simulateScoreRange(
+            filters,
+            weights,
+            publication,
+            offset,
+            cursor,
+            signal,
+            batch,
+          );
+          break;
+        } catch (error) {
+          if (
+            !(error instanceof ApiRequestError) ||
+            (error.status !== 413 && error.code !== "SCORE_QUERY_TIMEOUT")
+          )
+            throw error;
+          if (batch.hours > 1)
+            batch = {
+              ...batch,
+              hours: Math.max(1, Math.floor(batch.hours / 2)),
+            };
+          else if (batch.size > 1)
+            batch = { ...batch, size: Math.max(1, Math.floor(batch.size / 2)) };
+          else throw error;
+        }
+      }
       signal.throwIfAborted();
       const next = page.next_start?.slice(0, 16);
       const previous = (cursor ?? filters.start).slice(0, 16);

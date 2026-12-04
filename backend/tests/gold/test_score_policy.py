@@ -300,13 +300,23 @@ def test_long_simulation_uses_bounded_slices_and_retains_the_original_pin(gold_a
     assert first["publication"] == snap.publication_id
 
     original_query = score_simulation.query_live
+    changed_refs = False
 
     def newer_pin(settings, publication=None, **kwargs):
         result = original_query(settings, publication, **kwargs)
         if publication is None:
             result.snapshot = replace(
                 result.snapshot,
-                manifest={**result.snapshot.manifest, "publication_id": "b" * 64},
+                manifest={
+                    **result.snapshot.manifest,
+                    "publication_id": "b" * 64,
+                    "tables": [
+                        ref | {"operation_id": "c" * 64}
+                        if changed_refs and ref["name"] == "publication_scope_status"
+                        else ref
+                        for ref in result.snapshot.manifest["tables"]
+                    ],
+                },
             )
         return result
 
@@ -324,8 +334,9 @@ def test_long_simulation_uses_bounded_slices_and_retains_the_original_pin(gold_a
     assert {row["result_id"] for row in first["results"]}.isdisjoint(
         row["result_id"] for row in second["results"]
     )
-    assert len(reads) == 3
+    assert len(reads) == 2
 
+    changed_refs = True
     original_slice = score_simulation._slice
 
     def revised(q, *args):
@@ -395,7 +406,10 @@ def test_simulation_budget_splits_projection_and_components_without_losing_posit
             revisions += 1
         latest = pin if revisions == 1 else f"{revisions:064x}"
         return SimpleNamespace(
-            snapshot=SimpleNamespace(publication_id=publication or latest),
+            snapshot=SimpleNamespace(
+                publication_id=publication or latest,
+                ref=lambda name: {"table_id": name, "delta_version": 1, "operation_id": pin},
+            ),
             total_rows=500_000,
         )
 
@@ -589,3 +603,80 @@ def test_live_publisher_commits_new_weights_only_at_the_scheduled_cut(
     zc = [row for row in snap.rows("quality_score_components") if row["componente"] == "ZC"]
     assert zc and {row["peso"] for row in zc} == {2.75}
     assert configuration(output, base)["score"] == original
+
+
+def test_effective_policy_remains_certified_between_gold_promotion_and_receipt(
+    gold_api, calculation
+):
+    from app.gold.pipeline import run
+
+    client, root = gold_api
+    previous, score, original = base_score(root)
+    policy = ScorePolicy(root, timezone="Europe/Madrid", interval=600)
+    policy.effective(CUTOFF, score["config_id"], publication=previous.publication_id)
+    source, config = calculation
+    advanced = run(
+        source.root,
+        root,
+        bundle=bundle(),
+        config=config,
+        cutoff=CUTOFF + timedelta(minutes=10),
+        environment="test",
+        plant="AV",
+    )["publication_id"]
+    assert advanced != previous.publication_id
+    pending = client.get("/api/live/configuration")
+    assert pending.status_code == 200
+    assert pending.json()["publication_pending"]
+    assert pending.json()["effective"]["publication_id"] == previous.publication_id
+    assert pending.json()["score"] == original["score"]
+    assert not pending.json()["can_activate"]
+    policy.effective(CUTOFF + timedelta(minutes=10), score["config_id"], publication=advanced)
+    ready = client.get("/api/live/configuration").json()
+    assert not ready["publication_pending"]
+    assert ready["effective"]["publication_id"] == advanced
+
+
+def test_catalogue_prioritizes_an_exact_old_production_and_reuses_the_projection(
+    gold_api, monkeypatch
+):
+    from app.gold import simulation_catalog
+
+    client, _ = gold_api
+    monkeypatch.setenv("FENIX_LIVE_T0", (CUTOFF - timedelta(days=1)).isoformat())
+    calls = []
+
+    def catalogue(*args):
+        calls.append(args[2])
+        return [
+            {
+                "production": f"plant:AV21:{1000 + i}",
+                "line": "AV21",
+                "machine": 4,
+                "state": "closed",
+                "model": "same",
+                "segment": "segment",
+                "started": str(i),
+            }
+            for i in reversed(range(45))
+        ]
+
+    monkeypatch.setattr(simulation_catalog, "_dimensions", catalogue)
+    first = client.get(
+        "/api/live/configuration/productions", params={"field": "production", "text": "1000"}
+    )
+    assert first.status_code == 200, first.text
+    data = first.json()
+    assert data["rows"][0]["production"] == "plant:AV21:1000"
+    second = client.get(
+        "/api/live/configuration/productions",
+        params={
+            "field": "production",
+            "text": "1000",
+            "offset": data["next_offset"],
+            "publication": data["publication"],
+        },
+    )
+    assert second.status_code == 200
+    assert len(second.json()["rows"]) == 20
+    assert len(calls) == 1

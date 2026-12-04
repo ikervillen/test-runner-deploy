@@ -8,10 +8,15 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import {
   api,
+  ApiRequestError,
   type SimulationPoint,
   type SimulationProduction,
 } from "@/services/api";
-import { comparisonGroups, type ComparisonRun } from "./simulationComparison";
+import {
+  collectComparison,
+  comparisonGroups,
+  type ComparisonRun,
+} from "./simulationComparison";
 import { SimulationComparisonResult } from "./SimulationComparisonResult";
 import { SimulationProductionSelector } from "./SimulationProductionSelector";
 
@@ -175,4 +180,50 @@ it("selects three productions and renders separate and joint charts with indepen
   ).not.toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Gráficos separados" }));
   expect(screen.getAllByRole("img")).toHaveLength(3);
+});
+
+it("shrinks a rejected initial page and preserves one publication across both productions", async () => {
+  const prior = production("one", "AV31", 7);
+  const recent = production("two", "AV31", 8);
+  const page = vi
+    .spyOn(api, "simulateScoreRange")
+    .mockRejectedValueOnce(new ApiRequestError("limit", 413))
+    .mockRejectedValueOnce(
+      new ApiRequestError("timeout", 504, null, "SCORE_QUERY_TIMEOUT"),
+    )
+    .mockImplementation(async (filter, _weights, pin) => ({
+      publication: pin ?? "pin",
+      results: [point(last, filter.production === "one" ? prior : recent)],
+      complete: 1,
+      incomplete: 0,
+      unavailable: 0,
+      through: last,
+      next_start: null,
+      next_offset: null,
+    }));
+  const cases = [prior, recent].map((row) => ({
+    start: first,
+    end: last,
+    line: row.line,
+    machine: row.machine,
+    model: null,
+    production: row.production,
+    mode: "production" as const,
+  }));
+  const result = await collectComparison(
+    cases,
+    [prior, recent],
+    {},
+    "pin",
+    new AbortController().signal,
+    vi.fn(),
+  );
+  expect(page.mock.calls.map((call) => call[6]?.hours)).toEqual([4, 2, 1, 4]);
+  expect(page.mock.calls.map((call) => call[2])).toEqual([
+    "pin",
+    "pin",
+    "pin",
+    "pin",
+  ]);
+  expect(result.results.map((item) => item.production)).toEqual(["one", "two"]);
 });
