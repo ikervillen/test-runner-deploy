@@ -5,6 +5,7 @@ import pytest
 from deltalake import DeltaTable
 
 from app.gold import publications
+from app.gold.common import read_json
 from app.gold.publications import Publisher, Snapshot
 
 TABLE = "mia_rejections"
@@ -125,3 +126,63 @@ def test_live_mia_replaces_temporal_scope_and_recovers_committed_work(
     publish([], "4", scope)
     remaining = {r["id_observacion"] for r in Snapshot.open(root).rows(TABLE)}
     assert remaining == rows.keys() - {"new"}
+
+
+@pytest.mark.parametrize("crash_stage", ["prepared", f"commit:{TABLE}"])
+def test_new_live_writer_recovers_a_journal_left_by_the_merge_writer(
+    tmp_path, monkeypatch, crash_stage
+):
+    pytest.importorskip("ingesta_delta_lake")
+    from app.gold.evidence import Evidence, save
+
+    snap = save(tmp_path / "input", {"lane": "live", "environment": "test", "plant": "AV"}, {})
+    root = tmp_path / "gold"
+    spot = tmp_path / "facts.sqlite"
+    table_path = root / "tables" / TABLE
+    bounds = (("production", CUT, CUT + timedelta(minutes=10)),)
+    original = rejection("existing", "production", count=1)
+    corrected = {**original, "rechazos": 4}
+
+    def publish(evidence, rows, cutoff, *, scope=None, failpoint=None):
+        return Publisher(root, environment="test", plant="AV", failpoint=failpoint).publish(
+            evidence,
+            Facts(spot, rows),
+            config_id="cfg",
+            cutoff=cutoff,
+            coverage=[],
+            fact_bounds=scope,
+        )
+
+    first = publish(snap, [original], "before")
+    before = DeltaTable(table_path).version()
+
+    def crash(stage):
+        if stage == crash_stage:
+            raise RuntimeError("interrupted legacy operation")
+
+    with monkeypatch.context() as legacy:
+        # Select the previous MERGE path in memory. The persisted input remains Live.
+        legacy.setitem(snap.document, "lane", "legacy")
+        with pytest.raises(RuntimeError, match="interrupted legacy operation"):
+            publish(snap, [corrected], "retry", scope=bounds, failpoint=crash)
+
+    assert Snapshot.open(root).publication_id == first["publication_id"]
+    pending = [
+        read_json(path)
+        for path in (root / "operations").glob("*.json")
+        if path.stem != first["publication_id"]
+    ]
+    assert len(pending) == 1
+    assert pending[0]["state"] == "PREPARED"
+    assert pending[0]["receipts"] == {}
+    assert DeltaTable(table_path).version() == before + (crash_stage != "prepared")
+
+    reopened = Evidence.open(snap.root, snap.publication_id)
+    recovered = publish(reopened, [corrected], "retry", scope=bounds)
+    assert recovered["publication_id"] == pending[0]["operation_id"]
+    assert Snapshot.open(root).rows(TABLE)[0]["rechazos"] == 4
+    assert DeltaTable(table_path).version() == before + 1
+    assert DeltaTable(table_path).history(1)[0]["operation"] == (
+        "WRITE" if crash_stage == "prepared" else "MERGE"
+    )
+    assert publish(reopened, [corrected], "retry", scope=bounds)["status"] == "UNCHANGED"
