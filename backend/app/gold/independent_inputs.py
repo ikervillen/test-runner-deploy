@@ -893,15 +893,16 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     return evidence
 
 
-def release_stale_inputs(storage) -> tuple[int, int]:
+def release_stale_inputs(storage) -> tuple[int, int, int]:
     """Remove input files no longer needed to calculate, publish, or recover.
 
-    Keeps the current generation, the previous one, the published input pin,
-    a pending operation, and an open reconciliation base. If the published
-    pin cannot be read, nothing is deleted.
+    Keeps the current generation, the previous one, a reader pin, the published
+    input, a pending operation and an open reconciliation base. A pin that
+    cannot be read blocks deletion. Automatic cleanup stays off until
+    FENIX_RELEASE=apply, and each pass unlinks at most 200 files.
     """
     from .common import IntegrityError, read_json
-    from .evidence import release_unreferenced
+    from .evidence import automatic_release
     from .publications import envelope
 
     root = storage.gold
@@ -911,27 +912,38 @@ def release_stale_inputs(storage) -> tuple[int, int]:
         try:
             _, manifest = envelope(published)
         except (OSError, ValueError, IntegrityError):
-            return (0, 0)
+            return (0, 0, 0)
         pinned = manifest.get("input_publication_id")
         if isinstance(pinned, str):
             keep.add(pinned)
     operations = published / "operations"
     if operations.is_dir():
-        for path in operations.glob("*.json"):
-            operation = read_json(path)
+        for path in sorted(operations.glob("*.json")):
+            try:
+                operation = read_json(path)
+            except (OSError, ValueError, IntegrityError):
+                return (0, 0, 0)
             if operation.get("state") == "ACKNOWLEDGED":
                 continue
             pinned = operation.get("input_publication_id")
-            if isinstance(pinned, str):
-                keep.add(pinned)
+            if not isinstance(pinned, str):
+                return (0, 0, 0)
+            keep.add(pinned)
     active = root / "checkpoint" / "reconciliation" / "active.json"
     if active.is_file():
-        pinned = read_json(active).get("base")
-        if isinstance(pinned, str):
-            keep.add(pinned)
+        try:
+            pinned = read_json(active).get("base")
+        except (OSError, ValueError, IntegrityError):
+            return (0, 0, 0)
+        if not isinstance(pinned, str):
+            return (0, 0, 0)
+        keep.add(pinned)
     if not (root / "inputs" / "current.json").is_file():
-        return (0, 0)
-    return release_unreferenced(root / "inputs", keep, apply=True)
+        return (0, 0, 0)
+    try:
+        return automatic_release(root / "inputs", keep)
+    except IntegrityError:
+        return (0, 0, 0)
 
 
 def cutoff(evidence):

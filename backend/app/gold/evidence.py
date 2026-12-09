@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from itertools import groupby, islice
 from pathlib import Path
+from uuid import uuid4
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -280,19 +283,37 @@ def _remember(root, ref, files: set[Path]) -> None:
     if path.suffix != ".json":
         return
     node = read_json(path, max_bytes=max(PAGE_LIMIT, MAX_MANIFEST_BYTES))
+    if digest(node) != ref.get("hash"):
+        raise IntegrityError("Gold input pin is corrupt")
     for part in node.get("parts", []):
         _remember(root, part, files)
     for child in node.get("children", {}).values():
         _remember(root, child, files)
 
 
+def _publication_id(value) -> str:
+    if (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    ):
+        return value
+    raise IntegrityError("Gold input pin is incomplete")
+
+
 def referenced_files(root, identity: str) -> set[Path]:
     """Files one input publication needs, including packed pages and the fragment index."""
     files: set[Path] = set()
     manifest = root / f"{identity}.json"
+    if not manifest.is_file():
+        raise IntegrityError("Gold input pin is missing")
     files.add(manifest.resolve())
     document = read_json(manifest, max_bytes=MAX_MANIFEST_BYTES)
+    if digest(document) != identity or "tables" not in document:
+        raise IntegrityError("Gold input pin is corrupt")
     for ref in document["tables"]:
+        if not isinstance(ref, dict):
+            raise IntegrityError("Gold input pin is incomplete")
         for part in ref.get("parts", []):
             _remember(root, part, files)
         for page in ref.get("parts_pages", []):
@@ -301,30 +322,68 @@ def referenced_files(root, identity: str) -> set[Path]:
             _remember(root, ref["parts_root"], files)
         for node in ref.get("family_roots", {}).values():
             _remember(root, node, files)
+    missing = [path for path in files if not path.is_file()]
+    if missing:
+        raise IntegrityError("Gold input pin is incomplete")
     return files
 
 
-def release_unreferenced(
-    root, keep: set[str] | None = None, *, apply: bool = False
-) -> tuple[int, int]:
-    """Drop input generations that current, the previous pin, and `keep` do not use.
+def reader_pins(root) -> set[str]:
+    """Publication ids held by a concurrent reader. An unreadable pin blocks deletion."""
+    folder = root / "readers"
+    if not folder.is_dir():
+        return set()
+    pins = set()
+    for path in sorted(folder.glob("*.json")):
+        try:
+            value = read_json(path)
+        except (OSError, ValueError, IntegrityError) as exc:
+            raise IntegrityError("Gold input reader pin is unreadable") from exc
+        pins.add(_publication_id(value.get("publication_id") if isinstance(value, dict) else None))
+    return pins
 
-    `apply` false is the dry-run: the same file and byte counts, without unlinking.
-    A missing required manifest aborts before any deletion.
+
+@contextmanager
+def pin_reader(root, publication_id: str):
+    """Keep this generation while the caller still reads it."""
+    folder = root / "readers"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{uuid4().hex}.json"
+    atomic_json(path, {"publication_id": publication_id})
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def release_unreferenced(
+    root, keep: set[str] | None = None, *, apply: bool = False, limit: int | None = None
+) -> tuple[int, int, int]:
+    """Drop input generations that no retained pin uses.
+
+    Returns files, logical bytes and physical bytes. A hard link counts as logical
+    only: the other name still holds the bytes. `apply` false deletes nothing.
+    `limit` stops after that many files so one pass cannot stall the ten-minute
+    cycle; the next pass continues because those files are already gone.
+    A missing, corrupt or unknown pin aborts before any unlink.
     """
-    pointer = read_json(root / "current.json")
-    required = {pointer["publication_id"]}
-    previous = pointer.get("previous_publication_id")
-    if isinstance(previous, str):
-        required.add(previous)
-    if keep:
-        required.update(keep)
-    referenced: set[Path] = set()
-    for identity in sorted(required):
-        if not (root / f"{identity}.json").is_file():
-            raise IntegrityError("Gold input pin is missing")
-        referenced.update(referenced_files(root, identity))
-    removed = released = 0
+    try:
+        pointer = read_json(root / "current.json")
+        required = {_publication_id(pointer.get("publication_id"))}
+        previous = pointer.get("previous_publication_id")
+        if previous is not None:
+            required.add(_publication_id(previous))
+        if keep:
+            required.update(_publication_id(identity) for identity in keep)
+        required.update(reader_pins(root))
+        referenced: set[Path] = set()
+        for identity in sorted(required):
+            referenced.update(referenced_files(root, identity))
+    except IntegrityError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise IntegrityError("Gold input pin is incomplete") from exc
+    removed = logical = physical = 0
     candidates = (
         (root, "*.json"),
         (root / "data", "*.parquet"),
@@ -335,13 +394,28 @@ def release_unreferenced(
         if not folder.is_dir():
             continue
         for path in folder.glob(pattern):
+            if limit is not None and removed >= limit:
+                return removed, logical, physical
             if path.name == "current.json" or path.resolve() in referenced:
                 continue
+            info = path.stat()
             removed += 1
-            released += path.stat().st_size
+            logical += info.st_size
+            if info.st_nlink == 1:
+                physical += info.st_size
             if apply:
                 path.unlink()
-    return removed, released
+    return removed, logical, physical
+
+
+def automatic_release(root, keep: set[str] | None = None) -> tuple[int, int, int]:
+    """Live cycle hook. Off until FENIX_RELEASE=apply; dry-run never unlinks."""
+    mode = os.environ.get("FENIX_RELEASE", "off")
+    if mode == "off":
+        return (0, 0, 0)
+    if mode not in {"dry-run", "apply"}:
+        raise IntegrityError("FENIX_RELEASE must be off, dry-run or apply")
+    return release_unreferenced(root, keep, apply=mode == "apply", limit=200)
 
 
 class Evidence:
