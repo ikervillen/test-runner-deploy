@@ -13,6 +13,7 @@ from . import (
     lista_ar,
     lista_defectos,
     lista_rech,
+    mia_defect_catalog,
     modelos,
     mp9,
     status,
@@ -51,6 +52,15 @@ AR_SCHEMA = pa.schema(
         pa.field("codigo_tipo_ar", pa.int64(), nullable=False),
         pa.field("descripcion", pa.string(), nullable=False),
         pa.field("codigo_agrupacion", pa.int64(), nullable=False),
+    ]
+)
+MIA_DEFECT_SCHEMA = pa.schema(
+    [
+        pa.field("clave_defecto_mia", pa.string(), nullable=False),
+        pa.field("id_defecto_fenix", pa.int64(), nullable=False),
+        pa.field("codigo_defecto", pa.int64(), nullable=False),
+        pa.field("codigo_zona", pa.int64(), nullable=False),
+        pa.field("descripcion", pa.string(), nullable=False),
     ]
 )
 
@@ -125,6 +135,14 @@ CONTRACTS = {
         tipos_ar.decide,
         tipos_ar.content_hash,
         tipos_ar.statistics,
+    ),
+    mia_defect_catalog.FAMILY: DictionaryContract(
+        mia_defect_catalog.CONTRACT,
+        MIA_DEFECT_SCHEMA,
+        mia_defect_catalog.parse,
+        mia_defect_catalog.decide,
+        mia_defect_catalog.content_hash,
+        mia_defect_catalog.statistics,
     ),
     "MP9_CAMBIO_MODELO": TemporalContract(mp9.CONTRACT, mp9.SCHEMA, mp9.content_hash),
     "CATALOGO_PRODUCCIONES": TemporalContract(
