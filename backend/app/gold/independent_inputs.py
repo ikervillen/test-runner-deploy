@@ -271,6 +271,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 and not previous.document.get("older_retry_scan")
             )
         ):
+            release_stale_inputs(storage)
             return previous
 
     @cache
@@ -879,7 +880,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     doc["source_vector"] = vector
     for family in incremental:
         del tables[family]
-    return save(
+    evidence = save(
         storage.gold / "inputs",
         doc,
         tables,
@@ -888,6 +889,49 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         fact_refs=(ref for ref, _, _ in incremental.values()),
         lineage_refs=(part for _, parts, _ in incremental.values() for part in parts),
     )
+    release_stale_inputs(storage)
+    return evidence
+
+
+def release_stale_inputs(storage) -> tuple[int, int]:
+    """Remove input files no longer needed to calculate, publish, or recover.
+
+    Keeps the current generation, the previous one, the published input pin,
+    a pending operation, and an open reconciliation base. If the published
+    pin cannot be read, nothing is deleted.
+    """
+    from .common import IntegrityError, read_json
+    from .evidence import release_unreferenced
+    from .publications import envelope
+
+    root = storage.gold
+    published = root / "published"
+    keep: set[str] = set()
+    if (published / "current.json").exists():
+        try:
+            _, manifest = envelope(published)
+        except (OSError, ValueError, IntegrityError):
+            return (0, 0)
+        pinned = manifest.get("input_publication_id")
+        if isinstance(pinned, str):
+            keep.add(pinned)
+    operations = published / "operations"
+    if operations.is_dir():
+        for path in operations.glob("*.json"):
+            operation = read_json(path)
+            if operation.get("state") == "ACKNOWLEDGED":
+                continue
+            pinned = operation.get("input_publication_id")
+            if isinstance(pinned, str):
+                keep.add(pinned)
+    active = root / "checkpoint" / "reconciliation" / "active.json"
+    if active.is_file():
+        pinned = read_json(active).get("base")
+        if isinstance(pinned, str):
+            keep.add(pinned)
+    if not (root / "inputs" / "current.json").is_file():
+        return (0, 0)
+    return release_unreferenced(root / "inputs", keep, apply=True)
 
 
 def cutoff(evidence):

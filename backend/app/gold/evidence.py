@@ -7,6 +7,7 @@ import json
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from itertools import groupby, islice
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -257,8 +258,90 @@ def save(root, document, tables, *, window_seconds=None, reuse=None, fact_refs=(
     path = root / f"{identity}.json"
     immutable_json(path, payload, max_bytes=MAX_MANIFEST_BYTES)
     evidence = Evidence.open(root, identity)
-    atomic_json(root / "current.json", {"publication_id": identity})
+    previous_id = None
+    pointer_path = root / "current.json"
+    if pointer_path.exists():
+        previous_id = read_json(pointer_path).get("publication_id")
+    if previous_id != identity:
+        pointer = {"publication_id": identity}
+        if previous_id:
+            pointer["previous_publication_id"] = previous_id
+        atomic_json(pointer_path, pointer)
     return evidence
+
+
+def _remember(root, ref, files: set[Path]) -> None:
+    if not isinstance(ref, dict) or "uri" not in ref:
+        return
+    path = within(root, ref["uri"])
+    if path in files:
+        return
+    files.add(path)
+    if path.suffix != ".json":
+        return
+    node = read_json(path, max_bytes=max(PAGE_LIMIT, MAX_MANIFEST_BYTES))
+    for part in node.get("parts", []):
+        _remember(root, part, files)
+    for child in node.get("children", {}).values():
+        _remember(root, child, files)
+
+
+def referenced_files(root, identity: str) -> set[Path]:
+    """Files one input publication needs, including packed pages and the fragment index."""
+    files: set[Path] = set()
+    manifest = root / f"{identity}.json"
+    files.add(manifest.resolve())
+    document = read_json(manifest, max_bytes=MAX_MANIFEST_BYTES)
+    for ref in document["tables"]:
+        for part in ref.get("parts", []):
+            _remember(root, part, files)
+        for page in ref.get("parts_pages", []):
+            _remember(root, page, files)
+        if ref.get("parts_root"):
+            _remember(root, ref["parts_root"], files)
+        for node in ref.get("family_roots", {}).values():
+            _remember(root, node, files)
+    return files
+
+
+def release_unreferenced(
+    root, keep: set[str] | None = None, *, apply: bool = False
+) -> tuple[int, int]:
+    """Drop input generations that current, the previous pin, and `keep` do not use.
+
+    `apply` false is the dry-run: the same file and byte counts, without unlinking.
+    A missing required manifest aborts before any deletion.
+    """
+    pointer = read_json(root / "current.json")
+    required = {pointer["publication_id"]}
+    previous = pointer.get("previous_publication_id")
+    if isinstance(previous, str):
+        required.add(previous)
+    if keep:
+        required.update(keep)
+    referenced: set[Path] = set()
+    for identity in sorted(required):
+        if not (root / f"{identity}.json").is_file():
+            raise IntegrityError("Gold input pin is missing")
+        referenced.update(referenced_files(root, identity))
+    removed = released = 0
+    candidates = (
+        (root, "*.json"),
+        (root / "data", "*.parquet"),
+        (root / "index", "*.json"),
+        (root / "index" / "tree", "*.json"),
+    )
+    for folder, pattern in candidates:
+        if not folder.is_dir():
+            continue
+        for path in folder.glob(pattern):
+            if path.name == "current.json" or path.resolve() in referenced:
+                continue
+            removed += 1
+            released += path.stat().st_size
+            if apply:
+                path.unlink()
+    return removed, released
 
 
 class Evidence:
