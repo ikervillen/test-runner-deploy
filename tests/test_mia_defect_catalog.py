@@ -20,7 +20,10 @@ def test_original_mia_catalog_preserves_zone_and_replays_without_writes(config):
     rows = {r["clave_defecto_mia"]: r for r in table.to_pyarrow_table().to_pylist()}
     assert rows["1:15"]["descripcion"] == "Pared"
     assert rows["1:15"]["id_defecto_fenix"] == 16
+    assert rows["1:15"]["codigo_defecto"] == 15
+    assert rows["1:15"]["codigo_zona"] == 1
     assert rows["0:15"]["descripcion"] == "Pared ZC"
+    assert rows["0:15"]["codigo_zona"] == 0
     assert rows["1:12"]["descripcion"] == "Ovalización"
     assert len(list(cfg.bronze_root.rglob("*.csv"))) == 1
     assert run(cfg)["status"] == "NO_CHANGE"

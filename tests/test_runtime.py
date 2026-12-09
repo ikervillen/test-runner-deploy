@@ -249,9 +249,33 @@ def test_image_selftest_runs_real_delta_recovery_without_test_dependencies():
 
 
 def test_runtime_cli_describe_and_report_failure(mounted, capsys):
+    from ingesta_delta_lake.contracts import MIA_DEFECT_SCHEMA, get_contract
+    from ingesta_delta_lake.live_epoch import BOOTSTRAP
+    from ingesta_delta_lake.sources import SILVER_EXPORTS
+    from ingesta_delta_lake.workers import PHASES
+
     assert runtime.main(["describe"]) == 0
     value = json.loads(capsys.readouterr().out)
-    assert len(value["contracts"]) == 13
+    contracts = value["contracts"]
+    family = "SIP_MP9_DEFECTO_MIA"
+    contract = get_contract(family)
+    published = contracts[family]
+    # Bronze captures the exact suffix, Silver publishes this contract, Gold reads
+    # codigo_defecto with codigo_zona == 1. The family name is the join key.
+    assert set(contracts) == set(runtime.ORDER)
+    assert family in SILVER_EXPORTS
+    assert family in BOOTSTRAP
+    assert any(family in phase for phase in PHASES)
+    assert published["name"] == contract.name == "sip_mp9_defecto_mia_aiala_v1"
+    assert contract.key == "clave_defecto_mia"
+    assert published["schema"] == str(MIA_DEFECT_SCHEMA)
+    assert [field.name for field in MIA_DEFECT_SCHEMA] == [
+        "clave_defecto_mia",
+        "id_defecto_fenix",
+        "codigo_defecto",
+        "codigo_zona",
+        "descripcion",
+    ]
     assert runtime.main(["check"]) == 3
     assert json.loads(capsys.readouterr().err)["status"] == "FAILED"
 
