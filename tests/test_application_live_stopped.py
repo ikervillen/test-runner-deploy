@@ -184,6 +184,14 @@ $env:FENIX_SITE = ''
 $env:FENIX_DOCKER_CONTEXT = 'fixture'
 $data = Get-Content -LiteralPath (Join-Path $FixtureRoot 'fixture.json') -Raw | ConvertFrom-Json
 $global:started = @{}
+function Get-FileHash($LiteralPath, $Algorithm) {
+    if ($Algorithm -ne 'SHA256') { throw 'Unexpected algorithm' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        @{ Hash = [BitConverter]::ToString($sha.ComputeHash(
+            [IO.File]::ReadAllBytes($LiteralPath))).Replace('-', '') }
+    } finally { $sha.Dispose() }
+}
 function docker {
     $global:LASTEXITCODE = 0
     $command = $args[2]
