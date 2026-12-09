@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from . import fragment_delta, scoped_reconciliation
 from .ar_units import AR_UNIT_RULE
+from .catalogs import MIA_DEFECT_FAMILY
 from .common import IntegrityError, digest
 from .evidence import OPERATIONS, attribution, operational_expression, registry, save
 from .lanes import hour_holding
@@ -409,13 +410,16 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
             reconciled[family] = {k: state[k] for k in ("examined", "peak_rows", "retained")}
     cases, scanned, logical_rows, materialized = {}, 0, 0, 0
     reused_catalogues = []
+    has_mia_catalog = lane == "live" and MIA_DEFECT_FAMILY in silver_refs
+    families = (*FAMILIES, MIA_DEFECT_FAMILY) if has_mia_catalog else FAMILIES
     prior_proofs = (
-        previous.proofs(max_rows=policy.read_max_rows, families=set(FAMILIES) - incremental.keys())
+        previous.proofs(max_rows=policy.read_max_rows, families=set(families) - incremental.keys())
         if lane == "live" and previous
         else None
     )
     incremental_families = set(incremental)
-    for family in FAMILIES:
+    previous_names = {r["name"] for r in previous.manifest["tables"]} if previous else set()
+    for family in families:
         view = views["operations" if family in OPERATIONS else "references"]
         if family in incremental:
             _, _, scanned_rows = incremental[family]
@@ -424,6 +428,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
             lane == "live"
             and family not in OPERATIONS
             and previous
+            and family in previous_names
             and "silver_refs" in previous.document
             and previous.document["archive"] == archive_id
             and previous.document["silver_refs"].get(family) == silver_refs.get(family)
