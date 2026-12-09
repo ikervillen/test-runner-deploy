@@ -1,8 +1,11 @@
 """Lane-owned lot journal and immutable handoff; no shared mutable control database."""
 
 import json
+import os
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .common import IntegrityError, digest
@@ -132,34 +135,79 @@ def _index_files(root, ref, files):
         _index_files(root, child, files)
 
 
-def release_lot_files(root, *, apply=False):
-    """Drop lot manifests, pages and records that current and previous do not use.
+def _reader_pins(root):
+    folder = root / "readers"
+    if not folder.is_dir():
+        return set()
+    pins = set()
+    for path in sorted(folder.glob("*.json")):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            identity = value["publication_id"]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise IntegrityError("Lot reader pin is unreadable") from exc
+        if not valid_hash(identity):
+            raise IntegrityError("Lot reader pin is incomplete")
+        pins.add(identity)
+    return pins
 
-    `apply` false reports the file count and logical bytes without unlinking.
+
+@contextmanager
+def pin_reader(root, publication_id):
+    """Keep this lot generation while Gold is still reading it."""
+    folder = root / "readers"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{uuid4().hex}.json"
+    atomic_json(path, {"publication_id": publication_id})
+    try:
+        yield path
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def release_lot_files(root, *, apply=False, limit=None):
+    """Drop lot files that current, previous and reader pins do not use.
+
+    Returns files, logical bytes and physical bytes. A hard link is logical
+    only. `limit` stops the pass so one publication cannot unlink the whole
+    history. A missing or corrupt pin aborts before any unlink.
     """
     pointer_path = root / "current.json"
     if not pointer_path.is_file():
-        return 0, 0
-    pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
-    required = {pointer["publication_id"]}
-    previous = pointer.get("previous_publication_id")
-    if isinstance(previous, str):
-        required.add(previous)
-    referenced, seen = set(), set()
-    for identity in sorted(required):
-        _lot_files(root, identity, referenced, seen)
-    removed = released = 0
+        return 0, 0, 0
+    try:
+        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+        required = {pointer["publication_id"]}
+        previous = pointer.get("previous_publication_id")
+        if isinstance(previous, str):
+            required.add(previous)
+        required.update(_reader_pins(root))
+        if any(not valid_hash(identity) for identity in required):
+            raise IntegrityError("Lot rollback pin is incomplete")
+        referenced, seen = set(), set()
+        for identity in sorted(required):
+            _lot_files(root, identity, referenced, seen)
+    except IntegrityError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise IntegrityError("Lot rollback pin is incomplete") from exc
+    removed = logical = physical = 0
     for folder in (root, root / "records", root / "pages"):
         if not folder.is_dir():
             continue
         for path in folder.glob("*.json"):
+            if limit is not None and removed >= limit:
+                return removed, logical, physical
             if path.name == "current.json" or path.resolve() in referenced:
                 continue
+            info = path.stat()
             removed += 1
-            released += path.stat().st_size
+            logical += info.st_size
+            if info.st_nlink == 1:
+                physical += info.st_size
             if apply:
                 path.unlink()
-    return removed, released
+    return removed, logical, physical
 
 
 def _commit_pointer(root, publication_id):
@@ -172,7 +220,12 @@ def _commit_pointer(root, publication_id):
         if previous_id:
             pointer["previous_publication_id"] = previous_id
         atomic_json(path, pointer)
-    release_lot_files(root, apply=True)
+    mode = os.environ.get("FENIX_RELEASE", "off")
+    if mode == "off":
+        return
+    if mode not in {"dry-run", "apply"}:
+        raise IntegrityError("FENIX_RELEASE must be off, dry-run or apply")
+    release_lot_files(root, apply=mode == "apply", limit=200)
 
 
 class LotJournal:

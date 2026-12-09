@@ -4,7 +4,7 @@ import json
 
 from ingesta_delta_lake.common import digest
 from ingesta_delta_lake.pipeline_lot_index import LOT_SCHEMA, LotIndex
-from ingesta_delta_lake.pipeline_lots import _commit_pointer, release_lot_files
+from ingesta_delta_lake.pipeline_lots import _commit_pointer, pin_reader, release_lot_files
 from ingesta_delta_lake.pipeline_publications import immutable_json
 from ingesta_delta_lake.runtime import atomic_json
 
@@ -27,7 +27,8 @@ def _publish(root, lots_root):
     return identity
 
 
-def test_third_lot_generation_releases_the_unreferenced_pages_and_records(tmp_path):
+def test_third_lot_generation_releases_the_unreferenced_pages_and_records(tmp_path, monkeypatch):
+    monkeypatch.setenv("FENIX_RELEASE", "apply")
     root = tmp_path / "lots"
     index = LotIndex(root / "pages")
     records = root / "records"
@@ -75,7 +76,7 @@ def test_third_lot_generation_releases_the_unreferenced_pages_and_records(tmp_pa
     assert not (root / f"{first}.json").exists()
     assert (root / f"{second}.json").is_file()
     assert (root / f"{third}.json").is_file()
-    assert release_lot_files(root, apply=False) == (0, 0)
+    assert release_lot_files(root, apply=False) == (0, 0, 0)
 
     two_generations = after[0]
     for step in range(10):
@@ -91,7 +92,32 @@ def test_third_lot_generation_releases_the_unreferenced_pages_and_records(tmp_pa
 
     orphan = root / "records" / f"{digest('orphan')}.json"
     orphan.write_bytes(b"x" * 4096)
-    assert release_lot_files(root, apply=False) == (1, 4096)
-    assert release_lot_files(root, apply=True) == (1, 4096)
+    assert release_lot_files(root, apply=False) == (1, 4096, 4096)
+    assert release_lot_files(root, apply=True) == (1, 4096, 4096)
     assert not orphan.exists()
-    assert release_lot_files(root, apply=False) == (0, 0)
+    assert release_lot_files(root, apply=False) == (0, 0, 0)
+
+
+def test_gold_reads_generation_a_while_ingesta_publishes_b_and_c(tmp_path, monkeypatch):
+    from ingesta_delta_lake.pipeline_lot_index import checked_json
+
+    monkeypatch.setenv("FENIX_RELEASE", "apply")
+    root = tmp_path / "lots"
+    index = LotIndex(root / "pages")
+    records = root / "records"
+    records.mkdir(parents=True)
+    lot_id = digest("lot")
+    record = digest(("record", "a"))
+    immutable_json(records / f"{record}.json", {"lot_id": lot_id, "n": "a"})
+    root_a = index.update(None, {lot_id: [record, False]})
+    generation_a = _publish(root, root_a)
+    current_root = root_a
+    with pin_reader(root, generation_a):
+        for name in ("b", "c"):
+            replacement = digest(("record", name))
+            immutable_json(records / f"{replacement}.json", {"lot_id": lot_id, "n": name})
+            current_root = index.update(current_root, {lot_id: [replacement, True]})
+            _publish(root, current_root)
+        assert checked_json(root, generation_a)["lots_root"] == root_a
+    release_lot_files(root, apply=True)
+    assert not (root / f"{generation_a}.json").exists()
