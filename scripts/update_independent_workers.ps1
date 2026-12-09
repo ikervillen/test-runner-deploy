@@ -7,6 +7,7 @@ param(
     [switch]$FreshLive,
     [switch]$ApplicationLive,
     [switch]$IncludeIngestion,
+    [switch]$CorporateLan,
     [switch]$FrontendOnly,
     [switch]$ApplicationOnly,
     [switch]$GoldOnly,
@@ -20,20 +21,19 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $profile = Get-Content -LiteralPath (Join-Path $root 'deployment/independent.example.json') -Raw | ConvertFrom-Json
 $sitePath = $env:FENIX_SITE
 $hasSite = $sitePath -and (Test-Path -LiteralPath $sitePath -PathType Leaf)
-if (($ApplicationLive -or $ApplicationOnly -or $FrontendOnly) -and -not $hasSite) {
+if (($ApplicationOnly -or $FrontendOnly) -and -not $hasSite) {
     throw 'FENIX_SITE debe apuntar al JSON de sitio del servidor para actualizar el frontend.'
 }
 if (-not $hasSite) { $sitePath = Join-Path $root 'deployment/site.example.json' }
 $site = Get-Content -LiteralPath $sitePath -Raw | ConvertFrom-Json
-if (($ApplicationLive -or $ApplicationOnly -or $FrontendOnly) -and
-    [string]::IsNullOrWhiteSpace([string]$site.frontend_bind_address)) {
-    throw 'Configura explícitamente frontend_bind_address en el JSON de sitio.'
-}
 $context = if ($hasSite) { $site.docker_context } else { $env:FENIX_DOCKER_CONTEXT }
 if (-not $context) { throw 'No se ha configurado el contexto Docker.' }
 $project = $profile.project
 if ($FreshLive -and -not $LiveFlowOnly) { throw 'FreshLive requiere LiveFlowOnly.' }
 if ($IncludeIngestion -and -not $ApplicationLive) { throw 'IncludeIngestion requiere ApplicationLive.' }
+if ($CorporateLan -and -not ($ApplicationLive -or $ApplicationOnly -or $FrontendOnly)) {
+    throw 'CorporateLan requiere un despliegue de la aplicación.'
+}
 if ($FrontendOnly -or $ApplicationOnly) {
     if (($FrontendOnly -and $ApplicationOnly) -or $ApplicationLive -or $LiveFlowOnly -or $GoldOnly -or $IncludeGoldHistory -or $IncludeBackend -or $Immediate) {
         throw 'El despliegue de la aplicación no admite opciones de workers.'
@@ -66,8 +66,11 @@ function Invoke-Docker {
 }
 
 function Get-FrontendBinding($Backend) {
-    $address = '127.0.0.1'
-    if ($site.frontend_bind_address) { $address = [string]$site.frontend_bind_address }
+    if (-not $hasSite) { throw 'FENIX_SITE debe apuntar al JSON de sitio del servidor.' }
+    $address = if ($CorporateLan) { '192.168.10.37' } else { [string]$site.frontend_bind_address }
+    if ([string]::IsNullOrWhiteSpace($address)) {
+        throw 'Configura explícitamente frontend_bind_address en el JSON de sitio.'
+    }
     if ($address -eq '127.0.0.1') { return "${address}:$($profile.api_port):8080" }
     $ip = $null
     if (-not [Net.IPAddress]::TryParse($address, [ref]$ip) -or
@@ -77,6 +80,18 @@ function Get-FrontendBinding($Backend) {
     }
     if ($Backend.Config.Env -cnotcontains 'APP_AUTH_MODE=disabled') {
         throw 'El acceso directo por LAN requiere confirmar el modo sin autenticación. El modo proxy requiere su pasarela corporativa.'
+    }
+    $nic = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $address -ErrorAction Stop
+    if ($CorporateLan) {
+        # Aiala TCP/8011 is authorized and filtered by the corporate network.
+        Write-Host "Fenix LAN: $address TCP/$($profile.api_port), control de acceso corporativo."
+        return "${address}:$($profile.api_port):8080"
+    }
+    $connection = Get-NetConnectionProfile -InterfaceIndex $nic.InterfaceIndex -ErrorAction Stop
+    $network = switch ([string]$connection.NetworkCategory) {
+        'DomainAuthenticated' { 'Domain' }
+        'Private' { 'Private' }
+        default { throw 'La interfaz LAN debe usar un perfil de red Domain o Private.' }
     }
     $subnet = [string]$site.frontend_remote_subnet
     if ($subnet -notmatch '^(\d{1,3}\.){3}\d{1,3}/(\d{1,2})$' -or [int]$Matches[2] -notin (8..32)) {
@@ -88,13 +103,6 @@ function Get-FrontendBinding($Backend) {
         $bits = [Math]::Min(8, [Math]::Max(0, $prefix - (8 * $_)))
         [int](256 - [Math]::Pow(2, 8 - $bits))
     }) -join '.'
-    $nic = Get-NetIPAddress -AddressFamily IPv4 -IPAddress $address -ErrorAction Stop
-    $connection = Get-NetConnectionProfile -InterfaceIndex $nic.InterfaceIndex -ErrorAction Stop
-    $network = switch ([string]$connection.NetworkCategory) {
-        'DomainAuthenticated' { 'Domain' }
-        'Private' { 'Private' }
-        default { throw 'La interfaz LAN debe usar un perfil de red Domain o Private.' }
-    }
     $firewall = Get-NetFirewallProfile -PolicyStore ActiveStore -Name $network
     $rule = Get-NetFirewallRule -PolicyStore ActiveStore -Name 'Fenix-Frontend-LAN-8011'
     $ports = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule
@@ -470,11 +478,6 @@ if ($ApplicationLive) {
         $ingestionEnv | Add-Member -NotePropertyName FENIX_RELEASE -NotePropertyValue 'off' -Force
         $ingestionEnv | Add-Member -NotePropertyName FENIX_HISTORY_ENABLED -NotePropertyValue '0' -Force
     }
-    $frontendTag = "fenix-quality:sha-$Revision"
-    $frontendId = (Invoke-Docker image inspect $frontendTag --format '{{.Id}}') -join ''
-    if ($frontendId -cne $proof.frontend_id -or $frontendId -cnotmatch '^sha256:[a-f0-9]{64}$') {
-        throw 'La imagen del frontend no coincide con el artefacto aprobado.'
-    }
     $backend = $compose.services.backend
     if ($backend.environment.APP_GOLD_HISTORY_ENABLED -cne 'false') {
         throw 'El backend debe tener History desactivado.'
@@ -485,18 +488,6 @@ if ($ApplicationLive) {
     }).Count) {
         throw 'El backend debe montar exclusivamente Gold Live en lectura.'
     }
-    $oldFrontend = Get-Worker 'frontend' -AllowStopped -AllowMissing
-    $hadFrontend = $null -ne $oldFrontend
-    if ($hadFrontend) {
-        $oldFrontendFile = $oldFrontend.Config.Labels.'com.docker.compose.project.config_files'
-        $oldFrontendCompose = Get-Content -LiteralPath $oldFrontendFile -Raw | ConvertFrom-Json
-        $oldFrontendId = (Invoke-Docker image inspect $oldFrontendCompose.services.frontend.image --format '{{.Id}}') -join ''
-        if ($oldFrontendCompose.name -cne $project -or $oldFrontendId -cne $oldFrontend.Image) {
-            throw 'La imagen actual del frontend difiere de su Compose.'
-        }
-        $previousServices['frontend'] = @{ compose = $oldFrontendFile; image = $oldFrontendId }
-    }
-    $ports = @(Get-FrontendBinding $workers['backend'])
     $backend.PSObject.Properties.Remove('ports')
     $portIndex = [Array]::IndexOf(@($backend.command), '--port')
     if ($portIndex -lt 0 -or $backend.command[$portIndex+1] -notmatch '^\d{1,5}$') {
@@ -509,6 +500,27 @@ if ($ApplicationLive) {
         test=@('CMD','python','-c',$health)
         interval='15s'; timeout='5s'; retries=3
     }
+    $compose.services.PSObject.Properties.Remove('frontend')
+}
+
+function Update-LiveFrontend {
+    $frontendTag = "fenix-quality:sha-$Revision"
+    $frontendId = (Invoke-Docker image inspect $frontendTag --format '{{.Id}}') -join ''
+    if ($frontendId -cne $proof.frontend_id -or $frontendId -cnotmatch '^sha256:[a-f0-9]{64}$') {
+        throw 'La imagen del frontend no coincide con el artefacto aprobado.'
+    }
+    $ports = @(Get-FrontendBinding (Get-Worker 'backend'))
+    $oldFrontend = Get-Worker 'frontend' -AllowStopped -AllowMissing
+    if ($oldFrontend) {
+        $oldFrontendFile = $oldFrontend.Config.Labels.'com.docker.compose.project.config_files'
+        $oldFrontendCompose = Get-Content -LiteralPath $oldFrontendFile -Raw | ConvertFrom-Json
+        $oldFrontendId = (Invoke-Docker image inspect $oldFrontendCompose.services.frontend.image --format '{{.Id}}') -join ''
+        if ($oldFrontendCompose.name -cne $project -or $oldFrontendId -cne $oldFrontend.Image) {
+            throw 'La imagen actual del frontend difiere de su Compose.'
+        }
+        $rollback.services['frontend'] = @{ compose = $oldFrontendFile; image = $oldFrontendId }
+        [IO.File]::WriteAllText($rollbackFile, ($rollback | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+    }
     $frontend = @{
         image=$frontendTag; ports=$ports; restart='unless-stopped'; read_only=$true
         cpus=0.5; mem_limit='256m'; pids_limit=64
@@ -517,7 +529,21 @@ if ($ApplicationLive) {
         healthcheck=@{test=@('CMD-SHELL','wget -q -O /dev/null http://127.0.0.1:8080/'); interval='15s'; timeout='3s'; retries=3}
         logging=@{driver='local'; options=@{'max-size'='10m'; 'max-file'='3'}}
     }
-    $compose.services | Add-Member -NotePropertyName 'frontend' -NotePropertyValue $frontend -Force
+    $frontendCompose = Get-Content -LiteralPath $candidate -Raw | ConvertFrom-Json
+    $frontendCompose.services | Add-Member -NotePropertyName 'frontend' -NotePropertyValue $frontend -Force
+    $frontendFile = Join-Path $activeDirectory "frontend.$($Revision.Substring(0, 12)).json"
+    [IO.File]::WriteAllText($frontendFile, ($frontendCompose | ConvertTo-Json -Depth 40), [Text.UTF8Encoding]::new($false))
+    Invoke-Docker compose -p $project -f $frontendFile config --quiet
+    Invoke-Docker compose -p $project -f $frontendFile up -d --no-deps --no-build --pull never `
+        --wait --wait-timeout 90 frontend
+    $activeFrontend = Get-Worker 'frontend'
+    if ($activeFrontend.Image -cne $frontendId) { throw 'La imagen frontend activa difiere.' }
+    $activePorts = @($activeFrontend.HostConfig.PortBindings.'8080/tcp' | Where-Object { $_ })
+    if ($activePorts.Count -ne 1 -or
+        "$($activePorts[0].HostIp):$($activePorts[0].HostPort):8080" -cne $ports[0]) {
+        throw 'El frontend activo no conserva el binding autorizado.'
+    }
+    Write-Output "Aplicación disponible en el puerto publicado: $($ports[0]) | $($t0[0]) | rollback: $activeFile"
 }
 
 foreach ($name in @('gold-live', 'gold-history')) {
@@ -619,7 +645,7 @@ if ($LiveFlowOnly) {
     $ingestionUpdated = $false
     try {
         Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
-            --wait --wait-timeout 90 backend frontend
+            --wait --wait-timeout 90 backend
         $writerStopped = $true
         Invoke-Docker compose -p $project -f $activeFile stop --timeout ([int]$site.drain_seconds) gold-live
         $goldMount = @($compose.services.'gold-live'.volumes | Where-Object source -ceq 'live-gold')
@@ -658,8 +684,6 @@ if ($LiveFlowOnly) {
             if ($activeGold.HostConfig.PidsLimit -ne 256) { throw 'Gold Live no tiene un límite de 256 PIDS.' }
             Write-Output 'Gold Live: 256 PIDS verificados.'
         }
-        $activeFrontend = Get-Worker 'frontend'
-        if ($activeFrontend.Image -cne $frontendId) { throw 'La imagen frontend activa difiere.' }
         if ($pendingGold) {
             $activeGold = Get-Worker 'gold-live'
             $journal = "$($goldMount[0].target)/published/operations/$pendingGold.json"
@@ -678,22 +702,24 @@ if ($LiveFlowOnly) {
             }
             Write-Output "Gold confirmo la publicacion recuperada $pendingGold."
         }
-        Write-Output "Aplicación disponible en el puerto publicado: $($ports[0]) | $($t0[0]) | rollback: $activeFile"
     } catch {
         if ($writerCutover) {
             Write-Warning "Se conserva el lector compatible con el escritor nuevo. Compose: $candidate"
             throw
         }
-        Invoke-Docker compose -p $project -f $candidate stop frontend
         $restore = @('backend')
         if ($ingestionUpdated) { $restore += 'ingesta-live' }
         if ($writerStopped) { $restore += 'gold-live' }
-        if ($hadFrontend) { $restore += 'frontend' }
         foreach ($service in $restore) {
             Invoke-Docker compose -p $project -f $previousServices[$service].compose up -d `
                 --no-deps --no-build --pull never --timeout ([int]$site.drain_seconds) $service
         }
         throw
+    }
+    try {
+        Update-LiveFrontend
+    } catch {
+        throw "Live conserva sus workers actualizados. Falló el frontend: $($_.Exception.Message)"
     }
 } elseif ($AuditArCatalog) {
     $oldGold = $workers['gold-live']

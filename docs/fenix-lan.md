@@ -4,7 +4,9 @@ El frontend escucha en Docker en el puerto 8080 y se publica en el 8011 del serv
 
 El perfil instalado originalmente utiliza `APP_AUTH_MODE=disabled`. Con acceso al puerto, un equipo puede consultar los datos. La autorización de red debe cubrir ese acceso antes de activar la interfaz LAN. Con autenticación por cabeceras de un proxy corporativo, el rollout rechaza la apertura directa y debe mantenerse la entrada a través de la pasarela de confianza.
 
-Las actualizaciones del frontend requieren que el runner pueda leer el JSON de sitio real y que este declare `frontend_bind_address` de forma explícita. Para Aiala, comprueba `192.168.10.37` y el CIDR autorizado en `frontend_remote_subnet` antes de activar el rollout. Una instalación solo local debe declarar `127.0.0.1` explícitamente.
+El workflow de Aiala pasa `-CorporateLan` y fija el frontend en `192.168.10.37:8011`. Requiere el JSON de sitio real, que la IPv4 esté asignada al servidor y que el modo del backend permita el acceso directo. En este modo el perímetro corporativo autorizado controla el acceso al puerto. El despliegue no consulta ni modifica las reglas locales de Windows, cuyo servicio MpsSvc está deshabilitado. Los despliegues manuales sin `-CorporateLan` siguen usando el binding explícito del sitio y, en LAN, la regla local que se describe a continuación.
+
+El despliegue coordinado activa Ingesta y Gold antes de validar y publicar el frontend. Un fallo del frontend se comunica sin revertir los workers.
 
 ## Preparación por el administrador de Windows
 
