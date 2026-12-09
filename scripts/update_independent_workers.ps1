@@ -217,7 +217,7 @@ if ($IncludeBackend -and (-not $GoldOnly -or -not $IncludeGoldHistory -or -not $
 }
 $workers = @{}
 foreach ($service in $services) {
-    $workers[$service] = Get-Worker $service -AllowStopped:$LiveFlowOnly `
+    $workers[$service] = Get-Worker $service -AllowStopped:($LiveFlowOnly -or $ApplicationLive) `
         -AllowMissing:$LiveFlowOnly
 }
 $activeFile = $null
@@ -473,7 +473,7 @@ if ($ApplicationLive) {
     }).Count) {
         throw 'El backend debe montar exclusivamente Gold Live en lectura.'
     }
-    $oldFrontend = Get-Worker 'frontend' -AllowMissing
+    $oldFrontend = Get-Worker 'frontend' -AllowStopped -AllowMissing
     $hadFrontend = $null -ne $oldFrontend
     if ($hadFrontend) {
         $oldFrontendFile = $oldFrontend.Config.Labels.'com.docker.compose.project.config_files'
