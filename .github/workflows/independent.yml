@@ -261,9 +261,9 @@ jobs:
           $bundle = Join-Path $env:RUNNER_TEMP "fenix-image-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           try {
             $mode = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:FULL_LIVE -ne 'true') {
-              @{ ApplicationOnly = $true }
+              @{ ApplicationOnly = $true; CorporateLan = $true }
             } else {
-              @{ ApplicationLive = $true; IncludeIngestion = $true }
+              @{ ApplicationLive = $true; IncludeIngestion = $true; CorporateLan = $true }
             }
             ./scripts/update_independent_workers.ps1 @mode -Bundle $bundle `
               -Image $env:IMAGE -Revision $env:GITHUB_SHA -GoldRevision $env:GOLD_CONTEXT_COMMIT

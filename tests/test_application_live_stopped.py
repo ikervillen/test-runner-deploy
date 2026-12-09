@@ -88,7 +88,19 @@ def _compose():
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Uses Windows PowerShell 5.1")
 @pytest.mark.parametrize(
     "difference",
-    [None, "foreign-volume", "missing", "no-site", "no-binding", "firewall", "ingestion-unhealthy"],
+    [
+        None,
+        "foreign-volume",
+        "missing",
+        "no-site",
+        "no-binding",
+        "firewall",
+        "ingestion-unhealthy",
+        "corporate-lan",
+        "corporate-ip-missing",
+        "frontend-unhealthy",
+        "frontend-wrong-binding",
+    ],
 )
 def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
     script = Path("scripts/update_independent_workers.ps1").resolve()
@@ -186,18 +198,29 @@ param($Script, $FixtureRoot, $Revision, $GoldRevision, $Digest)
 $ErrorActionPreference = 'Stop'
 $data = Get-Content -LiteralPath (Join-Path $FixtureRoot 'fixture.json') -Raw | ConvertFrom-Json
 $env:FENIX_SITE = Join-Path $FixtureRoot 'site.json'
+$env:FENIX_DOCKER_CONTEXT = 'fixture'
 $site = @{
     docker_context='fixture'; drain_seconds=10
     frontend_bind_address='192.168.10.37'; frontend_remote_subnet='192.168.10.0/24'
 }
 if ($data.scenario -eq 'no-binding') { $site.Remove('frontend_bind_address') }
+if ($data.scenario -like 'corporate-*') {
+    $site.Remove('frontend_bind_address')
+    $site.Remove('frontend_remote_subnet')
+}
 if ($data.scenario -ne 'no-site') {
     $site | ConvertTo-Json | Set-Content -LiteralPath $env:FENIX_SITE
 }
 $global:started = @{}
-function Get-NetIPAddress { @{ InterfaceIndex=7 } }
+function Get-NetIPAddress {
+    if ($data.scenario -eq 'corporate-ip-missing') { throw 'IP not assigned' }
+    @{ InterfaceIndex=7 }
+}
 function Get-NetConnectionProfile { @{ NetworkCategory='Private' } }
-function Get-NetFirewallProfile { @{ Enabled='True'; DefaultInboundAction='Block' } }
+function Get-NetFirewallProfile {
+    if ($data.scenario -like 'corporate-*') { throw 'MpsSvc disabled: error 1753' }
+    @{ Enabled='True'; DefaultInboundAction='Block' }
+}
 function Get-NetFirewallRule {
     @{ Enabled='True'; Direction='Inbound'; Action='Allow'; Profile='Private' }
 }
@@ -237,6 +260,13 @@ function docker {
             $item = if ($global:started.ContainsKey($service)) {
                 $data.containers.$service.new
             } else { $data.containers.$service.old }
+            if ($service -eq 'frontend' -and $global:started.ContainsKey($service)) {
+                $ip = if ($data.scenario -eq 'frontend-wrong-binding') {
+                    '127.0.0.1'
+                } else { '192.168.10.37' }
+                $bindings = @{ '8080/tcp' = @(@{ HostIp=$ip; HostPort='8011' }) }
+                $item.HostConfig | Add-Member PortBindings $bindings -Force
+            }
             ConvertTo-Json -InputObject @($item) -Depth 8 -Compress
         }
         'image' {
@@ -268,6 +298,10 @@ function docker {
                     $global:LASTEXITCODE = 1
                     return
                 }
+                if ($services -contains 'frontend' -and $data.scenario -eq 'frontend-unhealthy') {
+                    $global:LASTEXITCODE = 1
+                    return
+                }
                 foreach ($service in $services) {
                     $global:started[$service] = $true
                     Write-Host "action up $service"
@@ -282,8 +316,9 @@ function docker {
     }
 }
 try {
+    $corporateLan = $data.scenario -like 'corporate-*'
     & $Script -Bundle $FixtureRoot -Revision $Revision -GoldRevision $GoldRevision `
-        -Image $Digest -ApplicationLive -IncludeIngestion
+        -Image $Digest -ApplicationLive -IncludeIngestion -CorporateLan:$corporateLan
 } catch {
     Write-Host $_.ScriptStackTrace
     throw
@@ -319,15 +354,23 @@ try {
         recorded = json.loads(next(tmp_path.glob("rollback.*.json")).read_text(encoding="utf-8"))
         assert not recorded["writer_activation_attempted"]
         return
-    if difference in ("no-site", "no-binding", "firewall"):
+    frontend_errors = {
+        "no-site": "FENIX_SITE debe apuntar",
+        "no-binding": "frontend_bind_address",
+        "firewall": "El firewall efectivo",
+        "corporate-ip-missing": "IP not assigned",
+        "frontend-unhealthy": "Docker",
+        "frontend-wrong-binding": "binding autorizado",
+    }
+    if difference in frontend_errors:
         assert result.returncode != 0, output
-        expected = {
-            "no-site": "FENIX_SITE debe apuntar",
-            "no-binding": "frontend_bind_address",
-            "firewall": "El firewall efectivo",
-        }
-        assert expected[difference] in output
-        assert "action up" not in output
+        assert frontend_errors[difference] in output
+        assert "action up ingesta-live" in output
+        assert "action up gold-live" in output
+        assert ("action up frontend" in output) == (difference == "frontend-wrong-binding")
+        assert output.count("action up backend") == 1
+        assert output.count("action up ingesta-live") == 1
+        assert output.count("action up gold-live") == 1
         return
     if difference == "missing":
         assert result.returncode != 0, output
@@ -344,7 +387,7 @@ try {
     assert result.returncode == 0, output
     for service in SERVICES:
         assert f"seen-stopped {service}" in output
-    assert output.index("seen-stopped frontend") < output.index("action up backend")
+    assert output.index("action up gold-live") < output.index("seen-stopped frontend")
     assert "inspect-image old-frontend" in output
     assert "action volume" not in output
     assert "Refusing to create a volume" not in output
@@ -353,7 +396,7 @@ try {
     assert recorded["t0"] == T0
     assert set(recorded["services"]) == set(SERVICES)
     assert recorded["services"]["gold-live"]["image"] == old_image
-    candidate = json.loads(next(tmp_path.glob("compose.*.json")).read_text(encoding="utf-8"))
+    candidate = json.loads(next(tmp_path.glob("frontend.*.json")).read_text(encoding="utf-8"))
     assert candidate["services"]["frontend"]["ports"] == ["192.168.10.37:8011:8080"]
     environment = candidate["services"]["ingesta-live"]["environment"]
     assert environment["FENIX_RELEASE"] == "off"
