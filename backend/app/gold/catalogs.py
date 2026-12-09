@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -109,7 +110,14 @@ def load_independent_bundle(path: Path, *, audit: bool = False) -> dict:
     return {**bundle, "defect_categories": effective}
 
 
-def build(snapshot, bundle: dict) -> tuple[dict[str, list[dict]], list[dict]]:
+MIA_DEFECT_FAMILY = "SIP_MP9_DEFECTO_MIA"
+# LISTA_DEFECTOS reports MIA observations in zona fría (Fenix catalog ZONA=1).
+MIA_COLD_ZONE = 1
+
+
+def build(
+    snapshot, bundle: dict, *, mia_source: tuple[str, list[dict]] | None = None
+) -> tuple[dict[str, list[dict]], list[dict]]:
     """Bundle is a controlled, hash-versioned configuration, not guessed labels."""
     allowed = {
         "schema_id",
@@ -146,16 +154,36 @@ def build(snapshot, bundle: dict) -> tuple[dict[str, list[dict]], list[dict]]:
                 "categoria": category,
             }
         )
-    for code, label in bundle["mia_labels"].items():
+    mia_defects: Iterable[tuple[str, int | None, str, str]]
+    if mia_source is None:
+        # Replaying evidence from before the catalog was ingested must be deterministic.
+        mia_defects = (
+            (code, None, label, common["referencia_evidencia"])
+            for code, label in bundle["mia_labels"].items()
+        )
+    else:
+        source, rows = mia_source
+        cold = {
+            str(row["codigo_defecto"]): (row["id_defecto_fenix"], row["descripcion"])
+            for row in rows
+            if row["codigo_zona"] == MIA_COLD_ZONE
+        }
+        # Live merges catalog rows by key. Clear unconfirmed legacy labels explicitly.
+        mia_defects = (
+            (code, *cold.get(code, (None, "")), source)
+            for code in sorted(cold.keys() | bundle["mia_labels"].keys())
+        )
+    for code, identifier, label, evidence in mia_defects:
         defects.append(
             {
                 **common,
                 "espacio_codigo": "fenix_mia",
                 "codigo": code,
-                "id_fenix": None,
+                "id_fenix": identifier,
                 "descripcion": label,
                 "descripcion_corta": None,
                 "categoria": None,
+                "referencia_evidencia": evidence,
             }
         )
     tables["defect_catalog"] = defects
