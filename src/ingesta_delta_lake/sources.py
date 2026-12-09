@@ -27,6 +27,7 @@ SILVER_EXPORTS = frozenset(
         "SIP_DEFECTO",
         "SIP_DEFECTO_STATUS",
         "SIP_DEFECTO_AR",
+        "SIP_MP9_DEFECTO_MIA",
         "SIP_MAQUINA_MOLDEO",
         "SIP_LINEA_ZF",
     }

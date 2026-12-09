@@ -226,10 +226,16 @@ Se mantienen excluidas por decisión del usuario:
 - `SIP_LINEA_ZC.csv`. `SIP_LINEA_ZF.csv` se reincorpora expresamente en la revisión 31, con el alcance mínimo de 2.6 y 17.14.
 - `SIP_NUMERO_GOTAS_SIMULTANEAS.csv`. `SIP_MAQUINA_MOLDEO.csv` se reincorpora expresamente en la revisión 31, con el alcance mínimo de 2.6 y 17.14.
 - `SIP_MP9_NOMENCLATURA_CAVIDAD.csv`.
-- `SIP_MP9_DEFECTO_MIA.csv`, `SIP_MP9_FAMILIA_MIA.csv`, `SIP_MP9_DEFMIA_GRUPO.csv` y `SIP_MP9_DEFMIA_SUBGRUPO.csv`.
+- `SIP_MP9_FAMILIA_MIA.csv`, `SIP_MP9_DEFMIA_GRUPO.csv` y `SIP_MP9_DEFMIA_SUBGRUPO.csv`.
 - `VW_CAMBIO_MATERIAL.csv`.
 
 No se reincorporarán automáticamente ni se exigirá archivarlas todas. Si una validación descubre información ausente, se documentará el caso concreto y se revisará conjuntamente la decisión.
+
+`SIP_MP9_DEFECTO_MIA.csv` se incorpora en Live como catálogo de contexto mediante
+captura Bronze y publicación Silver. Su identidad de negocio es `ZONA + CODIGO`.
+Gold Live usa `COD_DEF = CODIGO` con `ZONA = 1` para resolver `DENOM` en MIA de
+zona fría. El `ID` original se conserva como trazabilidad. Los nombres se
+publican tal como los entrega Fenix y el catálogo no interviene en la puntuación.
 
 ### 2.6. Catálogos físicos incorporados por acuerdo del 19/10/2026
 
