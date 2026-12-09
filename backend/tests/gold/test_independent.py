@@ -86,6 +86,32 @@ def test_ar_rule_changes_evidence_with_same_silver_pin(independent, monkeypatch)
     assert export(plan, "live", cfg).publication_id == after.publication_id
 
 
+def test_fenix_mia_labels_use_the_cold_zone_when_codes_overlap():
+    from types import SimpleNamespace
+
+    from app.gold.catalogs import build
+
+    bundle = {
+        "schema_id": "quality-catalog-bundle-v1",
+        "defect_categories": {},
+        "mia_labels": {"15": "Corpo", "99": "Legacy"},
+        "profiles": [],
+        "model_segments": [],
+        "zone_rules": {},
+    }
+    fenix = [
+        {"codigo_defecto": 15, "codigo_zona": 0, "id_defecto_fenix": 80, "descripcion": "Pared ZC"},
+        {"codigo_defecto": 15, "codigo_zona": 1, "id_defecto_fenix": 16, "descripcion": "Pared"},
+    ]
+    tables, _ = build(
+        SimpleNamespace(rows=lambda _name: []), bundle, mia_source=("silver-v1", fenix)
+    )
+    assert {row["codigo"]: row["descripcion"] for row in tables["defect_catalog"]} == {
+        "15": "Pared",
+        "99": "",
+    }
+
+
 def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request, monkeypatch):
     from datetime import datetime
 
@@ -98,6 +124,12 @@ def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request
     from app.gold.pipeline import run
     from app.gold.publications import Snapshot
 
+    native = request.getfixturevalue("native")
+    from ingesta_delta_lake.contracts import CONTRACTS
+
+    # The standalone Gold CI also exercises compatibility with its older native pin.
+    if MIA_DEFECT_FAMILY not in CONTRACTS:
+        pytest.skip(f"{native.__name__} predates the Fenix MIA catalog contract")
     monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-24T10:20:00")
     plan, cfg = request.getfixturevalue("independent")
     original = export(plan, "live", cfg)
