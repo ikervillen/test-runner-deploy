@@ -355,4 +355,7 @@ try {
     assert recorded["services"]["gold-live"]["image"] == old_image
     candidate = json.loads(next(tmp_path.glob("compose.*.json")).read_text(encoding="utf-8"))
     assert candidate["services"]["frontend"]["ports"] == ["192.168.10.37:8011:8080"]
+    environment = candidate["services"]["ingesta-live"]["environment"]
+    assert environment["FENIX_RELEASE"] == "off"
+    assert environment["FENIX_HISTORY_ENABLED"] == "0"
     assert "192.168.10.37:8011:8080" in output

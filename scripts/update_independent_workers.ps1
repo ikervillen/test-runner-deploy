@@ -465,6 +465,11 @@ if ($ApplicationLive) {
     if ($IncludeIngestion -and $workers['ingesta-live'].Config.Env -cnotcontains $t0[0]) {
         throw 'Ingesta no pertenece a la misma generación Live.'
     }
+    if ($IncludeIngestion) {
+        $ingestionEnv = $compose.services.'ingesta-live'.environment
+        $ingestionEnv | Add-Member -NotePropertyName FENIX_RELEASE -NotePropertyValue 'off' -Force
+        $ingestionEnv | Add-Member -NotePropertyName FENIX_HISTORY_ENABLED -NotePropertyValue '0' -Force
+    }
     $frontendTag = "fenix-quality:sha-$Revision"
     $frontendId = (Invoke-Docker image inspect $frontendTag --format '{{.Id}}') -join ''
     if ($frontendId -cne $proof.frontend_id -or $frontendId -cnotmatch '^sha256:[a-f0-9]{64}$') {
