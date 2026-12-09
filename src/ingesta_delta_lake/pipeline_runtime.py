@@ -38,6 +38,9 @@ from .workers import PHASES, run_phase
 _LIVE_BACKLOG_CREDIT = 3
 _LIVE_BACKLOG_SETTING = "live_dispatch_backlog_v1"
 
+# Exact contract registry of fea4e490, before the additive MIA catalog change.
+_PRE_MIA_CONTRACTS = "c11c125685a7c2f6e21701d458461d19050dfe96562f15568002fa87b67992e2"
+
 
 class _LiveBacklog:
     def __init__(self, intake):
@@ -134,15 +137,8 @@ class PipelineWorker:
         )
         self.source.validate()
         self.stop = stop if stop is not None else threading.Event()
-        self.identity = digest(
-            [
-                pipelines.identity(lane),
-                source.plant,
-                [(origin, str(folder)) for origin, folder in source.sources],
-                {family: c.name for family, c in CONTRACTS.items()},
-                *([self.t0.isoformat()] if self.t0 else []),
-            ]
-        )
+        self.marker = self.storage.checkpoint / "identity.json"
+        self.identity = self.resolve_identity()
         self.status_path = self.storage.checkpoint / "worker.json"
         self.status = {"lane": lane, "identity": self.identity, "phase": "STARTING"}
         self.guard = threading.Lock()
@@ -151,10 +147,32 @@ class PipelineWorker:
         self.ar_discovery = None
         self.ar_result = (None, None, set())
 
+    def resolve_identity(self):
+        context = [
+            self.pipelines.identity(self.lane),
+            self.source.plant,
+            [(origin, str(folder)) for origin, folder in self.source.sources],
+        ]
+        frontier = [self.t0.isoformat()] if self.t0 else []
+        contracts = {family: c.name for family, c in CONTRACTS.items()}
+        current = digest([*context, contracts, *frontier])
+        if not self.marker.exists():
+            return current
+        previous = json.loads(self.marker.read_text())
+        if previous == {"lane": self.lane, "identity": current}:
+            return current
+        added = contracts.pop("SIP_MP9_DEFECTO_MIA", None)
+        if self.lane == "live" and self.t0 and added == "sip_mp9_defecto_mia_aiala_v1":
+            # Recompute the old hash with today's storage, plant, sources and T0.
+            if digest(contracts) == _PRE_MIA_CONTRACTS:
+                legacy = digest([*context, contracts, *frontier])
+                if previous == {"lane": self.lane, "identity": legacy}:
+                    return legacy
+        raise IntegrityError("Lane storage identity differs from the worker")
+
     def prepare(self):
-        marker = self.storage.checkpoint / "identity.json"
-        if marker.exists():
-            if json.loads(marker.read_text()) != {"lane": self.lane, "identity": self.identity}:
+        if self.marker.exists():
+            if self.resolve_identity() != self.identity:
                 raise IntegrityError("Lane storage identity differs from the worker")
         else:
             for name in (store for store in STORES if store != "gold"):
@@ -163,7 +181,7 @@ class PipelineWorker:
                     raise IntegrityError("Cannot implicitly adopt a nonempty lane store")
             for name in (store for store in STORES if store != "gold"):
                 getattr(self.storage, name).mkdir(parents=True, exist_ok=True)
-            atomic_json(marker, {"lane": self.lane, "identity": self.identity})
+            atomic_json(self.marker, {"lane": self.lane, "identity": self.identity})
         self.source.runtime_root.mkdir(parents=True, exist_ok=True)
 
     def update(self, **values):

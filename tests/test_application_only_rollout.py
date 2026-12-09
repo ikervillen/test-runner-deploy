@@ -122,8 +122,9 @@ def test_application_only_accredits_effective_mount_identity_and_rolls_back(tmp_
         """
 param($Script, $FixtureRoot, $Revision, $GoldRevision, $Digest)
 $ErrorActionPreference = 'Stop'
-$env:FENIX_SITE = ''
-$env:FENIX_DOCKER_CONTEXT = 'fixture'
+$env:FENIX_SITE = Join-Path $FixtureRoot 'site.json'
+'{"docker_context":"fixture","frontend_bind_address":"127.0.0.1","drain_seconds":10}' |
+    Set-Content -LiteralPath $env:FENIX_SITE
 $data = Get-Content -LiteralPath (Join-Path $FixtureRoot 'fixture.json') -Raw | ConvertFrom-Json
 $script:backendUpdated = $false
 $script:frontendUpdated = $false

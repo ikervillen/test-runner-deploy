@@ -86,7 +86,10 @@ def _compose():
 
 
 @pytest.mark.skipif(not shutil.which("powershell"), reason="Uses Windows PowerShell 5.1")
-@pytest.mark.parametrize("difference", [None, "foreign-volume", "missing"])
+@pytest.mark.parametrize(
+    "difference",
+    [None, "foreign-volume", "missing", "no-site", "no-binding", "firewall", "ingestion-unhealthy"],
+)
 def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
     script = Path("scripts/update_independent_workers.ps1").resolve()
     revision, gold = "c" * 40, "d" * 40
@@ -159,6 +162,7 @@ def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
         json.dumps(
             {
                 "containers": containers,
+                "scenario": difference,
                 "old_image": old_image,
                 "new_image": new_image,
                 "frontend_id": frontend_image,
@@ -180,10 +184,28 @@ def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
         r"""
 param($Script, $FixtureRoot, $Revision, $GoldRevision, $Digest)
 $ErrorActionPreference = 'Stop'
-$env:FENIX_SITE = ''
-$env:FENIX_DOCKER_CONTEXT = 'fixture'
 $data = Get-Content -LiteralPath (Join-Path $FixtureRoot 'fixture.json') -Raw | ConvertFrom-Json
+$env:FENIX_SITE = Join-Path $FixtureRoot 'site.json'
+$site = @{
+    docker_context='fixture'; drain_seconds=10
+    frontend_bind_address='192.168.10.37'; frontend_remote_subnet='192.168.10.0/24'
+}
+if ($data.scenario -eq 'no-binding') { $site.Remove('frontend_bind_address') }
+if ($data.scenario -ne 'no-site') {
+    $site | ConvertTo-Json | Set-Content -LiteralPath $env:FENIX_SITE
+}
 $global:started = @{}
+function Get-NetIPAddress { @{ InterfaceIndex=7 } }
+function Get-NetConnectionProfile { @{ NetworkCategory='Private' } }
+function Get-NetFirewallProfile { @{ Enabled='True'; DefaultInboundAction='Block' } }
+function Get-NetFirewallRule {
+    @{ Enabled='True'; Direction='Inbound'; Action='Allow'; Profile='Private' }
+}
+function Get-NetFirewallPortFilter { @{ Protocol='TCP'; LocalPort='8011' } }
+function Get-NetFirewallAddressFilter {
+    $remote = if ($data.scenario -eq 'firewall') { 'Any' } else { '192.168.10.0/24' }
+    @{ LocalAddress='192.168.10.37'; RemoteAddress=$remote }
+}
 function Get-FileHash($LiteralPath, $Algorithm) {
     if ($Algorithm -ne 'SHA256') { throw 'Unexpected algorithm' }
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -235,6 +257,17 @@ function docker {
             $live = @('gold-live', 'backend', 'ingesta-live', 'frontend')
             $services = @($args | Where-Object { $_ -in $live })
             if ($args -contains 'up') {
+                if ($services -contains 'ingesta-live' -and $args -notcontains '--wait') {
+                    if ($data.scenario -ne 'ingestion-unhealthy') {
+                        throw 'Ingesta must become healthy before Gold starts'
+                    }
+                }
+                if ($services -contains 'ingesta-live' -and $args -contains '--wait' -and
+                    $data.scenario -eq 'ingestion-unhealthy') {
+                    Write-Host 'fixture ingesta unhealthy'
+                    $global:LASTEXITCODE = 1
+                    return
+                }
                 foreach ($service in $services) {
                     $global:started[$service] = $true
                     Write-Host "action up $service"
@@ -279,6 +312,23 @@ try {
         timeout=60,
     )
     output = result.stdout + result.stderr
+    if difference == "ingestion-unhealthy":
+        assert result.returncode != 0, output
+        assert "fixture ingesta unhealthy" in output
+        assert "Se conserva el lector compatible" not in output
+        recorded = json.loads(next(tmp_path.glob("rollback.*.json")).read_text(encoding="utf-8"))
+        assert not recorded["writer_activation_attempted"]
+        return
+    if difference in ("no-site", "no-binding", "firewall"):
+        assert result.returncode != 0, output
+        expected = {
+            "no-site": "FENIX_SITE debe apuntar",
+            "no-binding": "frontend_bind_address",
+            "firewall": "El firewall efectivo",
+        }
+        assert expected[difference] in output
+        assert "action up" not in output
+        return
     if difference == "missing":
         assert result.returncode != 0, output
         assert "Se esperaba un contenedor identificable para gold-live" in output
@@ -303,4 +353,6 @@ try {
     assert recorded["t0"] == T0
     assert set(recorded["services"]) == set(SERVICES)
     assert recorded["services"]["gold-live"]["image"] == old_image
-    assert "puerto publicado" in output
+    candidate = json.loads(next(tmp_path.glob("compose.*.json")).read_text(encoding="utf-8"))
+    assert candidate["services"]["frontend"]["ports"] == ["192.168.10.37:8011:8080"]
+    assert "192.168.10.37:8011:8080" in output
