@@ -10,8 +10,10 @@ import pytest
 from deltalake import DeltaTable
 
 from ingesta_delta_lake.common import IntegrityError
+from ingesta_delta_lake.contracts import CONTRACTS
 from ingesta_delta_lake.pipeline_intake import Intake
 from ingesta_delta_lake.pipeline_policy import STORES, IndependentPipelines
+from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
 
 
@@ -68,6 +70,71 @@ def test_worker_restart_preserves_lane_checkpoint_and_does_not_republish(config,
         worker.prepare()
     assert DeltaTable(str(worker.source.table_path)).version() == 0
     assert worker.health()["lane"] == "live"
+
+
+def test_mia_contract_upgrade_publishes_on_existing_live_generation(
+    config, pipeline_config, monkeypatch
+):
+    family = "SIP_MP9_DEFECTO_MIA"
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-24T10:20:00")
+    (config.sources[0][1] / "SIP_MODELO.csv").write_text("2;3082/360;1;\n")
+    with monkeypatch.context() as legacy:
+        legacy.delitem(CONTRACTS, family)
+        assert len(CONTRACTS) == 13
+        old = PipelineWorker(pipeline_config, "live", config)
+        old.run(once=True, phases=(("SIP_MODELO",),))
+
+    identity_marker = old.marker.read_bytes()
+    exchange = old.storage.exchange / "bronze"
+    first = (exchange / "entries/1.json").read_bytes()
+    prior_silver = SilverSnapshot.open(old.storage)
+    with closing(Intake(old.source.intake_path, lane="live", identity=old.identity)) as intake:
+        old_receipts = [tuple(row) for row in intake.db.execute("SELECT * FROM receipts")]
+        old_inputs = [tuple(row) for row in intake.db.execute("SELECT * FROM inputs")]
+        assert old_receipts and len(old_inputs) == 1
+        assert intake.setting("published_capture_sequence") == "1"
+
+    assert len(CONTRACTS) == 14
+    with monkeypatch.context() as changed:
+        changed.setenv("FENIX_LIVE_T0", "2026-11-24T10:30:00")
+        with pytest.raises(IntegrityError, match="Lane storage identity"):
+            PipelineWorker(pipeline_config, "live", config)
+    for changed_config in (
+        replace(config, plant="OTHER"),
+        replace(config, sources=(("AV21", config.sources[0][1].parent),)),
+    ):
+        with pytest.raises(IntegrityError, match="Lane storage identity"):
+            PipelineWorker(pipeline_config, "live", changed_config)
+    changed_storage = replace(old.storage, gold=old.storage.gold.with_name("other-gold"))
+    with pytest.raises(IntegrityError, match="Lane storage identity"):
+        PipelineWorker(replace(pipeline_config, live=changed_storage), "live", config)
+    with monkeypatch.context() as changed:
+        changed.setitem(CONTRACTS, "SIP_MODELO", replace(CONTRACTS["SIP_MODELO"], name="changed"))
+        with pytest.raises(IntegrityError, match="Lane storage identity"):
+            PipelineWorker(pipeline_config, "live", config)
+
+    (config.sources[0][1] / (family + ".csv")).write_text("93;105;Ciclo Frio;Ciclo Frio;0;3;1;3;\n")
+    upgraded = PipelineWorker(pipeline_config, "live", config)
+    upgraded.run(once=True, phases=((family,),))
+
+    assert upgraded.identity == old.identity
+    assert upgraded.marker.read_bytes() == identity_marker
+    assert (exchange / "entries/1.json").read_bytes() == first
+    bronze = json.loads((exchange / "current.json").read_bytes())
+    assert bronze["identity"] == old.identity and bronze["sequence"] == 2
+    assert json.loads((exchange / "entries/2.json").read_bytes())["family"] == family
+    silver = SilverSnapshot.open(upgraded.storage)
+    assert silver.manifest["identity"] == old.identity
+    assert silver.manifest["tables"]["SIP_MODELO"] == prior_silver.manifest["tables"]["SIP_MODELO"]
+    assert silver.table(family).to_pyarrow_table()["descripcion"].to_pylist() == ["Ciclo Frio"]
+    with closing(Intake(upgraded.source.intake_path, lane="live", identity=old.identity)) as intake:
+        assert intake.setting("published_capture_sequence") == "2"
+        assert intake.setting("initial_frontier") == "2026-11-24T10:20:00"
+        assert [tuple(row) for row in intake.db.execute("SELECT * FROM inputs WHERE rowid=1")] == (
+            old_inputs
+        )
+        receipts = {tuple(row) for row in intake.db.execute("SELECT * FROM receipts")}
+        assert set(old_receipts) < receipts
 
 
 def test_worker_never_adopts_unmarked_existing_data(config, pipeline_config):

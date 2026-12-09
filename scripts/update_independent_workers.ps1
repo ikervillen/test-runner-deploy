@@ -20,8 +20,15 @@ $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $profile = Get-Content -LiteralPath (Join-Path $root 'deployment/independent.example.json') -Raw | ConvertFrom-Json
 $sitePath = $env:FENIX_SITE
 $hasSite = $sitePath -and (Test-Path -LiteralPath $sitePath -PathType Leaf)
+if (($ApplicationLive -or $ApplicationOnly -or $FrontendOnly) -and -not $hasSite) {
+    throw 'FENIX_SITE debe apuntar al JSON de sitio del servidor para actualizar el frontend.'
+}
 if (-not $hasSite) { $sitePath = Join-Path $root 'deployment/site.example.json' }
 $site = Get-Content -LiteralPath $sitePath -Raw | ConvertFrom-Json
+if (($ApplicationLive -or $ApplicationOnly -or $FrontendOnly) -and
+    [string]::IsNullOrWhiteSpace([string]$site.frontend_bind_address)) {
+    throw 'Configura explícitamente frontend_bind_address en el JSON de sitio.'
+}
 $context = if ($hasSite) { $site.docker_context } else { $env:FENIX_DOCKER_CONTEXT }
 if (-not $context) { throw 'No se ha configurado el contexto Docker.' }
 $project = $profile.project
@@ -458,6 +465,11 @@ if ($ApplicationLive) {
     if ($IncludeIngestion -and $workers['ingesta-live'].Config.Env -cnotcontains $t0[0]) {
         throw 'Ingesta no pertenece a la misma generación Live.'
     }
+    if ($IncludeIngestion) {
+        $ingestionEnv = $compose.services.'ingesta-live'.environment
+        $ingestionEnv | Add-Member -NotePropertyName FENIX_RELEASE -NotePropertyValue 'off' -Force
+        $ingestionEnv | Add-Member -NotePropertyName FENIX_HISTORY_ENABLED -NotePropertyValue '0' -Force
+    }
     $frontendTag = "fenix-quality:sha-$Revision"
     $frontendId = (Invoke-Docker image inspect $frontendTag --format '{{.Id}}') -join ''
     if ($frontendId -cne $proof.frontend_id -or $frontendId -cnotmatch '^sha256:[a-f0-9]{64}$') {
@@ -621,7 +633,7 @@ if ($LiveFlowOnly) {
         if ($IncludeIngestion) {
             $ingestionUpdated = $true
             Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
-                --timeout ([int]$site.drain_seconds) ingesta-live
+                --wait --wait-timeout 360 --timeout ([int]$site.drain_seconds) ingesta-live
         }
         $rollback.writer_activation_attempted = $true
         [IO.File]::WriteAllText($rollbackFile, ($rollback | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
