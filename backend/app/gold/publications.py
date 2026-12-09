@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -37,6 +38,7 @@ from .common import (
     within,
 )
 from .memory import memory_stage
+from .mia_fact_write import replace_rejections
 from .schemas import KEYS, SCHEMAS, check_row, make_table, partition_columns, schema_id
 from .write_telemetry import (
     allocated_bytes,
@@ -777,6 +779,12 @@ class Publisher:
             timings = {}
             strategy = "recovered"
             target = self.root / "tables" / name
+            bounded_mia = (
+                name == "mia_rejections"
+                and fact_bounds is not None
+                and (bool(fact_bounds) or not hours)
+                and getattr(snapshot, "document", {}).get("lane") == "live"
+            )
             withdrawals = withdrawn_scores if "id_resultado" in SCHEMAS[name].names else ()
             scoped_hash = digest(
                 [hashes[name], scope, withdrawals] if withdrawals else [hashes[name], scope]
@@ -832,6 +840,9 @@ class Publisher:
                         raise IntegrityError("Existing commit has different transformation content")
                 elif (
                     name != "publication_scope_status"
+                    # The legacy hash has no fact_bounds. Equal input rows do not
+                    # certify that this operation has the same withdrawals.
+                    and not bounded_mia
                     and last.get("gold_content_hash") == scoped_hash
                 ):
                     if name not in prior_refs:
@@ -887,6 +898,22 @@ class Publisher:
                             mode="overwrite",
                             commit_properties=properties,
                         )
+                    elif bounded_mia:
+                        strategy = "bounded_replace"
+                        with memory_stage("delta_replace_mia", table=name):
+                            timings.update(
+                                replace_rejections(
+                                    current,
+                                    partial(prepared, name),
+                                    fact_bounds,
+                                    properties,
+                                    rows.store.path.parent,
+                                    partial(_batch_reader, name),
+                                )
+                            )
+                        if not timings["replacement_written"]:
+                            ref = prior_refs[name]
+                            strategy = "reuse"
                     else:
                         strategy = "sparse_merge" if changed_keys is not None else "merge"
                         join = " AND ".join(f't."{k}" = s."{k}"' for k in KEYS[name])
