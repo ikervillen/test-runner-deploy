@@ -537,7 +537,12 @@ def _changed_scope_keys(table, rows, *, complete, telemetry=None):
         telemetry.update(rows_compared_unchanged=0, comparison_outcome="eligible")
     if not remaining and not complete:
         return changed
-    scanner = table.to_pyarrow_dataset().scanner(use_threads=False)
+    if not complete and len(remaining) > _SCOPE_MERGE_MAX_KEYS:
+        if telemetry is not None:
+            telemetry["comparison_outcome"] = "limit"
+        return None
+    pruning = None if complete else [("scope_id", "in", list(remaining))]
+    scanner = table.to_pyarrow_dataset(file_pruning_predicate=pruning).scanner(use_threads=False)
     for batch in scanner.to_batches():
         for row in batch.to_pylist():
             key = row["scope_id"]
@@ -692,7 +697,12 @@ class Publisher:
                 f"Dependent tables must be recalculated together: {sorted(omitted)}"
             )
         previous_scores = {}
-        if previous and "quality_scores" in prior_names and (fact_bounds is None or result_ids):
+        if (
+            previous
+            and "quality_scores" in rows
+            and "quality_scores" in prior_names
+            and (fact_bounds is None or result_ids)
+        ):
             import pyarrow.dataset as ds
 
             select = list(result_ids) if fact_bounds is not None and result_ids else None
@@ -707,14 +717,33 @@ class Publisher:
                 )
             }
 
+        live = getattr(snapshot, "document", {}).get("lane") == "live"
+        journal = self.root / "operations" / f"{operation}.json"
+        existing_state = read_json(journal) if journal.is_file() else None
+        previous_journal = (
+            self.root / "operations" / f"{previous['publication_id']}.json"
+            if live and previous and previous["input_publication_id"] == snapshot.publication_id
+            else None
+        )
+        previous_state = (
+            read_json(previous_journal) if previous_journal and previous_journal.is_file() else {}
+        )
+        same_config = previous_state.get("publication_config_id") == config_id
+        fact_scope_hash = digest([scope, fact_bounds, result_ids])
+        reuse_basis = bool(existing_state and existing_state.get("reuse_score_basis"))
+
         def prepared(name):
             source = rows.store.iter_rows(name) if name in rows.spilled else rows[name]
             for raw in source:
                 row = dict(raw)
                 if name == "quality_scores":
-                    if row.get("basis_publication_id") is None:
-                        row["basis_publication_id"] = operation
                     accepted = previous_scores.get(row["id_resultado"])
+                    if row.get("basis_publication_id") is None:
+                        row["basis_publication_id"] = (
+                            accepted["basis_publication_id"]
+                            if reuse_basis and accepted
+                            else operation
+                        )
                     if accepted and all(
                         row.get(k) == v for k, v in accepted.items() if k != "fecha_calculo"
                     ):
@@ -732,19 +761,33 @@ class Publisher:
             return hasher.hexdigest()
 
         names = ordered(rows)
-        hashes = {name: content_hash(name) for name in names}
+        hashes = {name: content_hash(name) for name in names if name != "quality_scores"}
+        if "quality_scores" in rows:
+            # The previous basis is reusable only with identical evidence, configuration
+            # and table payloads, including details, references, coverage and withdrawals.
+            if existing_state is None:
+                reuse_basis = bool(
+                    same_config
+                    and previous_state.get("fact_scope_hash") == fact_scope_hash
+                    and not getattr(rows, "withdrawn_scores", ())
+                    and all(
+                        previous_state["table_hashes"].get(name) == value
+                        for name, value in hashes.items()
+                    )
+                )
+            hashes["quality_scores"] = content_hash("quality_scores")
         if pointer and pointer["publication_id"] == operation:
             journal = self.root / "operations" / f"{operation}.json"
             if journal.exists():
                 state = read_json(journal)
                 if state["table_hashes"] != hashes:
                     raise IntegrityError("Repeated operation produced different data")
-                state["state"] = "ACKNOWLEDGED"
-                atomic_json(journal, state)
+                if state["state"] != "ACKNOWLEDGED":
+                    state["state"] = "ACKNOWLEDGED"
+                    atomic_json(journal, state)
             return {"status": "UNCHANGED", "publication_id": operation}
-        journal = self.root / "operations" / f"{operation}.json"
-        if journal.exists():
-            state = read_json(journal)
+        if existing_state is not None:
+            state = existing_state
             if state["table_hashes"] != hashes:
                 raise IntegrityError("Recovery inputs or transformation changed")
             if state["state"] == "ACKNOWLEDGED":
@@ -769,6 +812,12 @@ class Publisher:
                 "table_hashes": hashes,
                 "receipts": {},
             }
+            if live:
+                state.update(
+                    publication_config_id=config_id,
+                    fact_scope_hash=fact_scope_hash,
+                    reuse_score_basis=reuse_basis,
+                )
             atomic_json(journal, state)
         self.failpoint("prepared")
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
@@ -989,6 +1038,25 @@ class Publisher:
                 "table_ms": round((time.perf_counter() - table_start) * 1000, 2),
             }
             prior_refs[name] = ref
+        if (
+            existing_state is None
+            and same_config
+            and pointer is not None
+            and previous is not None
+            and previous["coverage"] == coverage
+            and all(write["commits"] == 0 for write in writes.values())
+        ):
+            journal.unlink()
+            return {
+                "status": "UNCHANGED",
+                "publication_id": pointer["publication_id"],
+                "write_telemetry": publication_metrics(
+                    writes,
+                    {},
+                    round((time.perf_counter() - began) * 1000, 2),
+                    validation_ms=validation_ms,
+                ),
+            }
         state["state"] = "VERIFIED"
         atomic_json(journal, state)
         self._verify_receipts(prior_refs.values())
