@@ -86,6 +86,109 @@ def test_ar_rule_changes_evidence_with_same_silver_pin(independent, monkeypatch)
     assert export(plan, "live", cfg).publication_id == after.publication_id
 
 
+def test_fenix_mia_labels_use_the_cold_zone_when_codes_overlap():
+    from types import SimpleNamespace
+
+    from app.gold.catalogs import build
+
+    bundle = {
+        "schema_id": "quality-catalog-bundle-v1",
+        "defect_categories": {},
+        "mia_labels": {"15": "Corpo", "99": "Legacy"},
+        "profiles": [],
+        "model_segments": [],
+        "zone_rules": {},
+    }
+    fenix = [
+        {"codigo_defecto": 15, "codigo_zona": 0, "id_defecto_fenix": 80, "descripcion": "Pared ZC"},
+        {"codigo_defecto": 15, "codigo_zona": 1, "id_defecto_fenix": 16, "descripcion": "Pared"},
+    ]
+    tables, _ = build(
+        SimpleNamespace(rows=lambda _name: []), bundle, mia_source=("silver-v1", fenix)
+    )
+    assert {row["codigo"]: row["descripcion"] for row in tables["defect_catalog"]} == {
+        "15": "Pared",
+        "99": "",
+    }
+
+
+def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request, monkeypatch):
+    from datetime import datetime
+
+    from ingesta_delta_lake.pipeline_intake import Intake
+    from ingesta_delta_lake.pipeline_runtime import PipelineWorker
+
+    from app.gold.catalogs import MIA_DEFECT_FAMILY
+    from app.gold.common import read_json
+    from app.gold.independent_inputs import export
+    from app.gold.pipeline import run
+    from app.gold.publications import Snapshot
+
+    native = request.getfixturevalue("native")
+    from ingesta_delta_lake.contracts import CONTRACTS
+
+    # The standalone Gold CI also exercises compatibility with its older native pin.
+    if MIA_DEFECT_FAMILY not in CONTRACTS:
+        pytest.skip(f"{native.__name__} predates the Fenix MIA catalog contract")
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-24T10:20:00")
+    plan, cfg = request.getfixturevalue("independent")
+    original = export(plan, "live", cfg)
+    bundle = {
+        "schema_id": "quality-catalog-bundle-v1",
+        "defect_categories": {},
+        "mia_labels": {"15": "Corpo", "99": "Legacy"},
+        "profiles": [],
+        "model_segments": [],
+        "zone_rules": {},
+    }
+
+    root = plan.live.gold / "published"
+    config = read_json(Path(__file__).parents[3] / "config/customer_score.json")
+
+    def publish(evidence):
+        return run(
+            evidence.root,
+            root,
+            confirmed_input=evidence,
+            bundle=bundle,
+            config=config,
+            cutoff=datetime(2026, 11, 24, 11, 0),
+            lane="live",
+            current_slot_seconds=plan.policy.window_seconds,
+            environment=cfg.environment,
+            plant=cfg.plant,
+        )
+
+    assert publish(original)["status"] == "PUBLISHED"
+    before = Snapshot.open(root, require_gold_contract=True)
+    assert {r["codigo"]: r["descripcion"] for r in before.rows("defect_catalog")}["15"] == "Corpo"
+
+    folder = cfg.sources[0][1]
+    (folder / f"20261014_{MIA_DEFECT_FAMILY}.csv").write_text(
+        "80;15;Pared ZC;Pared;0;;;0;\n16;15;Pared;Pared;0;;;1;\n",
+        encoding="utf-8",
+    )
+    worker = PipelineWorker(plan, "live", cfg)
+    worker.prepare()
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        worker.cycle(intake, phases=((MIA_DEFECT_FAMILY,),))
+    evidence = export(plan, "live", cfg)
+    assert {r["codigo_zona"] for r in evidence.rows(MIA_DEFECT_FAMILY, max_rows=10)} == {0, 1}
+    assert len(evidence.proofs(max_rows=10)[MIA_DEFECT_FAMILY]) == 2
+    assert publish(evidence)["status"] == "PUBLISHED"
+    after = Snapshot.open(root, require_gold_contract=True)
+    defects = {r["codigo"]: r for r in after.rows("defect_catalog")}
+    assert defects["15"]["descripcion"] == "Pared"
+    assert defects["15"]["id_fenix"] == 16
+    assert defects["15"]["referencia_evidencia"].startswith("fenix-silver:")
+    assert defects["99"]["descripcion"] == ""
+    assert before.rows("quality_scores") == after.rows("quality_scores")
+    assert export(plan, "live", cfg).publication_id == evidence.publication_id
+    assert publish(evidence)["status"] == "UNCHANGED"
+
+
 def test_evidence_verifies_bytes_and_rejects_unbounded_read(tmp_path, native):
     evidence = save(tmp_path, {}, {"rows": pa.table({"a": [1, 2]})})
     with pytest.raises(IntegrityError, match="budget"):

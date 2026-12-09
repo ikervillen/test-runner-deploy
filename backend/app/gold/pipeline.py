@@ -287,7 +287,14 @@ def _context_tables(snapshot, reader, bundle, previous, recalculate_closed_ids):
     if previous and "production_capacity" in {r["name"] for r in previous.manifest["tables"]}:
         capacities = context.capacity_revisions(capacities, previous.rows("production_capacity"))
     catalog_bundle = {k: v for k, v in bundle.items() if k != "physical_links"}
-    tables, issues = catalogs.build(snapshot, catalog_bundle)
+    mia_source = None
+    if isinstance(snapshot, Evidence):
+        family = catalogs.MIA_DEFECT_FAMILY
+        ref = snapshot.document.get("silver_refs", {}).get(family)
+        if ref and any(table["name"] == family for table in snapshot.manifest["tables"]):
+            proof = f"fenix-silver:{family}:{ref['table_id']}:{ref['version']}"
+            mia_source = (proof, reader.rows(family))
+    tables, issues = catalogs.build(snapshot, catalog_bundle, mia_source=mia_source)
     pending.extend(issues)
     tables["productions"] = prods
     tables["production_capacity"] = capacities
