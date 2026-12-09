@@ -67,6 +67,61 @@ class ScopeSpill(dict):
         self.store = SimpleNamespace(iter_rows=lambda _name: iter(rows))
 
 
+def test_equivalent_live_publication_keeps_score_basis_and_does_not_promote(tmp_path):
+    from datetime import datetime, timedelta
+
+    pytest.importorskip("ingesta_delta_lake")
+    from app.gold.evidence import save
+
+    from .test_live_retention import _component, _score
+
+    snap = save(tmp_path / "input", {"lane": "live", "environment": "test", "plant": "AV"}, {})
+    root = tmp_path / "gold"
+    hour = datetime(2026, 12, 4, 8)
+    publisher = Publisher(root, environment="test", plant="AV")
+
+    def publish(attempt, *, component=4.0, status="READY"):
+        rows = ScopeSpill([dict(coverage_row(), estado=status)])
+        rows["quality_scores"] = [
+            {
+                **_score("result", hour, 4.0, hour + timedelta(minutes=attempt)),
+                "formula_version": "shared-score-partial-v2:MIA",
+                "estado_interpretacion": "partial",
+            }
+        ]
+        rows["quality_score_components"] = [
+            {**_component("result", 4.0), "basis_reference": f"basis-{component}"}
+        ]
+        return publisher.publish(
+            snap,
+            rows,
+            config_id="cfg",
+            cutoff=str(attempt),
+            coverage=[],
+            fact_bounds=(),
+            result_ids=("result",),
+        )
+
+    first = publish(1)
+    before = Snapshot.open(root).rows("quality_scores")
+    replay = publish(2)
+    assert replay["status"] == "UNCHANGED"
+    assert replay["publication_id"] == first["publication_id"]
+    assert Snapshot.open(root).rows("quality_scores") == before
+    for name in ("quality_scores", "publication_scope_status"):
+        metrics = replay["write_telemetry"]["tables"][name]
+        assert metrics["commits"] == metrics["parquet_added"] == metrics["logical_bytes_added"] == 0
+    assert len(list((root / "operations").glob("*.json"))) == 1
+    assert len(list((root / "publications").glob("*.json"))) == 1
+    changed = publish(3, component=5.0)
+    assert changed["status"] == "PUBLISHED"
+    assert (
+        Snapshot.open(root).rows("quality_scores")[0]["basis_publication_id"]
+        == changed["publication_id"]
+    )
+    assert publish(4, component=5.0, status="REVIEW")["status"] == "PUBLISHED"
+
+
 @pytest.mark.parametrize("scoped", [False, True])
 def test_spilled_scope_status_reuses_confirmed_version_for_equal_rows(tmp_path, scoped):
     snap = source(tmp_path / "input")
