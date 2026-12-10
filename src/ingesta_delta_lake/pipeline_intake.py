@@ -466,12 +466,27 @@ class Intake:
                 (paths,),
             )
         )
-        tiers = {"current": [], "unseen": [], "audit": []}
+        tiers = {"current": [], "current_ar_audit": [], "unseen": [], "audit": []}
+
+        def current_ar(item):
+            return item.family == "LISTA_AR" and (
+                item.producer_time is None
+                or bool(
+                    window
+                    and (
+                        window.contains(item.clock)
+                        or item.producer_time == window.start.date().isoformat()
+                    )
+                )
+            )
+
         for item in candidates:
             if known[str(item.path)] is not None:
                 if not item.audit:
                     continue
-                tier = "audit"
+                tier = "current_ar_audit" if current_ar(item) else "audit"
+            elif current_ar(item):
+                tier = "current"
             elif not item.producer_time or "T" not in item.producer_time:
                 tier = "unseen"
             else:
@@ -486,16 +501,11 @@ class Intake:
             "audited": 0,
         }
         cursors = json.loads(self.setting("live_capture_cursors") or "{}")
-        current_ar = {
-            str(item.path): item.origin for item in tiers["current"] if item.family == "LISTA_AR"
-        }
-        ar_pending = dict(current_ar)
-        stored_failures = json.loads(self.setting("live_ar_failed_captures") or "{}")
-        ar_failed = {path: origin for path, origin in stored_failures.items() if path in current_ar}
+        ar_pending = {str(item.path): item.origin for item in tiers["current"] if current_ar(item)}
         last, attempts = None, 0
         for tier, items in tiers.items():
             cursor = cursors.setdefault(tier, {})
-            audit = tier == "audit"
+            audit = tier in {"current_ar_audit", "audit"}
             for item in balanced_candidates(items, cursor, one_per_origin=audit):
                 if (
                     attempts >= policy.live_batch_files
@@ -510,13 +520,12 @@ class Intake:
                     counts,
                     previous=Snapshot(**json.loads(prior)) if prior else None,
                 )
-                if item.family == "LISTA_AR":
+                if current_ar(item):
                     path = str(item.path)
                     if accepted:
                         ar_pending.pop(path, None)
-                        ar_failed.pop(path, None)
-                    elif tier == "current":
-                        ar_failed[path] = item.origin
+                    else:
+                        ar_pending[path] = item.origin
                 if audit:
                     counts["audited"] += 1
                 attempts += 1
@@ -526,9 +535,7 @@ class Intake:
         if last is not None:
             self.set("live_capture_cursors", canonical(cursors))
             self.set("cursor", canonical(last))
-        if ar_failed or self.setting("live_ar_failed_captures"):
-            self.set("live_ar_failed_captures", canonical(ar_failed))
-        counts["ar_capture_pending"] = sorted(set(ar_pending.values()) | set(ar_failed.values()))
+        counts["ar_capture_pending"] = sorted(set(ar_pending.values()))
         return counts
 
 

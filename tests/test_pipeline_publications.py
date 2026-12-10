@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -16,6 +17,7 @@ from ingesta_delta_lake.pipeline_publications import (
     publish_family,
 )
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
+from ingesta_delta_lake.sources import Snapshot
 
 
 def test_immutable_publication_can_replay_a_processing_window(tmp_path):
@@ -29,6 +31,47 @@ def test_immutable_publication_can_replay_a_processing_window(tmp_path):
     with pytest.raises(IntegrityError, match="identity was reused"):
         immutable_json(path, {**publication, "version": 8})
     assert path.read_bytes() == original
+
+
+def test_ar_intake_only_reports_pending_captures_in_the_live_window(config, pipeline_config):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    start = datetime(2026, 11, 18, 9, 30)
+    window = worker.policy.source_window(start)
+    stamp = start.replace(tzinfo=UTC).isoformat()
+    worker.ar_discovery = (stamp, set(), window)
+    worker.ar_result = ("document", "semantic")
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        for origin in ("AV21", "AV22", "AV23", "AV31", "AV32"):
+            intake.remember(
+                "LISTA_AR",
+                Snapshot(
+                    origin,
+                    f"/{origin}-old.csv",
+                    "a" * 64,
+                    "/bronze.csv",
+                    10,
+                    0,
+                    stamp,
+                    "2026-11-18T09:10:00",
+                ),
+            )
+        current = intake.remember(
+            "LISTA_AR",
+            Snapshot(
+                "AV32", "/current.csv", "b" * 64, "/bronze.csv", 10, 0, stamp, start.isoformat()
+            ),
+        )
+        status_path = worker.storage.exchange / "ar-intake.json"
+        worker.publish_ar_intake(intake)
+        assert json.loads(status_path.read_text())["blocked_origins"] == ["AV32"]
+        intake.acknowledge([current], {"status": "APPLIED"}, published_at=stamp)
+        worker.publish_ar_intake(intake)
+        status = json.loads(status_path.read_text())
+        assert status["blocked_origins"] == []
+        assert status["semantic_pin"] == "semantic"
 
 
 @pytest.mark.parametrize(
@@ -75,16 +118,14 @@ def test_ar_dictionaries_keep_document_identity_and_accredit_the_same_delta_acro
             assert ar_document_pin(current) != ar_document_pin(previous)
             assert ar_silver_pin(current) == ar_silver_pin(first.manifest)
             previous = current
-        worker.ar_discovery = (datetime.now(UTC).isoformat(), set())
-        worker.ar_result = ar_document_pin(first.manifest), ar_silver_pin(first.manifest), set()
+        worker.ar_discovery = (datetime.now(UTC).isoformat(), set(), None)
+        worker.ar_result = ar_document_pin(first.manifest), ar_silver_pin(first.manifest)
         worker.publish_ar_intake(intake)
         path.write_text(conflict + "\n")
         worker.cycle(intake, phases=((family,),))
         reviewed = SilverSnapshot.open(worker.storage)
         assert reviewed.control(family)["cases"]
         assert reviewed.manifest["tables"][family]["version"] == 0
-
-    import json
 
     status = json.loads((worker.storage.exchange / "ar-intake.json").read_text())
     assert status["pin"] == ar_document_pin(first.manifest)

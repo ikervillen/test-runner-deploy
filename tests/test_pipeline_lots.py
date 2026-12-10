@@ -14,6 +14,7 @@ from test_pipeline_runtime import pipeline_config as pipeline_config
 from ingesta_delta_lake.defects_control import DefectsControl
 from ingesta_delta_lake.pipeline_intake import Intake, selected_snapshots
 from ingesta_delta_lake.pipeline_lots import read_manifest
+from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
 from ingesta_delta_lake.workers import run_phase
 
@@ -204,6 +205,42 @@ def test_live_defects_confirms_selected_capture_despite_control_backlog(
         assert current_lot["inputs"][0]["state"] == "HANDLED"
         assert json.loads(current_lot["inputs"][0]["confirmation"])["version"] == 0
         assert DeltaTable(str(current.table_path)).version() == 0
+
+
+def test_late_rech_reopens_a_published_lot_without_rewinding_its_live_clock(
+    config, pipeline_config, clock
+):
+    live, _ = worker_pair(replace(config, timestamp_policy="local_naive_test_v1"), pipeline_config)
+    folder = config.sources[0][1]
+    origin = config.sources[0][0]
+    family = "LISTA_RECH"
+    with open_intake(live) as intake:
+        for slot, sample in (("092000", 0), ("093000", 1)):
+            (folder / f"18112026_{slot}_{family}.csv").write_text(csv_row(family, sample))
+            window, _ = live.capture(intake)
+            selected = live.selected_config(intake, family, window)
+            intake.lots.claim(selected.intake_ids, live.policy, clock.value)
+            result, seconds = live.transform(selected, run_phase)
+            assert result["status"] == "APPLIED"
+            live.record(intake, selected, result, seconds)
+            assert "publication_error" not in result
+            clock.value += timedelta(minutes=10)
+
+        snapshot = SilverSnapshot.open(live.storage)
+        assert snapshot.control(family)["meta"]["live_until"] == {origin: "2026-11-18T09:30:00"}
+        late = folder / f"18112026_092001_{family}.csv"
+        late.write_text(csv_row(family, 2))
+        window, _ = live.capture(intake)
+        selected = live.selected_config(intake, family, window, backlog=True)
+        assert [s.source_path for s in selected_snapshots(selected)] == [str(late)]
+        intake.lots.claim(selected.intake_ids, live.policy, clock.value)
+        result, seconds = live.transform(selected, run_phase)
+        assert result["status"] == "APPLIED"
+        live.record(intake, selected, result, seconds)
+        assert "publication_error" not in result
+        after = SilverSnapshot.open(live.storage)
+        assert after.table(family).version() == snapshot.table(family).version() + 1
+        assert after.control(family)["meta"]["live_until"] == {origin: "2026-11-18T09:30:00"}
 
 
 @pytest.mark.parametrize("family", ["LISTA_DEFECTOS", "LISTA_RECH"])
