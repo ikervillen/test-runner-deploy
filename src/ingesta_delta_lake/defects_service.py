@@ -17,6 +17,7 @@ from .common import (
     digest,
     history_yields,
     horizon_marks,
+    live_slot_marks,
     shared_bronze_window,
     slot_stamp,
     split_live_backlog,
@@ -109,7 +110,7 @@ def process(
                     control.receipts(attempt, [snapshot])
                     captured[(snapshot.origin, snapshot.sha256)] = snapshot
     consumed = control.consumed_inputs()
-    scoped_live = lane == "live" and bool(config.intake_ids)
+    scoped_live = lane == "live" and config.intake_path is not None
     # The independent live scheduler already chose the Bronze captures for this turn.
     # In particular, captures with no filename hour still need a turn of their own.
     queue = captured
@@ -142,19 +143,20 @@ def process(
     )
     wrote = recovery_count > 0
     stopped = False
-    # One clock window for every line. An older file on one line is backlog.
-    window, origins = shared_bronze_window(
-        config.control_root, selected_window=config.processing_window
-    )
     if scoped_live:
+        # This lot may be older than the last confirmed delivery on another worker turn.
         live, backlog = pending, []
-        bronze_now = {origin: window[0] for origin in origins} if window else {}
-    elif window is None:
-        live, backlog, bronze_now = [], list(pending), {}
+        bronze_now = {}
     else:
-        live, backlog, bronze_now = split_live_backlog(
-            pending, list(captured.values()), window, origins
+        window, origins = shared_bronze_window(
+            config.control_root, selected_window=config.processing_window
         )
+        if window is None:
+            live, backlog, bronze_now = [], list(pending), {}
+        else:
+            live, backlog, bronze_now = split_live_backlog(
+                pending, list(captured.values()), window, origins
+            )
     if lane != "history" and not live:
         control.set_live_slot(bronze_now)
     if lane == "history" and config.intake_path is None and history_yields():
@@ -234,6 +236,12 @@ def process(
     if stopped:
         status = "STOPPED_AFTER_BATCH"
     acknowledged = control.consumed_inputs()
+    if scoped_live:
+        handled = [s for s in snapshots if (s.origin, s.sha256) in acknowledged]
+        marks = live_slot_marks(handled)
+        control.set_live_slot(
+            {origin: slot_stamp(mark) for origin, mark in marks.items()}, advance_only=True
+        )
     # The independent scheduler publishes only the selected captures. Other
     # windows in this family's control queue cannot delay that confirmation.
     counted = snapshots if scoped_live else pending

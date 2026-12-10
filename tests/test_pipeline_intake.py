@@ -189,6 +189,52 @@ def test_fresh_block_rotates_across_five_origins_before_known_payloads(
     assert all("_1110" in name for _, name in opened)
 
 
+def test_historical_ar_backlog_and_legacy_failures_do_not_block_the_current_slot(
+    config, policy, tmp_path
+):
+    from ingesta_delta_lake.common import canonical
+
+    origins = ("AV21", "AV22", "AV23", "AV31", "AV32")
+    sources = tuple((origin, config.input_root / origin) for origin in origins)
+    config = replace(config, sources=sources)
+    historical = {}
+    for origin, folder in sources:
+        folder.mkdir(exist_ok=True)
+        path = folder / "18112026_091000_LISTA_AR.csv"
+        path.write_text("captured bytes")
+        historical[str(path)] = origin
+    lanes, _, _ = discover_lanes(sources, policy)
+    window = policy.source_window(datetime(2026, 11, 18, 9, 30))
+    candidates = lanes["live"] + lanes["history"]
+    with closing(Intake(tmp_path / "intake.sqlite", lane="live", identity="live")) as intake:
+        intake.set("live_ar_failed_captures", canonical(historical))
+        captured = intake.capture_live(
+            config, replace(policy, live_batch_files=1), candidates, window=window
+        )
+        assert captured["current_unseen"] == captured["failed"] == 0
+        assert captured["captured"] == 1
+        assert captured["ar_capture_pending"] == []
+
+        # A current AR really does run ahead of the four unseen historical deliveries.
+        current = sources[-1][1] / "18112026_093000_LISTA_AR.csv"
+        current.write_text("current bytes")
+        lanes, window, _ = discover_lanes(sources, policy)
+        captured = intake.capture_live(
+            config,
+            replace(policy, live_batch_files=1),
+            lanes["live"] + lanes["history"],
+            window=window,
+        )
+        assert captured["captured"] == captured["current_unseen"] == 1
+        assert captured["ar_capture_pending"] == []
+        assert (
+            intake.db.execute(
+                "SELECT origin FROM inputs WHERE source_path=?", (str(current),)
+            ).fetchone()[0]
+            == "AV32"
+        )
+
+
 def test_idle_audit_detects_content_change_with_unchanged_size_and_mtime(config, policy, tmp_path):
     import os
 
@@ -222,7 +268,7 @@ def test_historical_ar_files_do_not_keep_the_five_lines_pending(config, policy, 
         )
         assert result["current_unseen"] == 0 and result["failed"] == 0
         assert result["ar_capture_pending"] == []
-        assert json.loads(intake.setting("live_ar_failed_captures")) == {}
+        assert json.loads(intake.setting("live_ar_failed_captures")) == {"/old/AV21.csv": "AV21"}
 
 
 def test_unfinished_current_ar_blocks_only_that_line(config, policy, tmp_path):
@@ -266,7 +312,8 @@ def test_current_ar_failure_blocks_its_line_only_while_the_slot_is_current(
         later = policy.source_window(datetime.fromisoformat("2026-11-18T12:00:00"))
         result = intake.capture_live(config, policy, lanes["live"], window=later)
         assert result["current_unseen"] == 0 and result["ar_capture_pending"] == []
-        assert json.loads(intake.setting("live_ar_failed_captures")) == {}
+        assert intake.setting("live_ar_failed_captures") is None
+        assert intake.db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] == 1
 
 
 def test_ar_partial_lot_advances_only_certified_deliveries_and_retries_once(policy, tmp_path):

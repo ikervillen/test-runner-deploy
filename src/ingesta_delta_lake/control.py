@@ -130,8 +130,11 @@ class Control:
         """History cursor: fecha of rows the backlog has actually stored."""
         self._advance_mark("observed_until", marks)
 
-    def set_live_slot(self, marks: dict) -> None:
-        """Live cursor equals the Bronze slot. A clock that ran ahead is corrected."""
+    def set_live_slot(self, marks: dict, *, advance_only=False) -> None:
+        """Record the live slot, never rewinding it when replaying an independent lot."""
+        if advance_only:
+            self._advance_mark("live_until", marks)
+            return
         if not marks:
             return
         current = json.loads(self.setting("live_until") or "{}")

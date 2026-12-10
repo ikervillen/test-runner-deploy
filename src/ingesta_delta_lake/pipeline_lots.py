@@ -387,6 +387,13 @@ class LotJournal:
                     # A failed family must not hide newly arrived files of the same block.
                     # Existing captures stay deferred until their scheduled retry.
                     selected.append(replace(item, audit=False))
+            elif item.family in {"LISTA_AR", "LISTA_RECH"} and state in {
+                "PUBLISHED",
+                "WAITING_HOUR_RETRY",
+                "WAITING_HISTORY_REVIEW",
+            }:
+                # Admit late deliveries to Live-owned lots without reopening known payloads.
+                selected.append(replace(item, audit=False))
         return selected
 
     def members(self, lot_id):

@@ -17,7 +17,7 @@ import portalocker
 
 from .ar_storage import ar_document_pin, ar_reference_controls, ar_silver_pin
 from .catalog_storage import historical_mp9
-from .common import LIVE_SLOT_FAMILIES, CaptureError, IntegrityError, canonical, digest, now
+from .common import LIVE_SLOT_FAMILIES, IntegrityError, canonical, digest, now
 from .config import load_config
 from .contracts import CONTRACTS
 from .live_epoch import BOOTSTRAP, epoch
@@ -31,12 +31,13 @@ from .pipeline_retirement_queue import RetirementQueue
 from .pipeline_view import ArchiveSnapshot
 from .reviews import pending_families
 from .runtime import atomic_json
-from .sources import SILVER_EXPORTS, export_kind, parse_name
+from .sources import SILVER_EXPORTS
 from .workers import PHASES, run_phase
 
 # Reserve one overdue source batch after three ordinary dispatches.
 _LIVE_BACKLOG_CREDIT = 3
 _LIVE_BACKLOG_SETTING = "live_dispatch_backlog_v1"
+_LIVE_FIRST = (*LIVE_SLOT_FAMILIES, "LISTA_AR")
 
 # Exact contract registry of fea4e490, before the additive MIA catalog change.
 _PRE_MIA_CONTRACTS = "c11c125685a7c2f6e21701d458461d19050dfe96562f15568002fa87b67992e2"
@@ -145,7 +146,7 @@ class PipelineWorker:
         self.archive_context = {}
         self.discovery_cache = {}
         self.ar_discovery = None
-        self.ar_result = (None, None, set())
+        self.ar_result = (None, None)
 
     def resolve_identity(self):
         context = [
@@ -309,39 +310,19 @@ class PipelineWorker:
                 captured[key] += review_capture[key] + (priority[key] if priority else 0)
         else:
             captured = intake.capture_live(self.source, self.policy, candidates, window=window)
-        bronze_failed = False
         try:
             intake.publish_captures(
                 self.storage.exchange, limit=getattr(self.policy, f"{self.lane}_batch_files")
             )
         except Exception as exc:
-            bronze_failed = True
             self.event({"event": "BRONZE_PUBLICATION_FAILED", "error": str(exc)})
         if self.lane == "live":
-            self.live_window = window
             blocked = set(captured.get("ar_capture_pending", ()))
-            folders = dict(self.source.sources)
             for failure in failures:
                 origin = failure["origin"]
-                path = Path(failure["path"])
-                if path == folders[origin]:
+                if Path(failure["path"]) == dict(self.source.sources)[origin]:
                     blocked.add(origin)
-                    continue
-                if export_kind(path.name) != "LISTA_AR" or window is None:
-                    continue
-                try:
-                    stamp_name = parse_name(path.name, "LISTA_AR")
-                except CaptureError:
-                    continue
-                if (
-                    stamp_name
-                    and "T" in stamp_name
-                    and window.contains(datetime.fromisoformat(stamp_name))
-                ):
-                    blocked.add(origin)
-            if bronze_failed:
-                blocked.update(folders)
-            self.ar_discovery = (stamp.isoformat(), blocked)
+            self.ar_discovery = (stamp.isoformat(), blocked, window)
             self.publish_ar_intake(intake)
         intake.lots.publish(self.storage)
         self.event({"event": "BRONZE_CAPTURE", **captured})
@@ -350,23 +331,22 @@ class PipelineWorker:
     def publish_ar_intake(self, intake):
         if self.lane != "live" or self.ar_discovery is None:
             return
-        stamp, blocked = self.ar_discovery
-        window = getattr(self, "live_window", None)
-        pending = set()
-        if window is not None:
-            pending.update(
-                row[0]
-                for row in intake.db.execute(
-                    "SELECT DISTINCT origin FROM inputs AS i WHERE family='LISTA_AR' AND "
-                    "state IN ('CAPTURED','WAITING_REVIEW','WAITING_RETRY','LOT_WAIT',"
-                    "'TRANSFERRED') AND producer_time>=? AND producer_time<? "
-                    "AND NOT EXISTS (SELECT 1 FROM inputs AS newer WHERE "
-                    "newer.source_path=i.source_path AND newer.family=i.family "
-                    "AND newer.rowid>i.rowid)",
-                    (window.start.isoformat(), window.end.isoformat()),
-                )
-            )
-        pin, semantic_pin, invalid_references = self.ar_result
+        stamp, blocked, window = self.ar_discovery
+        times = (
+            (window.start.date().isoformat(), window.start.isoformat(), window.end.isoformat())
+            if window
+            else (None, None, None)
+        )
+        pending = intake.db.execute(
+            "SELECT DISTINCT origin FROM inputs AS i WHERE family='LISTA_AR' AND "
+            "state IN ('CAPTURED','WAITING_REVIEW','WAITING_RETRY','LOT_WAIT','TRANSFERRED') "
+            "AND (producer_time IS NULL OR producer_time=? OR "
+            "(producer_time>=? AND producer_time<?)) "
+            "AND NOT EXISTS (SELECT 1 FROM inputs AS newer WHERE "
+            "newer.source_path=i.source_path AND newer.family=i.family AND newer.rowid>i.rowid)",
+            times,
+        )
+        pin, semantic_pin = self.ar_result
         atomic_json(
             self.storage.exchange / "ar-intake.json",
             {
@@ -374,7 +354,7 @@ class PipelineWorker:
                 "pin": pin,
                 "semantic_pin": semantic_pin,
                 "discovered_at": stamp,
-                "blocked_origins": sorted(blocked | invalid_references | pending),
+                "blocked_origins": sorted(blocked | {row[0] for row in pending}),
             },
         )
 
@@ -387,7 +367,7 @@ class PipelineWorker:
         selected_window = (
             intake.lots.pending_window(ids, self.policy) if self.lane == "live" else None
         )
-        if not backlog and self.lane == "live" and window and family in LIVE_SLOT_FAMILIES:
+        if not backlog and family in _LIVE_FIRST and self.lane == "live" and window:
             current_ids = intake.pending(
                 family, self.policy.live_batch_files, window=window, include_untimed=False
             )
@@ -482,7 +462,6 @@ class PipelineWorker:
         ):
             intake.defer(ids, result)
             if family == "LISTA_AR":
-                self.ar_result = (None, None, set())
                 self.publish_ar_intake(intake)
             self.event({"family": family, "result": result, "seconds": seconds})
             return
@@ -538,12 +517,8 @@ class PipelineWorker:
         else:
             intake.lots.publish(self.storage)
             if family == "LISTA_AR":
-                confirmed = manifest if not result.get("publication_error") else None
-                self.ar_result = (
-                    ar_document_pin(confirmed) if confirmed else None,
-                    ar_silver_pin(confirmed) if confirmed else None,
-                    set(result.get("reference_pending_origins", ())),
-                )
+                if manifest is not None and not result.get("publication_error"):
+                    self.ar_result = (ar_document_pin(manifest), ar_silver_pin(manifest))
                 self.publish_ar_intake(intake)
         self.event({"family": family, "result": result, "seconds": seconds})
 
@@ -793,9 +768,9 @@ class PipelineWorker:
                     if cfg.intake_ids or family in dirty:
                         first_seen = dirty_since.setdefault(family, time.monotonic())
                         overdue = time.monotonic() - first_seen
-                        current_zc = (
+                        current_operational = (
                             self.lane == "live"
-                            and family == "CONT_ZC"
+                            and family in _LIVE_FIRST
                             and cfg.intake_ids
                             and window is not None
                             and cfg.processing_window
@@ -805,7 +780,7 @@ class PipelineWorker:
                             (
                                 not (self.lane == "history" and cfg.scheduled_lot_attempt),
                                 not (overdue >= self.policy.latency_seconds),
-                                not bool(current_zc),
+                                not bool(current_operational),
                                 not bool(cfg.intake_ids),
                                 first_seen,
                                 families.index(family),
