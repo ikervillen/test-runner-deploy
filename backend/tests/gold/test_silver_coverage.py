@@ -2,11 +2,67 @@ from datetime import datetime, timedelta
 
 from app.gold.fragment_index import DEPTH, FragmentIndex
 from app.gold.metrics import Window
-from app.gold.silver_coverage import BlankReceipts, SlotCoverage, covers, slot_number
+from app.gold.silver_coverage import (
+    BlankReceipts,
+    SlotCoverage,
+    covers,
+    revised_components,
+    slot_number,
+)
 
 START = datetime(2026, 11, 25, 8)
 STEP = timedelta(minutes=10)
 FAMILY = "LISTA_DEFECTOS"
+
+
+def test_window_fingerprint_ignores_other_hours_and_origins(tmp_path):
+    family = "CONT_ZC"
+    index = FragmentIndex(tmp_path)
+    slot = slot_number(START + STEP, 600)
+    stamp = (START + STEP).isoformat()
+
+    def part(origin, period, content):
+        return {
+            "partition": [origin, period],
+            "hash": content,
+            "rows": 1,
+            "time_bounds": [stamp, stamp],
+        }
+
+    first = index.updated(None, {("AV32", slot): part("AV32", slot, "initial")})
+    unrelated = index.updated(
+        first,
+        {
+            ("AV31", slot): part("AV31", slot, "other-origin"),
+            ("AV32", slot + 6): part("AV32", slot + 6, "other-hour"),
+        },
+    )
+    corrected = index.updated(unrelated, {("AV32", slot): part("AV32", slot, "corrected")})
+    hour = Window("production", "HOUR", START, START + 6 * STEP, START + 6 * STEP)
+    assert not revised_components(
+        {family: first}, {family: unrelated}, index, index, "AV32", hour, 600
+    )
+    assert revised_components(
+        {family: first}, {family: corrected}, index, index, "AV32", hour, 600
+    ) == {"ZC"}
+    assert revised_components({family: first}, {family: None}, index, index, "AV32", hour, 600) == {
+        "ZC"
+    }
+
+
+def test_lagging_lista_rech_does_not_set_the_live_cut_for_cont_zc():
+    from app.gold.independent_inputs import _source_horizon
+
+    later = START + STEP
+    assert (
+        _source_horizon(
+            [
+                {"source": "LISTA_RECH", "live_until": START.isoformat()},
+                {"source": "CONT_ZC", "covered_until": later.isoformat()},
+            ]
+        )
+        == later
+    )
 
 
 def test_index_and_inline_match_without_bridging_missing_or_decoding_parquet(tmp_path):

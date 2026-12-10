@@ -63,7 +63,17 @@ def priority_band(state, *, first_hour, current_hour, previous_cut, cutoff, slot
 
 
 def recover_closures(
-    previous, coverage, bounds, budget, *, prepare, dependency_changed, after=None, telemetry=None
+    previous,
+    coverage,
+    bounds,
+    budget,
+    *,
+    prepare,
+    dependency_changed,
+    observed_changes=None,
+    has_observations=None,
+    after=None,
+    telemetry=None,
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
@@ -145,11 +155,15 @@ def recover_closures(
                 r.split(":", 1)[0] for r in ((scope or {}).get("reason_code") or "").split(";")
             }
             result = results.get(window.identity)
-            if result == (chunk.cutoff, True) and reasons == {""}:
+            revised = (
+                observed_changes(scope, production, window) if scope and observed_changes else set()
+            )
+            complete = result == (chunk.cutoff, True) and reasons == {""}
+            if complete and not revised:
                 if telemetry is not None:
                     discarded["ALREADY_CLOSED"] += 1
                 continue
-            targets = {"MIA", "AR", "ZC"}
+            targets = revised or {"MIA", "AR", "ZC"}
             if scope is not None and scope["period_end"] == chunk.cutoff and reasons != {""}:
                 targets = set()
                 if reasons & (MIA_DEPENDENCIES | {"MIA_SOURCE_COVERAGE_PENDING"}):
@@ -166,7 +180,7 @@ def recover_closures(
                     if telemetry is not None:
                         discarded["NO_RETRYABLE_DEPENDENCY"] += 1
                     continue
-                targets = {c for c in targets if dependency_changed(scope, c)}
+                targets = revised | {c for c in targets if dependency_changed(scope, c)}
             if not targets:
                 if telemetry is not None:
                     discarded["DEPENDENCY_UNCHANGED"] += 1
@@ -180,7 +194,12 @@ def recover_closures(
                     for component in targets
                     for family, reason in uncovered.get(component, {}).items()
                 )
-            if not targets.difference(blocked):
+            observable = (
+                has_observations(production["origen_fenix"], window)
+                if has_observations and (scope is None or scope["period_end"] != chunk.cutoff)
+                else set()
+            )
+            if not (targets.difference(blocked) or revised or targets & observable):
                 if telemetry is not None:
                     discarded.update({blocked[c] for c in targets})
                 continue
@@ -252,6 +271,7 @@ def retry_closures(
     prepare=None,
     older=None,
     ar_only=False,
+    ar_observed=None,
 ):
     from .pipeline import LIVE_FAMILIES, _coverage_ready
 
@@ -344,8 +364,15 @@ def retry_closures(
             required = set().union(*(COMPONENT_COVERAGE_REASONS[r] for r in coverage_reasons))
         elif revised and not coverage_reasons:
             required = {"LISTA_AR"}
-        if (older or ar_changed or len(result) < 12) and _coverage_ready(
-            probe, production, window, [], required
+        if (
+            revised
+            and ar_observed is not None
+            and (
+                _coverage_ready(probe, production, window, [], {"LISTA_AR"}) or ar_observed(window)
+            )
+        ) or (
+            (older or ar_changed or len(result) < 12)
+            and _coverage_ready(probe, production, window, [], required)
         ):
             result.append([identity, left.isoformat(), right.isoformat(), chunk.cutoff.isoformat()])
         elif revised:
