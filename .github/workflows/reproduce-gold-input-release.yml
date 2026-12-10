@@ -1,0 +1,61 @@
+name: Reproduce Gold input release validation
+on:
+  push:
+    branches: [validation/gold-input-release-48495563030]
+permissions:
+  contents: read
+jobs:
+  reproduce-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 858a2bb4f1fe84980a8ee0bbb11cfa38d3678dd2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 41b77ad5e8cbce07bec1ddb57ac578c14c2c43d1
+          path: .quality-context
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d387cb6327a5d9d122f24e6abc38346e1d170b28
+          path: .quality-fixed
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12.16'
+      - run: python -m pip install uv==0.11.6
+      - name: Reproduce the old test under a valid filesystem order
+        working-directory: .quality-context
+        run: |
+          set -euo pipefail
+          test "$(cat GOLD_REVISION)" = ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
+          uv sync --locked --python 3.12 --extra gold
+          PYTHONPATH=backend uv run --locked --python 3.12 --extra gold --with-editable .. python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          import pytest
+          from backend.tests.gold.test_input_release import test_corrupt_or_incomplete_pin_deletes_nothing
+          original = Path.glob
+          def orphan_first(path, pattern):
+              entries = original(path, pattern)
+              if pattern == "data/*.parquet":
+                  return iter(sorted(entries, key=lambda item: (item.name != "orphan.parquet", item.name)))
+              return entries
+          with TemporaryDirectory() as temp, patch.object(Path, "glob", orphan_first):
+              with pytest.raises(pytest.fail.Exception, match="DID NOT RAISE"):
+                  test_corrupt_or_incomplete_pin_deletes_nothing(Path(temp))
+              assert not (Path(temp) / "inputs/data/orphan.parquet").exists()
+          print("Reproduced the exact assertion failure with the orphan first")
+          PY
+      - name: Verify the correction and Gold automatic recovery
+        working-directory: .quality-context
+        run: |
+          set -euo pipefail
+          cp ../.quality-fixed/backend/tests/gold/test_input_release.py backend/tests/gold/test_input_release.py
+          uv run --locked --extra gold ruff check backend/tests/gold/test_input_release.py
+          uv run --locked --extra gold ruff format --check backend/tests/gold/test_input_release.py
+          uv run --locked --python 3.12 --extra gold --with-editable .. python -m pytest --tb=short -q --no-cov backend/tests/gold/test_input_release.py backend/tests/gold/test_live_hours.py
+
