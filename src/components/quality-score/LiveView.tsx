@@ -625,11 +625,13 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                       ? "Modelo no disponible"
                       : "Sin producción activa acreditada";
           const rows = view.hours.map((hour) =>
-            hour.state === "open"
-              ? []
-              : hour.results.filter(
-                  (row) => row.line === line && row.machine === machine,
-                ),
+            hour.results.filter(
+              (row) =>
+                row.line === line &&
+                row.machine === machine &&
+                (hour.state !== "open" ||
+                  (row.total_penalty === null && row.partial_subtotal != null)),
+            ),
           );
           const markers = view.hours.map((hour, i) =>
             hourMarker(hour, rows[i], changes),
@@ -806,11 +808,14 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                           .map((row) => {
                             const selected = currentRow === row;
                             const [status, color] = classification(row);
-                            const state = labels[row.state];
+                            const open = hour.state === "open";
+                            const state = open
+                              ? labels.open
+                              : labels[row.state];
                             return (
                               <tr
                                 key={row.production + row.start}
-                                className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (selected ? "bg-[#eaf2ef]" : "")}`}
+                                className={`h-[26px] border-t border-[#dce4e0] ${changeClass || (selected ? "bg-[#eaf2ef]" : open ? "bg-[#eaf2f6]" : "")}`}
                                 title={marker.title}
                               >
                                 <th
@@ -828,6 +833,9 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                                   {state && (
                                     <span className="block text-[11px] leading-tight text-[#53645d]">
                                       {state}
+                                      {open &&
+                                        row.cutoff &&
+                                        ` · ${stamp(row.cutoff)}`}
                                     </span>
                                   )}
                                 </th>
@@ -877,6 +885,13 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
                                     >
                                       {number.format(row.total_penalty)}
                                     </button>
+                                  ) : row.partial_subtotal != null ? (
+                                    <span className="text-[#53645d]">
+                                      {number.format(row.partial_subtotal)}
+                                      <span className="block text-[11px] leading-tight">
+                                        Subtotal provisional
+                                      </span>
+                                    </span>
                                   ) : (
                                     "—"
                                   )}

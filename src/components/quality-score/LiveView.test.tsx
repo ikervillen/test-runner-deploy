@@ -85,7 +85,7 @@ it("restores the last Live view after a reload and replaces it on withdrawal", a
   );
 });
 
-it("shows zero for a closed result, excludes the open score and pins detail", async () => {
+it("shows the open subtotal separately from official scores and pins detail", async () => {
   const row: LiveResult = {
     production: "p1",
     line: "AV31",
@@ -139,7 +139,21 @@ it("shows zero for a closed result, excludes the open score and pins detail", as
         start: row.cutoff!,
         end: "2026-11-24T16:00:00",
         state: "open",
-        results: [{ ...row, total_penalty: 999 }],
+        results: [
+          { ...row, total_penalty: 999 },
+          {
+            ...row,
+            start: row.cutoff!,
+            cutoff: "2026-11-24T15:10:00",
+            state: "partial",
+            result_id: "open-result",
+            total_penalty: null,
+            normalized_score: null,
+            classification: null,
+            partial_subtotal: 7.25,
+            contributions: { MIA: 7.25, ZC: 0 },
+          },
+        ],
       },
     ],
   });
@@ -176,11 +190,22 @@ it("shows zero for a closed result, excludes the open score and pins detail", as
     7,
   );
   expect(document.querySelectorAll("circle[data-result]")).toHaveLength(1);
-  expect(screen.getAllByText("En curso")).toHaveLength(7);
+  expect(screen.getAllByText("En curso")).toHaveLength(6);
   expect(screen.queryByText(/999/)).not.toBeInTheDocument();
   const table = screen.getByRole("table", {
     name: "Desglose horario de AV31A",
   });
+  const openRow = within(table).getByRole("row", { name: /En curso · 15:10/ });
+  expect(within(openRow).getByText("Subtotal provisional")).toBeInTheDocument();
+  expect(
+    within(openRow).getByRole("cell", { name: /7,25 Subtotal/ }),
+  ).toBeInTheDocument();
+  expect(
+    within(openRow).getByRole("button", { name: /Detalle MIA.*7,25/ }),
+  ).toBeInTheDocument();
+  expect(
+    within(openRow).queryByRole("button", { name: /Ver desglose/ }),
+  ).not.toBeInTheDocument();
   expect(
     within(table)
       .getAllByRole("columnheader")
