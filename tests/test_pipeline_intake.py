@@ -268,7 +268,7 @@ def test_historical_ar_files_do_not_keep_the_five_lines_pending(config, policy, 
         )
         assert result["current_unseen"] == 0 and result["failed"] == 0
         assert result["ar_capture_pending"] == []
-        assert json.loads(intake.setting("live_ar_failed_captures")) == {}
+        assert json.loads(intake.setting("live_ar_failed_captures")) == {"/old/AV21.csv": "AV21"}
 
 
 def test_unfinished_current_ar_blocks_only_that_line(config, policy, tmp_path):
@@ -312,7 +312,8 @@ def test_current_ar_failure_blocks_its_line_only_while_the_slot_is_current(
         later = policy.source_window(datetime.fromisoformat("2026-11-18T12:00:00"))
         result = intake.capture_live(config, policy, lanes["live"], window=later)
         assert result["current_unseen"] == 0 and result["ar_capture_pending"] == []
-        assert json.loads(intake.setting("live_ar_failed_captures")) == {}
+        assert intake.setting("live_ar_failed_captures") is None
+        assert intake.db.execute("SELECT COUNT(*) FROM failures").fetchone()[0] == 1
 
 
 def test_ar_partial_lot_advances_only_certified_deliveries_and_retries_once(policy, tmp_path):

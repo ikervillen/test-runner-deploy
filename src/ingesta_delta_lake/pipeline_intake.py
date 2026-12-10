@@ -509,6 +509,11 @@ class Intake:
             for item in balanced_candidates(items, cursor, one_per_origin=audit):
                 if (
                     attempts >= policy.live_batch_files
+                    or (
+                        tier == "current_ar_audit"
+                        and tiers["unseen"]
+                        and attempts + 1 == policy.live_batch_files
+                    )
                     or clock() - started >= policy.live_turn_seconds
                 ):
                     break
