@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.dataset as ds
 
-from app.gold.live_hours import recover_closures, resolved_ar_reviews, retry_closures
+from app.gold.live_hours import priority_band, recover_closures, resolved_ar_reviews, retry_closures
 from app.gold.live_view import _project
 from app.gold.metrics import Window
 
@@ -122,6 +122,45 @@ def test_older_ar_waits_for_a_changed_dependency_and_retains_the_original_cut():
     ) == [["outgoing", START.isoformat(), END.isoformat(), original.isoformat()]]
 
 
+def test_last_outage_priority_has_no_seven_hour_ceiling_and_resumes_a_fixed_slice():
+    before_outage = datetime(2026, 12, 9, 8, 40)
+    resumed = datetime(2026, 12, 10, 15, 20)
+    end = resumed.replace(minute=0)
+    args = dict(first_hour=START, current_hour=end, cutoff=resumed, slot_seconds=600, changed=True)
+    state, bounds = priority_band(
+        {"start": START.isoformat(), "end": START.isoformat()},
+        previous_cut=before_outage,
+        **args,
+    )
+    assert state["start"] == "2026-12-09T08:00:00"
+    assert bounds == (end - timedelta(hours=4), end)
+    moment = "2026-12-10T11:00:00"
+    state.update(before=moment, after=["2026-12-10T08:00:00", "AV31A"], blocked=True)
+    next_state, next_bounds = priority_band(state, previous_cut=resumed, **args)
+    assert next_state["after"] == state["after"]
+    assert next_bounds == (end - timedelta(hours=8), end - timedelta(hours=4))
+    state["before"] = state["start"]
+    assert priority_band(state, previous_cut=resumed, **(args | {"changed": False}))[1] is None
+    reopened, retry_bounds = priority_band(state, previous_cut=resumed, **args)
+    assert retry_bounds == bounds and "after" not in reopened
+
+
+def test_upgrade_prioritizes_recent_holes_when_the_jump_was_already_acknowledged():
+    cutoff = datetime(2026, 12, 10, 15, 20)
+    end = cutoff.replace(minute=0)
+    state, bounds = priority_band(
+        None,
+        first_hour=START,
+        current_hour=end,
+        previous_cut=cutoff,
+        cutoff=cutoff,
+        slot_seconds=600,
+        changed=False,
+    )
+    assert state["start"] == "2026-12-08T15:00:00"
+    assert bounds == (end - timedelta(hours=4), end)
+
+
 def test_recovery_finds_missing_and_partial_canonical_hours_with_ar_still_blocked():
     transition = START + timedelta(minutes=27, seconds=42)
     outgoing = dict(
@@ -170,7 +209,14 @@ def test_recovery_finds_missing_and_partial_canonical_hours_with_ar_still_blocke
         ["outgoing", START.isoformat(), END.isoformat(), transition.isoformat()],
         ["incoming", END.isoformat(), start.isoformat(), start.isoformat()],
     ]
-    assert recover_closures(snapshot, coverage, (START, end), 100, **options) == expected
+    telemetry = {}
+    assert (
+        recover_closures(snapshot, coverage, (START, end), 100, telemetry=telemetry, **options)
+        == expected
+    )
+    assert telemetry["eligible"] == 2
+    assert telemetry["discarded"] == {"ALREADY_CLOSED": 1}
+    assert telemetry["silver"] == {"LISTA_AR:WAITING_INPUT": 1}
     assert (
         recover_closures(
             snapshot, coverage, (START, end), 100, after=[START.isoformat(), "outgoing"], **options

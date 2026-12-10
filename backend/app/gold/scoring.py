@@ -57,6 +57,25 @@ def has_official_total(formula: str | None) -> bool:
     )
 
 
+def paired_mia(mia, rejections, window):
+    """A provisional numerator must have an accepted denominator for each sample."""
+    if not mia["rates"] or mia["exposure"]["inspeccionadas"] <= 0:
+        return False
+    fields = ("linea", "ramal", "periodo_inicio", "periodo_fin")
+    paired = {
+        tuple(row[k] for k in fields)
+        for row in mia["inspection_bases"]
+        if row["inspeccionadas"] > 0
+    }
+    return all(
+        tuple(row[k] for k in fields) in paired
+        for row in rejections
+        if row["id_produccion"] == window.production_id
+        and row["rechazos"] > 0
+        and window.includes_sample(row)
+    )
+
+
 def without_ar(score, components):
     """Retain confirmed components when only the AR result has lost accreditation."""
     components = [r for r in components if r["componente"] in {"MIA", "ZC"}]
@@ -94,11 +113,24 @@ def calculate(
     live_mia: bool = False,
     mia_coverage_ready: bool = True,
     component_coverage: dict[str, str] | None = None,
+    provisional_mia: bool = False,
 ) -> ScoreResult:
     """Evaluate credited components; partial rows carry an explicit membership and status."""
     validate_config(config)
     independent = component_coverage is not None
-    blockers = component_coverage or {}
+    blockers = dict(component_coverage or {})
+    warnings = []
+    ar_provisional = blockers.get("AR") == "AR_SOURCE_COVERAGE_PENDING"
+    if ar_provisional:
+        warnings.append(blockers.pop("AR"))
+    if (
+        blockers.get("ZC") == "ZC_SOURCE_COVERAGE_PENDING"
+        and zc
+        and all(row["teoricos"] > 0 for row in zc)
+    ):
+        warnings.append(blockers.pop("ZC"))
+    if provisional_mia and blockers.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING":
+        warnings.append(blockers.pop("MIA"))
     ar_components = ar.get("pending_by_component", {}) if independent and ar else {}
     ar_pending = [blockers["AR"]] if "AR" in blockers else []
     dar_pending, zc_pending = [], [blockers["ZC"]] if "ZC" in blockers else []
@@ -123,7 +155,7 @@ def calculate(
     pending = ar_pending + dar_pending + zc_pending + list(ar_components.values())
     if not coverage_ready:
         pending.append("SOURCE_COVERAGE_PENDING")
-    reasons = tuple(sorted(set(pending + mia_pending)))
+    reasons = tuple(sorted(set(pending + mia_pending + warnings)))
     if not independent and (pending or (mia_pending and not live_mia)):
         return ScoreResult({}, reasons)
     evaluate_mia = not mia_pending
@@ -198,6 +230,8 @@ def calculate(
             if category in ar_components:
                 continue
             affected = by.get(("CATEGORY", category), {}).get("tiempo_afectado_us", 0)
+            if ar_provisional and affected <= 0:
+                continue
             exposure = affected / available * 100
             limit = float(config["aql"]["category_limits_percent"][category])
             if limit <= 0:
@@ -222,8 +256,12 @@ def calculate(
                     "top_defect_code": ar.get("top_defects", {}).get(category),
                 }
             )
-        if not dar_pending and "DAR" not in ar_components:
-            dar_amount = by.get(("DAR_TOTAL", "DAR"), {}).get("tiempo_afectado_us", 0)
+        dar_amount = by.get(("DAR_TOTAL", "DAR"), {}).get("tiempo_afectado_us", 0)
+        if (
+            not dar_pending
+            and "DAR" not in ar_components
+            and (not ar_provisional or dar_amount > 0)
+        ):
             dar_value = _dar_score(dar_amount / available * 100, config["dar"])
             component(
                 "DAR",
