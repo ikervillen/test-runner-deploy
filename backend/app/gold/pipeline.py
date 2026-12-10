@@ -1164,25 +1164,26 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
         pid = p["id_produccion"]
         rejections = store.load("mia_rejections", pid)
         inspections = store.load("mia_inspections", pid)
+        seen = set()
         for window in windows[pid]:
+            if window.identity in seen:
+                continue
+            seen.add(window.identity)
             accredited = _coverage_ready(snapshot, p, window, pending, MIA_FAMILIES)
             if not accredited and not (rejections and inspections):
                 continue
             basis = mia_bases(rejections, inspections, window)
-            keys = paired_defect_keys(basis, rejections, window)
-            if not accredited and not keys:
+            keys = {(row["espacio_defecto"], row["codigo_defecto"]) for row in basis["rates"]}
+            if not accredited:
+                # An incomplete cut is not a statistical sample. Known references can still score.
+                requested[model].update(keys)
                 continue
             inspected = basis["exposure"]["inspeccionadas"]
             if inspected <= 0:
                 continue
-            # Coverage is metadata. A paired numerator and denominator stay in the population.
             denominators[model] += inspected
             for row in basis["rates"]:
-                key = (row["espacio_defecto"], row["codigo_defecto"])
-                if accredited or key in keys:
-                    counts[model][key] += row["rechazos"]
-            if not accredited:
-                requested[model].update(keys)
+                counts[model][row["espacio_defecto"], row["codigo_defecto"]] += row["rechazos"]
     return (
         {
             model: {key: 100 * rejected / inspected for key, rejected in counts[model].items()}

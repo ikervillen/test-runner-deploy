@@ -438,7 +438,7 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     assert Snapshot.open(output).publication_id == published.publication_id
 
 
-def test_pending_coverage_publishes_referenced_mia_on_seven_positions(tmp_path, monkeypatch):
+def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path, monkeypatch):
     from app.gold.common import read_json
 
     native = pytest.importorskip("ingesta_delta_lake")
@@ -488,9 +488,6 @@ def test_pending_coverage_publishes_referenced_mia_on_seven_positions(tmp_path, 
                 live_until=(slot - timedelta(hours=27)).isoformat(),
                 covered_until=slot.isoformat(),
             )
-            if row["source"] in {"LISTA_RECH", "LISTA_DEFECTOS"}:
-                item["estado"] = "WAITING_INPUT"
-                item["reason_code"] = "MIA_SOURCE_COVERAGE_PENDING"
             coverage.append(item)
         current = save(
             evidence.root,
@@ -533,33 +530,32 @@ def test_pending_coverage_publishes_referenced_mia_on_seven_positions(tmp_path, 
         published = Snapshot.open(output, require_gold_contract=True)
         scores = [row for row in published.rows("quality_scores") if row["corte"] == slot]
         assert len(scores) == 7
+        assert len({(row["id_produccion"], row["inicio"]) for row in scores}) == 7
+        recovered = [
+            row
+            for row in published.rows("quality_scores")
+            if row["id_produccion"] == "production-0" and row["inicio"] == START
+        ]
+        assert len(recovered) == 1
+        ready_values = [
+            row
+            for row in published.rows("mia_reference_values")
+            if row["estado"] == "READY" and row["codigo_defecto"] in {"1", "9"}
+        ]
+        assert {row["codigo_defecto"] for row in ready_values} == {"1"}
+        assert 4.0 in {row["media_percent"] for row in ready_values}
+        assert 4.4 not in {row["media_percent"] for row in ready_values}
         for score in scores:
-            assert score["formula_version"].startswith("shared-score-partial-v2:")
-            assert "MIA" in score["formula_version"]
             details = [
                 row
                 for row in published.rows("mia_score_details")
                 if row["id_resultado"] == score["id_resultado"]
             ]
             assert [row["codigo_defecto"] for row in details] == ["1"]
+            assert details[0]["rechazos"] == 40
+            assert details[0]["inspeccionadas"] == 1000
             assert details[0]["current_percent"] == 4.0
             assert details[0]["score"] == 0.0
-            mia = next(
-                row
-                for row in published.rows("quality_score_components")
-                if row["id_resultado"] == score["id_resultado"] and row["componente"] == "MIA"
-            )
-            assert mia["score"] == 0.0
-            reason = next(
-                row["reason_code"]
-                for row in published.rows("publication_scope_status")
-                if row["scope_id"] == score["id_resultado"]
-            )
-            assert "MIA_REFERENCE_PENDING:9" in reason
-            assert "MIA_REFERENCE_PENDING:1" not in reason
-        assert any(
-            row["corte"] == START + timedelta(hours=1) for row in published.rows("quality_scores")
-        )
         body = client.get("/api/live/scores").json()
         delivered = [
             row

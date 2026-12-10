@@ -78,7 +78,11 @@ def paired_mia(mia, rejections, window):
 
 
 def paired_defect_keys(mia, rejections, window):
-    """Defects whose own sample has an accepted denominator."""
+    """Defects with at least one rejection whose own sample has a denominator.
+
+    Another paired observation of the same defect does not admit a rejection
+    from a different line, branch or period.
+    """
     if mia["exposure"]["inspeccionadas"] <= 0:
         return set()
     fields = ("linea", "ramal", "periodo_inicio", "periodo_fin")

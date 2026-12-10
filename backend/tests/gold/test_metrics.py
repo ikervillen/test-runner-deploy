@@ -42,6 +42,35 @@ def test_maximum_is_before_sum_and_after_machine_filter():
     )
 
 
+def test_unpaired_branch_is_excluded_even_when_the_same_defect_has_another_pair():
+    paired = {
+        **inspection(1, 1000),
+        "rechazos": 20,
+        "espacio_defecto": "fenix_mia",
+        "codigo_defecto": "7",
+    }
+    loose = {**paired, "ramal": 2, "rechazos": 50}
+    value = mia_bases([paired, loose], [inspection(1, 1000)], window())
+    assert value["exposure"]["inspeccionadas"] == 1000
+    assert value["rates"] == [
+        {
+            "espacio_defecto": "fenix_mia",
+            "codigo_defecto": "7",
+            "rechazos": 20,
+            "inspeccionadas": 1000,
+            "percent": 2.0,
+        }
+    ]
+    both = mia_bases(
+        [paired, loose],
+        [inspection(1, 1000), inspection(1, 500, branch=2)],
+        window(),
+    )
+    assert both["rates"][0]["rechazos"] == 70
+    assert both["rates"][0]["inspeccionadas"] == 1500
+    assert both["rates"][0]["percent"] == 70 / 1500 * 100
+
+
 def test_defect_filter_never_filters_the_inspection_source():
     row = {
         **inspection(1, 96),
