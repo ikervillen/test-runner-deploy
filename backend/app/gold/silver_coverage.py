@@ -3,12 +3,16 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from .common import atomic_json, read_json
+from .common import IntegrityError, atomic_json, read_json
 from .evidence import OPERATIONS
 from .fragment_delta import EPOCH
 
 SLOT_FAMILIES = OPERATIONS - {"LISTA_AR"}
 COVERAGE_RULE = "ar-events-v1"
+OBSERVATION_FAMILIES = {
+    "MIA": ("LISTA_DEFECTOS", "LISTA_RECH"),
+    "ZC": ("CONT_ZC",),
+}
 
 
 def slot_receipts(snapshot, family):
@@ -33,6 +37,39 @@ def covers(row, window):
     known = set(row["confirmed_slots"])
     required = required_slots(window.start, window.cutoff, row["slot_seconds"])
     return bool(required) and all(slot in known for slot in required)
+
+
+def revised_components(
+    before, after, before_index, after_index, origin, window, seconds, *, warnings=None
+):
+    """Compare only accepted Parquet descriptors within the affected hourly window."""
+
+    def fingerprint(index, root, slot):
+        part = index.find(root, (origin, slot))
+        return part["hash"] if part else None
+
+    slots = required_slots(window.start, window.cutoff, seconds)
+
+    def changed(family):
+        if family not in before or family not in after or before[family] == after[family]:
+            return False
+        try:
+            baseline = [fingerprint(before_index, before[family], slot) for slot in slots]
+        except (OSError, ValueError, IntegrityError):
+            # Missing old evidence cannot prove a revision or invalidate current Silver.
+            if warnings is not None:
+                warnings[family] = warnings.get(family, 0) + 1
+            return False
+        return any(
+            old != fingerprint(after_index, after[family], slot)
+            for slot, old in zip(slots, baseline, strict=True)
+        )
+
+    return {
+        component
+        for component, families in OBSERVATION_FAMILIES.items()
+        if any(changed(family) for family in families)
+    }
 
 
 def confirmed_blanks(storage, snapshot, policy, *, receipts=None, after=None, through=None):
@@ -168,6 +205,21 @@ class SlotCoverage:
                             slot_number(row["FECHA"], seconds)
                         )
 
+    def observed(self, family, origin, slot):
+        return slot in self.slots[family, origin] or bool(
+            family in self.roots and self.index.find(self.roots[family], (origin, slot))
+        )
+
+    def observable_components(self, origin, window):
+        slots = required_slots(window.start, window.cutoff, self.seconds)
+        return {
+            component
+            for component, families in OBSERVATION_FAMILIES.items()
+            if any(
+                all(self.observed(family, origin, slot) for family in families) for slot in slots
+            )
+        }
+
     def prepare(self, start, cutoff, *, origin=None):
         slots = tuple(required_slots(start, cutoff, self.seconds))
         for (family, line), row in self.coverage.items():
@@ -179,11 +231,7 @@ class SlotCoverage:
                 if key in self.examined:
                     continue
                 self.examined.add(key)
-                if (
-                    slot in self.slots[family, line]
-                    or self.receipts.confirmed(family, line, slot)
-                    or (family in self.roots and self.index.find(self.roots[family], (line, slot)))
-                ):
+                if self.receipts.confirmed(family, line, slot) or self.observed(family, line, slot):
                     known.add(slot)
             row["confirmed_slots"] = sorted(known)
             row["slot_seconds"] = self.seconds

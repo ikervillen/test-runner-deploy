@@ -899,6 +899,65 @@ def test_gold_live_publishes_first_mia_reference_and_score_in_delta(tmp_path, na
         assert values(published, name) == values(reference, name)
 
 
+def test_live_publishes_zc_even_when_production_has_no_common_silver_cut(tmp_path, native):
+    from datetime import timedelta
+
+    from app.gold.common import read_json
+    from app.gold.mia_statistics import LIVE_SAMPLE
+    from app.gold.pipeline import run
+    from app.gold.publications import Snapshot
+
+    from .test_pipeline import CUTOFF, bundle
+
+    target = CUTOFF - timedelta(hours=1)
+    evidence = industrial_evidence(
+        tmp_path / "inputs", "live", recent=True, native=native, horizon=target, window_seconds=600
+    )
+    coverage = [
+        dict(row, estado="WAITING_INPUT", reason_code="PENDING_SILVER_DELIVERY")
+        for row in evidence.manifest["coverage"]
+    ]
+    evidence = save(
+        evidence.root,
+        dict(evidence.document, coverage=coverage),
+        {
+            ref["name"]: evidence.table(ref["name"], max_rows=100000)
+            for ref in evidence.manifest["tables"]
+        },
+        window_seconds=600,
+        reuse=evidence,
+    )
+    output = tmp_path / "published"
+    result = run(
+        evidence.root,
+        output,
+        confirmed_input=evidence,
+        bundle=bundle(),
+        config=read_json(Path(__file__).parents[3] / "config/customer_score.json"),
+        cutoff=target,
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    assert result["status"] == "PUBLISHED"
+    published = Snapshot.open(output)
+    scores = {
+        row["id_resultado"]
+        for row in published.rows("quality_scores")
+        if row["corte"] == target and row["estado_interpretacion"] == "partial"
+    }
+    assert scores
+    assert any(
+        row["id_resultado"] in scores and row["componente"] == "ZC"
+        for row in published.rows("quality_score_components")
+    )
+    assert all(
+        row["reference_rule_id"] != LIVE_SAMPLE for row in published.rows("mia_reference_sets")
+    )
+
+
 def test_historical_gold_publishes_model_and_segment_statistics(tmp_path, native):
     from app.gold.common import read_json
     from app.gold.mia_statistics import HISTORICAL
@@ -1309,7 +1368,7 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
     from types import SimpleNamespace
 
     from app.gold.common import read_json
-    from app.gold.live_hours import retry_closures
+    from app.gold.live_hours import recover_closures, retry_closures
     from app.gold.pipeline import run
     from app.gold.publications import Snapshot
     from app.gold.scoring import has_official_total
@@ -1357,14 +1416,23 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
     prior_ids = {r["id_resultado"] for r in prior}
     missing = "ZC" if gap_family == "CONT_ZC" else "MIA"
     assert prior_ids and all(not has_official_total(row["formula_version"]) for row in prior)
-    assert not any(
+    measured = any(
         r["id_resultado"] in prior_ids and r["componente"] == missing
         for r in before.rows("quality_score_components")
     )
+    # ZC already has a valid positive denominator. MIA has no earlier reference at this cut.
+    assert measured == (gap_family == "CONT_ZC")
     older = (closing - timedelta(hours=1), closing) if delay_hours else None
     if older:
         assert not retry_closures(before, coverage, later, 100000)
-    retry = retry_closures(before, coverage, later, 100000, older=older)
+    retry = recover_closures(
+        before,
+        coverage,
+        (closing - timedelta(hours=1), closing),
+        100000,
+        prepare=lambda *args, **kwargs: None,
+        dependency_changed=lambda *_: True,
+    )
     assert retry and all(item[3] == closing.isoformat() for item in retry)
     after = save(source.root, {**metadata, "retry_closures": retry}, tables, window_seconds=600)
     assert (
@@ -1662,8 +1730,20 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
         ],
         schema=good.schema,
     )
+    old_horizon = close + timedelta(hours=9, minutes=10)
+    historical_cursor = close - timedelta(hours=4)
+    outage = (close - timedelta(hours=1)).isoformat()
     previous = save(
-        source.root, doc, dict(tables, observation_assignments=stale), window_seconds=600
+        source.root,
+        dict(
+            doc,
+            coverage=[dict(row, live_until=old_horizon.isoformat()) for row in doc["coverage"]],
+            priority_recovery={"start": outage, "end": close.isoformat()},
+            older_retry_before=historical_cursor.isoformat(),
+            older_retry_scan=True,
+        ),
+        dict(tables, observation_assignments=stale),
+        window_seconds=600,
     )
     output = tmp_path / "published"
     options = dict(
@@ -1715,7 +1795,6 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     old_export = {k: v for k, v in doc.items() if k != "silver_refs"}
     old_export.update(source_vector=vector, sources=vector[:1], ar_attribution_rule="old-fixture")
     save(source.root, old_export, dict(tables, observation_assignments=stale), window_seconds=600)
-    old_horizon = close + timedelta(hours=9, minutes=10)
     plan = SimpleNamespace(
         live=SimpleNamespace(gold=tmp_path, exchange=stores.exchange),
         history=SimpleNamespace(gold=tmp_path / "disabled-history"),
@@ -1749,6 +1828,13 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
             family: silver.manifest["controls"][family]["hash"] for family in exports
         }
         assert any(item[-1] == close.isoformat() for item in automatic.document["retry_closures"])
+        recovery_stats = automatic.document["silver_read"]["hour_recovery"]
+        assert recovery_stats["priority"]["selected"] > 0
+        assert recovery_stats["historical"] == {
+            "cursor": historical_cursor.isoformat(),
+            "deferred": "PRIORITY_RECOVERY",
+        }
+        assert automatic.document["older_retry_before"] == historical_cursor.isoformat()
         assert automatic.document["older_retry_scan"]
         advanced = exporter.export(
             plan,
@@ -1757,14 +1843,15 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
             ar_categories=doc["ar_categories"],
             score_config_id=doc["score_config_id"],
         )
-        assert advanced.document["older_retry_before"] < automatic.document["older_retry_before"]
-        assert not any(
-            item[-1] == close.isoformat() for item in advanced.document["retry_closures"]
-        )
+        # A restart after saving inputs but before publishing must not consume the cursor.
+        assert advanced.document["older_retry_before"] == automatic.document["older_retry_before"]
+        assert advanced.document["priority_recovery"] == automatic.document["priority_recovery"]
+        assert any(item[-1] == close.isoformat() for item in advanced.document["retry_closures"])
 
     revised = {
         **doc,
         "ar_pin": "corrected",
+        "recovery_scan": True,
         "ar_attribution_rule": getattr(associations, "AR_ATTRIBUTION_RULE", "test"),
     }
     changes = ar_revisions(
@@ -1784,6 +1871,20 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     run(new.root, output, confirmed_input=new, cutoff=later, **options)
     after = Snapshot.open(output)
     assert after.rows("ar_intervals")
+    accepted_events = {row["id_observacion"] for row in after.rows("ar_intervals")}
+    source_reviews = {
+        row["scope_id"]
+        for row in before.rows("publication_scope_status")
+        if row["source"] == "LISTA_AR"
+        and row["reason_code"] == "SOURCE_REVIEW"
+        and row["evidence_reference"] in accepted_events
+    }
+    assert source_reviews
+    assert source_reviews <= {
+        row["scope_id"]
+        for row in after.rows("publication_scope_status")
+        if row["source"] == "LISTA_AR" and row["estado"] == "READY"
+    }
     assert any(row["tiempo_afectado_us"] > 0 for row in after.rows("ar_window_bases"))
     score = next(row for row in after.rows("quality_scores") if row["corte"] == close)
     components = after.rows("quality_score_components")

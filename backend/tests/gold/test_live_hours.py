@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.dataset as ds
 
-from app.gold.live_hours import retry_closures
+from app.gold.live_hours import priority_band, recover_closures, resolved_ar_reviews, retry_closures
 from app.gold.live_view import _project
 from app.gold.metrics import Window
 
@@ -120,6 +120,140 @@ def test_older_ar_waits_for_a_changed_dependency_and_retains_the_original_cut():
     assert retry_closures(
         snapshot, coverage, later, 100, ar_changed=lambda *_: True, **options
     ) == [["outgoing", START.isoformat(), END.isoformat(), original.isoformat()]]
+
+
+def test_last_outage_priority_has_no_seven_hour_ceiling_and_resumes_a_fixed_slice():
+    before_outage = datetime(2026, 12, 9, 8, 40)
+    resumed = datetime(2026, 12, 10, 15, 20)
+    end = resumed.replace(minute=0)
+    args = dict(first_hour=START, current_hour=end, cutoff=resumed, slot_seconds=600, changed=True)
+    state, bounds = priority_band(
+        {"start": START.isoformat(), "end": START.isoformat()},
+        previous_cut=before_outage,
+        **args,
+    )
+    assert state["start"] == "2026-12-09T08:00:00"
+    assert bounds == (end - timedelta(hours=4), end)
+    moment = "2026-12-10T11:00:00"
+    state.update(before=moment, after=["2026-12-10T08:00:00", "AV31A"], blocked=True)
+    next_state, next_bounds = priority_band(state, previous_cut=resumed, **args)
+    assert next_state["after"] == state["after"]
+    assert next_bounds == (end - timedelta(hours=8), end - timedelta(hours=4))
+    state["before"] = state["start"]
+    assert priority_band(state, previous_cut=resumed, **(args | {"changed": False}))[1] is None
+    reopened, retry_bounds = priority_band(state, previous_cut=resumed, **args)
+    assert retry_bounds == bounds and "after" not in reopened
+
+
+def test_upgrade_prioritizes_recent_holes_when_the_jump_was_already_acknowledged():
+    cutoff = datetime(2026, 12, 10, 15, 20)
+    end = cutoff.replace(minute=0)
+    state, bounds = priority_band(
+        None,
+        first_hour=START,
+        current_hour=end,
+        previous_cut=cutoff,
+        cutoff=cutoff,
+        slot_seconds=600,
+        changed=False,
+    )
+    assert state["start"] == "2026-12-08T15:00:00"
+    assert bounds == (end - timedelta(hours=4), end)
+
+
+def test_recovery_finds_missing_and_partial_canonical_hours_with_ar_still_blocked():
+    transition = START + timedelta(minutes=27, seconds=42)
+    outgoing = dict(
+        prod("outgoing", transition),
+        fecha_inicio_operativo_zc=START - timedelta(hours=1),
+        fecha_inicio_zf=START - timedelta(hours=1),
+    )
+    incoming = dict(
+        prod("incoming"),
+        fecha_inicio_operativo_zc=transition,
+        fecha_inicio_zf=transition,
+    )
+    start = END + timedelta(hours=1)
+    end = start + timedelta(hours=1)
+    partial = Window("incoming", "HOUR", END, start, start)
+    complete = Window("incoming", "HOUR", start, end, end)
+    provisional = Window("outgoing", "HOUR", START, END, START + timedelta(minutes=10))
+    snapshot = FixtureSnapshot(
+        {
+            "productions": [outgoing, incoming],
+            "publication_scope_status": [
+                dict(
+                    scope("incoming", END, "LISTA_RECH_BASE_MISSING;AR_SOURCE_COVERAGE_PENDING"),
+                    scope_id=partial.identity,
+                    period_start=END,
+                    period_end=start,
+                )
+            ],
+            "quality_scores": [
+                dict(id_resultado=w.identity, **w.key, formula_version=version)
+                for w, version in (
+                    (provisional, "shared"),
+                    (partial, "shared-score-partial-v2:ZC"),
+                    (complete, "shared"),
+                )
+            ],
+        }
+    )
+    coverage = [
+        dict(source=family, origin="AV31", estado="READY")
+        for family in ("LISTA_RECH", "LISTA_DEFECTOS", "CONT_ZC")
+    ]
+    coverage.append(dict(source="LISTA_AR", origin="AV31", estado="WAITING_INPUT"))
+    options = dict(prepare=lambda *args, **kwargs: None, dependency_changed=lambda _, c: c == "MIA")
+    expected = [
+        ["outgoing", START.isoformat(), END.isoformat(), transition.isoformat()],
+        ["incoming", END.isoformat(), start.isoformat(), start.isoformat()],
+    ]
+    telemetry = {}
+    assert (
+        recover_closures(snapshot, coverage, (START, end), 100, telemetry=telemetry, **options)
+        == expected
+    )
+    assert telemetry["eligible"] == 2
+    assert telemetry["discarded"] == {"ALREADY_CLOSED": 1}
+    assert telemetry["silver"] == {"LISTA_AR:WAITING_INPUT": 1}
+    assert (
+        recover_closures(
+            snapshot, coverage, (START, end), 100, after=[START.isoformat(), "outgoing"], **options
+        )
+        == expected[1:]
+    )
+    options["dependency_changed"] = lambda *_: False
+    assert recover_closures(snapshot, coverage, (START, end), 100, **options) == expected[:1]
+    assert not recover_closures(snapshot, coverage[-1:], (START, end), 100, **options)
+
+
+def test_only_exact_ar_reviews_with_acknowledged_event_facts_are_resolved():
+    scope_rows = [
+        dict(
+            evidence_reference=identity,
+            scope_id=f"scope-{identity}",
+            source="LISTA_AR",
+            origin="AV31",
+            estado="WAITING_DEPENDENCY",
+            reason_code="SOURCE_REVIEW",
+        )
+        for identity in ("accepted", "still_pending", "not_read")
+    ]
+    previous = FixtureSnapshot({"publication_scope_status": scope_rows})
+    coverage = dict(source="LISTA_AR", origin="AV31", estado="READY", ar_event_source=True)
+    snapshot = SimpleNamespace(manifest={"coverage": [coverage]})
+    facts = [
+        dict(id_observacion=identity, origen_fenix="AV31", id_produccion="p", fecha_on=START)
+        for identity in ("accepted", "still_pending")
+    ]
+    store = SimpleNamespace(iter_rows=lambda _: iter(facts))
+    pending = [dict(source="LISTA_AR", source_id="still_pending", estado="WAITING_DEPENDENCY")]
+    assert resolved_ar_reviews(previous, snapshot, store, pending, 100, END) == [
+        dict(scope_rows[0], estado="READY", reason_code=None, last_successful_discovery=END)
+    ]
+    coverage["estado"] = "WAITING_INPUT"
+    assert not resolved_ar_reviews(previous, snapshot, store, pending, 100, END)
 
 
 def test_previously_ready_close_is_revisited_only_with_new_ar_proof():
