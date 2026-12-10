@@ -146,21 +146,26 @@ def test_reader_of_generation_a_survives_publications_b_and_c(tmp_path):
 
 def test_corrupt_or_incomplete_pin_deletes_nothing(tmp_path):
     root = tmp_path / "inputs"
-    _publish_three(root)
+    _, _, current = _publish_three(root)
     orphan = root / "data" / "orphan.parquet"
     orphan.write_bytes(b"y" * 128)
-    manifest = root / f"{Evidence.open(root).publication_id}.json"
+    manifest = root / f"{current.publication_id}.json"
     original = manifest.read_bytes()
+    before = set(_files(root))
     manifest.write_text("{", encoding="utf-8")
     with pytest.raises(IntegrityError):
         release_unreferenced(root, apply=True)
-    assert orphan.exists()
+    assert set(_files(root)) == before
+
     manifest.write_bytes(original)
-    referenced = next(root.glob("data/*.parquet"))
+    # A glob can return the orphan or a superseded fragment before a pinned one.
+    fragment = next(current.parts(current.document["tables"][0]))
+    referenced = root / fragment["uri"]
+    assert referenced != orphan and referenced in before
     referenced.unlink()
     with pytest.raises(IntegrityError):
         release_unreferenced(root, apply=True)
-    assert orphan.exists()
+    assert set(_files(root)) == before - {referenced}
 
 
 def test_hardlink_reports_logical_bytes_without_physical_recovery(tmp_path):
