@@ -1,7 +1,7 @@
 """A bounded retry plan over the visible Gold publication."""
 
-from collections import defaultdict
-from datetime import timedelta
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta
 from functools import cache
 from types import SimpleNamespace
 
@@ -38,14 +38,42 @@ MIA_DEPENDENCIES = {
 ZC_DEPENDENCIES = {"ZC_THEORETICAL_BASE_MISSING", "ZC_TRANSITION_SAMPLE_UNRESOLVED"}
 
 
+def priority_band(state, *, first_hour, current_hour, previous_cut, cutoff, slot_seconds, changed):
+    """Resume the last outage independently of the cursor that walks back to T0."""
+    state = dict(state or {})
+    if previous_cut is not None and cutoff - previous_cut > timedelta(seconds=slot_seconds):
+        outage_start = max(first_hour, hour_holding(previous_cut)[0])
+        if outage_start < current_hour:
+            state = {"start": outage_start.isoformat(), "end": current_hour.isoformat()}
+    if not state:
+        # On upgrade, the jump may already have been acknowledged by the old worker.
+        state = {
+            "start": max(first_hour, current_hour - timedelta(hours=48)).isoformat(),
+            "end": current_hour.isoformat(),
+        }
+    start = datetime.fromisoformat(state["start"])
+    upper = datetime.fromisoformat(state.get("before", state["end"]))
+    if upper <= start and state.get("blocked") and changed:
+        upper = datetime.fromisoformat(state["end"])
+        state.pop("after", None)
+        state.pop("blocked", None)
+    if upper <= start:
+        return state, None
+    return state, (max(start, upper - timedelta(hours=4)), upper)
+
+
 def recover_closures(
-    previous, coverage, bounds, budget, *, prepare, dependency_changed, after=None
+    previous, coverage, bounds, budget, *, prepare, dependency_changed, after=None, telemetry=None
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
     from .scoring import has_official_total
 
     left, right = bounds
+    discarded: Counter[str] = Counter()
+    silver: Counter[str] = Counter()
+    if telemetry is not None:
+        telemetry.update(examined=0, eligible=0, discarded=discarded, silver=silver)
     if left >= right:
         return []
     field = ds.field
@@ -61,6 +89,8 @@ def recover_closures(
         max_rows=budget,
     )
     if not productions:
+        if telemetry is not None:
+            discarded["NO_PRODUCTION_IN_SLICE"] = (right - left) // timedelta(hours=1)
         return []
     floor = [("period_start", ">=", left), ("period_start", "<", right)]
     scopes = {
@@ -95,10 +125,17 @@ def recover_closures(
     for offset in range((right - left) // timedelta(hours=1)):
         start = left + timedelta(hours=offset)
         end = start + timedelta(hours=1)
-        owners, _ = canonical_hour(productions, start, end)
+        owners, ambiguous = canonical_hour(productions, start, end)
+        if telemetry is not None:
+            if ambiguous:
+                discarded["AMBIGUOUS_PRODUCTION"] += len(ambiguous)
+            elif not owners:
+                discarded["NO_CANONICAL_OWNER"] += 1
         for identity, production in sorted(owners.items()):
             if after is not None and (start.isoformat(), identity) <= tuple(after):
                 continue
+            if telemetry is not None:
+                telemetry["examined"] += 1
             chunk = _clip(production, start, end, end)
             if chunk is None:
                 continue
@@ -109,6 +146,8 @@ def recover_closures(
             }
             result = results.get(window.identity)
             if result == (chunk.cutoff, True) and reasons == {""}:
+                if telemetry is not None:
+                    discarded["ALREADY_CLOSED"] += 1
                 continue
             targets = {"MIA", "AR", "ZC"}
             if scope is not None and scope["period_end"] == chunk.cutoff and reasons != {""}:
@@ -123,16 +162,33 @@ def recover_closures(
                     targets.add("ZC")
                 if "SOURCE_COVERAGE_PENDING" in reasons or window.identity not in results:
                     targets.update(("MIA", "AR", "ZC"))
+                if not targets:
+                    if telemetry is not None:
+                        discarded["NO_RETRYABLE_DEPENDENCY"] += 1
+                    continue
                 targets = {c for c in targets if dependency_changed(scope, c)}
             if not targets:
+                if telemetry is not None:
+                    discarded["DEPENDENCY_UNCHANGED"] += 1
                 continue
             prepare(start, chunk.cutoff, origin=production["origen_fenix"])
-            blocked = _component_coverage(ready, production, window, [])
+            uncovered = {} if telemetry is not None else None
+            blocked = _component_coverage(ready, production, window, [], uncovered=uncovered)
+            if telemetry is not None:
+                silver.update(
+                    f"{family}:{reason}"
+                    for component in targets
+                    for family, reason in uncovered.get(component, {}).items()
+                )
             if not targets.difference(blocked):
+                if telemetry is not None:
+                    discarded.update({blocked[c] for c in targets})
                 continue
             candidates.append(
                 [identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()]
             )
+    if telemetry is not None:
+        telemetry["eligible"] = len(candidates)
     return candidates
 
 

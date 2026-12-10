@@ -269,6 +269,13 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 )
                 and not previous.document.get("more_hourly_revisions")
                 and not previous.document.get("older_retry_scan")
+                and not previous.document.get("priority_retry_scan")
+                and (
+                    active is not None
+                    or live_epoch() is None
+                    or "priority_recovery" in previous.document
+                    or not (storage.gold / "published" / "current.json").exists()
+                )
             )
         ):
             release_stale_inputs(storage)
@@ -574,6 +581,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     }
     window = None
     scopes = None
+    recovery_stats: dict = {}
     if lane == "live":
         doc["ar_semantic_pin"] = semantic_ar_pin
         doc["ar_unit_rule"] = AR_UNIT_RULE
@@ -673,7 +681,12 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 doc["ar_blocked_origins"] = ar_blocked
                 doc["ar_pin"] = ar_pin(doc, silver_refs)
             if (published / "current.json").exists():
-                from .live_hours import ar_revisions, recover_closures, retry_closures
+                from .live_hours import (
+                    ar_revisions,
+                    priority_band,
+                    recover_closures,
+                    retry_closures,
+                )
                 from .publications import Snapshot
 
                 visible = Snapshot.open(published, require_gold_contract=True, scoped=True)
@@ -682,7 +695,6 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 if (
                     epoch is not None
                     and previous is not None
-                    and previous.document.get("recovery_scan")
                     and visible.manifest["input_publication_id"] != previous.publication_id
                 ):
                     # The prior input may have been saved just before a crash.
@@ -839,18 +851,101 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     invalidate=invalidations,
                     prepare=observed.prepare,
                 )
-                doc["retry_closures"] = retries[:12]
+                priority = []
+                first_hour = None
+                if epoch is not None:
+                    first_hour = epoch.replace(minute=0, second=0, microsecond=0)
+                    acknowledged = recovery.document if recovery else {}
+                    state, bounds = priority_band(
+                        acknowledged.get("priority_recovery"),
+                        first_hour=first_hour,
+                        current_hour=window[0],
+                        previous_cut=_source_horizon(acknowledged.get("coverage", [])),
+                        cutoff=horizon,
+                        slot_seconds=policy.window_seconds,
+                        changed=acknowledged.get("source_vector") != vector,
+                    )
+                    diagnostic = recovery_stats["priority"] = {
+                        "start": state["start"],
+                        "end": state["end"],
+                        "cursor": state.get("before", state["end"]),
+                        "after": state.get("after"),
+                        "selected": 0,
+                    }
+                    if bounds is not None:
+                        diagnostic["slice"] = [instant.isoformat() for instant in bounds]
+                        candidates = recover_closures(
+                            visible,
+                            coverage,
+                            bounds,
+                            policy.read_max_rows,
+                            prepare=observed.prepare,
+                            dependency_changed=dependency_changed,
+                            after=state.get("after"),
+                            telemetry=diagnostic,
+                        )
+                        priority = candidates[:2]
+                        diagnostic["selected"] = len(priority)
+                        diagnostic["deferred"] = len(candidates) - len(priority)
+                        blocked = diagnostic["discarded"]
+                        state["blocked"] = bool(
+                            state.get("blocked")
+                            or diagnostic["silver"]
+                            or blocked["DEPENDENCY_UNCHANGED"]
+                            or blocked["AMBIGUOUS_PRODUCTION"]
+                        )
+                        if diagnostic["deferred"]:
+                            state["before"] = bounds[1].isoformat()
+                            state["after"] = [priority[-1][1], priority[-1][0]]
+                        else:
+                            state["before"] = bounds[0].isoformat()
+                            state.pop("after", None)
+                        doc["priority_retry_scan"] = state["before"] > state["start"]
+                    else:
+                        # Keep the ordinary recent reconciliation once the outage is caught up.
+                        different_pin = acknowledged.get("source_vector") != vector
+                        recent_after = (
+                            acknowledged.get("recent_retry_after")
+                            if not different_pin
+                            and acknowledged.get("recent_retry_cutoff") == horizon.isoformat()
+                            else None
+                        )
+                        if different_pin or recent_after is not None:
+                            recent = recovery_stats["recent"] = {}
+                            candidates = recover_closures(
+                                visible,
+                                coverage,
+                                (max(first_hour, window[0] - timedelta(hours=7)), window[0]),
+                                policy.read_max_rows,
+                                prepare=observed.prepare,
+                                dependency_changed=dependency_changed,
+                                after=recent_after,
+                                telemetry=recent,
+                            )
+                            priority = candidates[:2]
+                            recent["selected"] = len(priority)
+                            recent["deferred"] = len(candidates) - len(priority)
+                            if recent["deferred"]:
+                                doc["recent_retry_after"] = [priority[-1][1], priority[-1][0]]
+                                doc["recent_retry_cutoff"] = horizon.isoformat()
+                                doc["priority_retry_scan"] = True
+                    diagnostic["next_cursor"] = state.get("before", state["end"])
+                    doc["priority_recovery"] = state
+                    doc["recovery_scan"] = True
+                deferred_retries = [r for r in retries if r not in priority]
+                retry_limit = 12 - len(priority)
+                doc["retry_closures"] = [*priority, *deferred_retries[:retry_limit]]
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
                     waiting
                     or (changed is None and previous and previous.document.get("ar_review_waiting"))
                 )
                 # Exclude revised but deferred hours from current-slot calculation as well.
-                if len(retries) > 12 or len(invalidations) > 12:
+                if len(deferred_retries) > retry_limit or len(invalidations) > 12:
                     doc["more_hourly_revisions"] = True
                     from .metrics import Window
 
-                    for identity, start, end, target in retries[12:]:
+                    for identity, start, end, target in deferred_retries[retry_limit:]:
                         doc["closed_hours"].append(
                             Window(
                                 identity,
@@ -860,45 +955,23 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                                 datetime.fromisoformat(target),
                             ).identity
                         )
-                if epoch is not None:
-                    doc["recovery_scan"] = True
+                if first_hour is not None:
                     fence = window[0] - timedelta(hours=7)
-                    first_hour = epoch.replace(minute=0, second=0, microsecond=0)
-                    recent_after = (
-                        recovery.document.get("recent_retry_after")
-                        if recovery
-                        and recovery.document.get("source_vector") == vector
-                        and recovery.document.get("recent_retry_cutoff") == horizon.isoformat()
-                        else None
-                    )
-                    recent = recover_closures(
-                        visible,
-                        coverage,
-                        (max(first_hour, fence), window[0]),
-                        policy.read_max_rows,
-                        prepare=observed.prepare,
-                        dependency_changed=dependency_changed,
-                        after=recent_after,
-                    )
-                    scheduled = {tuple(r) for r in doc["retry_closures"]}
-                    recent = [r for r in recent if tuple(r) not in scheduled]
-                    recent_limit = min(2, 12 - len(scheduled))
-                    recent_batch = recent[:recent_limit]
-                    doc["retry_closures"].extend(recent_batch)
-                    if recent_batch:
-                        last = recent_batch[-1]
-                        recent_after = [last[1], last[0]]
-                    if recent_after is not None:
-                        doc["recent_retry_cutoff"] = horizon.isoformat()
-                        doc["recent_retry_after"] = recent_after
-                    if len(recent) > recent_limit and recent_limit:
-                        doc["more_hourly_revisions"] = True
                     cursor = recovery.document.get("older_retry_before") if recovery else None
                     upper = min(fence, datetime.fromisoformat(cursor)) if cursor else fence
                     if upper <= first_hour:
                         upper = fence
                     lower = max(first_hour, upper - timedelta(hours=4))
-                    if lower < upper:
+                    historical = recovery_stats["historical"] = {"cursor": cursor}
+                    if priority or doc.get("priority_retry_scan"):
+                        historical["deferred"] = "PRIORITY_RECOVERY"
+                        if cursor:
+                            doc["older_retry_before"] = cursor
+                            if recovery.document.get("older_retry_after"):
+                                doc["older_retry_after"] = recovery.document["older_retry_after"]
+                        doc["older_retry_scan"] = lower < upper
+                    elif lower < upper:
+                        historical["slice"] = [lower.isoformat(), upper.isoformat()]
                         older_changed = (
                             ar_revisions(
                                 storage.gold,
@@ -939,6 +1012,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             prepare=observed.prepare,
                             dependency_changed=dependency_changed,
                             after=after,
+                            telemetry=historical,
                         )
                         selected = sorted(
                             {
@@ -951,6 +1025,13 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         doc["ar_invalidations"].extend(old_invalidations[:2])
                         more_old = len(selected) > 2 or len(old_invalidations) > 2
                         doc["older_retry_before"] = (upper if more_old else lower).isoformat()
+                        historical.update(
+                            eligible=len(selected),
+                            selected=min(2, len(selected)),
+                            deferred=max(0, len(selected) - 2),
+                            ar_invalidations=min(2, len(old_invalidations)),
+                            next_cursor=doc["older_retry_before"],
+                        )
                         if len(selected) > 2:
                             doc["older_retry_after"] = list(selected[1][0])
                         doc["older_retry_scan"] = more_old or lower > first_hour
@@ -1005,6 +1086,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         doc["silver_refs"] = silver_refs
         doc["fragment_lineage"] = policy.window_seconds
         doc["silver_read"] = {
+            "hour_recovery": recovery_stats,
             "incremental": bool(incremental_families),
             "fragment_incremental_families": sorted(incremental),
             "lineage_bootstrap": bool(migrating),

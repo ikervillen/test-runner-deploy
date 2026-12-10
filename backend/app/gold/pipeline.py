@@ -64,7 +64,7 @@ def _unique(name, rows):
     return [r for _, r in sorted(result.items(), key=lambda kv: repr(kv[0]))]
 
 
-def _coverage_ready(snapshot, p, window, pending, required=None):
+def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=None):
     from .common import live_epoch
     from .silver_coverage import covers
 
@@ -83,7 +83,16 @@ def _coverage_ready(snapshot, p, window, pending, required=None):
         and r.get("id_produccion") in {None, p["id_produccion"]}
     ]
     if not required.issubset({r["source"] for r in scopes if r["estado"] == "READY"}):
+        if diagnostics is not None:
+            for family in required - {r["source"] for r in scopes if r["estado"] == "READY"}:
+                diagnostic = next((r for r in scopes if r["source"] == family), None)
+                diagnostics[family] = (
+                    diagnostic.get("reason_code") or diagnostic["estado"]
+                    if diagnostic is not None
+                    else "NO_PINNED_SCOPE"
+                )
         return False
+    missing = False
     for family in required:
         matching = [r for r in scopes if r["source"] == family and r["estado"] == "READY"]
         if family == "LISTA_AR" and any(r.get("ar_event_source") for r in matching):
@@ -96,13 +105,19 @@ def _coverage_ready(snapshot, p, window, pending, required=None):
                 )
                 for r in matching
             ):
-                return False
+                if diagnostics is None:
+                    return False
+                diagnostics[family] = "AR_REVIEW_INTERVAL"
+                missing = True
             continue
         if not any(
             covers(r, coverage_window)
             if "confirmed_slots" in r
             else (
-                (r.get("covered_from") is None or context.stamp(r["covered_from"]) <= window.start)
+                (
+                    r.get("covered_from") is None
+                    or context.stamp(r["covered_from"]) <= coverage_window.start
+                )
                 and (
                     r.get("covered_until") is None
                     or window.cutoff <= context.stamp(r["covered_until"])
@@ -110,7 +125,16 @@ def _coverage_ready(snapshot, p, window, pending, required=None):
             )
             for r in matching
         ):
-            return False
+            if diagnostics is None:
+                return False
+            diagnostics[family] = (
+                "UNCONFIRMED_SLOTS"
+                if any("confirmed_slots" in row for row in matching)
+                else "OUTSIDE_ACCREDITED_RANGE"
+            )
+            missing = True
+    if missing:
+        return False
     for r in [*scopes, *pending]:
         if r.get("source") not in required:
             continue
@@ -125,11 +149,13 @@ def _coverage_ready(snapshot, p, window, pending, required=None):
             continue
         if right and datetime.fromisoformat(str(right)) <= window.start:
             continue
+        if diagnostics is not None:
+            diagnostics[r["source"]] = r.get("reason_code") or r["estado"]
         return False
     return True
 
 
-def _component_coverage(snapshot, production, window, pending):
+def _component_coverage(snapshot, production, window, pending, *, uncovered=None):
     """Use each family's accredited zone, preserving unknown boundary states."""
     result = {}
     for component, families, zone, absent_code, coverage_code in (
@@ -149,8 +175,13 @@ def _component_coverage(snapshot, production, window, pending):
             start = max(start, began or start)
             cutoff = min(cutoff, finished or cutoff)
         effective = Window(window.production_id, window.kind, start, window.end, cutoff)
-        if not _coverage_ready(snapshot, production, effective, pending, families):
+        diagnostics: dict[str, str] | None = {} if uncovered is not None else None
+        if not _coverage_ready(
+            snapshot, production, effective, pending, families, diagnostics=diagnostics
+        ):
             result[component] = coverage_code
+            if uncovered is not None:
+                uncovered[component] = diagnostics
     return result
 
 

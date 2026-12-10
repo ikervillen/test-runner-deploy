@@ -1669,8 +1669,20 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
         ],
         schema=good.schema,
     )
+    old_horizon = close + timedelta(hours=9, minutes=10)
+    historical_cursor = close - timedelta(hours=4)
+    outage = (close - timedelta(hours=1)).isoformat()
     previous = save(
-        source.root, doc, dict(tables, observation_assignments=stale), window_seconds=600
+        source.root,
+        dict(
+            doc,
+            coverage=[dict(row, live_until=old_horizon.isoformat()) for row in doc["coverage"]],
+            priority_recovery={"start": outage, "end": close.isoformat()},
+            older_retry_before=historical_cursor.isoformat(),
+            older_retry_scan=True,
+        ),
+        dict(tables, observation_assignments=stale),
+        window_seconds=600,
     )
     output = tmp_path / "published"
     options = dict(
@@ -1722,7 +1734,6 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     old_export = {k: v for k, v in doc.items() if k != "silver_refs"}
     old_export.update(source_vector=vector, sources=vector[:1], ar_attribution_rule="old-fixture")
     save(source.root, old_export, dict(tables, observation_assignments=stale), window_seconds=600)
-    old_horizon = close + timedelta(hours=9, minutes=10)
     plan = SimpleNamespace(
         live=SimpleNamespace(gold=tmp_path, exchange=stores.exchange),
         history=SimpleNamespace(gold=tmp_path / "disabled-history"),
@@ -1756,6 +1767,13 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
             family: silver.manifest["controls"][family]["hash"] for family in exports
         }
         assert any(item[-1] == close.isoformat() for item in automatic.document["retry_closures"])
+        recovery_stats = automatic.document["silver_read"]["hour_recovery"]
+        assert recovery_stats["priority"]["selected"] > 0
+        assert recovery_stats["historical"] == {
+            "cursor": historical_cursor.isoformat(),
+            "deferred": "PRIORITY_RECOVERY",
+        }
+        assert automatic.document["older_retry_before"] == historical_cursor.isoformat()
         assert automatic.document["older_retry_scan"]
         advanced = exporter.export(
             plan,
@@ -1766,6 +1784,7 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
         )
         # A restart after saving inputs but before publishing must not consume the cursor.
         assert advanced.document["older_retry_before"] == automatic.document["older_retry_before"]
+        assert advanced.document["priority_recovery"] == automatic.document["priority_recovery"]
         assert any(item[-1] == close.isoformat() for item in advanced.document["retry_closures"])
 
     revised = {

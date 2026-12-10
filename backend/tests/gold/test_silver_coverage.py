@@ -177,6 +177,35 @@ def test_event_source_accepts_silence_but_rejects_actual_intake_and_review_gaps(
     assert not _coverage_ready(evidence, prod, hour, [], {family})
 
 
+def test_legacy_range_and_exact_slots_share_the_effective_t0_start(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.gold.pipeline import _coverage_ready
+
+    t0 = START + 2 * STEP
+    end = START + 6 * STEP
+    monkeypatch.setenv("FENIX_LIVE_T0", t0.isoformat())
+    row = dict(
+        source=FAMILY,
+        origin="AV32",
+        estado="READY",
+        covered_from=t0.isoformat(),
+        covered_until=end.isoformat(),
+    )
+    evidence = SimpleNamespace(manifest={"coverage": [row]})
+    prod = dict(origen_fenix="AV32", id_produccion="p")
+    window = Window("p", "HOUR", START, end, end)
+    assert _coverage_ready(evidence, prod, window, [], {FAMILY})
+    row.update(
+        slot_seconds=600, confirmed_slots=[slot_number(START + i * STEP, 600) for i in range(3, 7)]
+    )
+    assert _coverage_ready(evidence, prod, window, [], {FAMILY})
+    row["confirmed_slots"].pop(1)
+    diagnostics = {}
+    assert not _coverage_ready(evidence, prod, window, [], {FAMILY}, diagnostics=diagnostics)
+    assert diagnostics == {FAMILY: "UNCONFIRMED_SLOTS"}
+
+
 def test_event_intake_health_uses_discovery_age_and_silver_pin_not_csv_age(tmp_path):
     from datetime import UTC
     from types import SimpleNamespace
