@@ -621,22 +621,26 @@ def _project(
             cutoff = min(right, finished) if finished else right
             if began is None or began >= right or cutoff <= left:
                 continue
-            chosen = _latest_cut(scores, identity, left, right, cutoff)
-            shown = chosen["corte"] if chosen is not None else right
+            key = Window(identity, "HOUR", left, right, cutoff).identity
+            # A withdrawn score leaves lookup. A slot that was not invalidated stays visible.
+            chosen = _latest_cut(lookup.values(), identity, left, right, cutoff)
             projected = presented_result(
                 chosen,
-                states.get(chosen["id_resultado"], {}) if chosen is not None else {},
+                states.get(chosen["id_resultado"] if chosen is not None else key, {}),
                 production,
                 floor=floor,
                 left=left,
-                right=shown,
+                right=chosen["corte"] if chosen is not None else right,
                 manifest=q.snapshot.manifest,
                 archive=archive_start is not None,
             )
-            if analysis and projected.result_id:
-                if projected.result_id in withdrawn_ids:
+            if analysis:
+                invalidated = (chosen is None and key in withdrawn_ids) or (
+                    projected.result_id in withdrawn_ids
+                )
+                if invalidated:
                     projected.state = "withdrawn"
-                else:
+                elif projected.result_id:
                     projected.configuration_version = chosen["config_id"]
             results.append(projected)
             if certificates is not None and projected.result_id:
