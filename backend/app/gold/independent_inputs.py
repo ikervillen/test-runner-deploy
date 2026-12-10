@@ -753,6 +753,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     for family, (ref, _, _) in incremental.items()
                     if family in SLOT_FAMILIES and "parts_root" in ref
                 }
+                revision_warnings: dict[str, int] = {}
 
                 def observed_changes(scope, production, hour):
                     identity = scope.get("evidence_reference")
@@ -767,6 +768,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         production["origen_fenix"],
                         hour,
                         policy.window_seconds,
+                        warnings=revision_warnings,
                     )
 
                 def ar_observed(hour):
@@ -1086,6 +1088,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         doc["older_retry_scan"] = more_old or lower > first_hour
                         if more_old:
                             doc["more_hourly_revisions"] = True
+                    if revision_warnings:
+                        recovery_stats["unavailable_revision_evidence"] = revision_warnings
                 if doc["retry_closures"]:
                     recalculated = {
                         Window(

@@ -3,7 +3,7 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 
-from .common import atomic_json, read_json
+from .common import IntegrityError, atomic_json, read_json
 from .evidence import OPERATIONS
 from .fragment_delta import EPOCH
 
@@ -39,7 +39,9 @@ def covers(row, window):
     return bool(required) and all(slot in known for slot in required)
 
 
-def revised_components(before, after, before_index, after_index, origin, window, seconds):
+def revised_components(
+    before, after, before_index, after_index, origin, window, seconds, *, warnings=None
+):
     """Compare only accepted Parquet descriptors within the affected hourly window."""
 
     def fingerprint(index, root, slot):
@@ -47,20 +49,26 @@ def revised_components(before, after, before_index, after_index, origin, window,
         return part["hash"] if part else None
 
     slots = required_slots(window.start, window.cutoff, seconds)
+
+    def changed(family):
+        if family not in before or family not in after or before[family] == after[family]:
+            return False
+        try:
+            baseline = [fingerprint(before_index, before[family], slot) for slot in slots]
+        except (OSError, ValueError, IntegrityError):
+            # Missing old evidence cannot prove a revision or invalidate current Silver.
+            if warnings is not None:
+                warnings[family] = warnings.get(family, 0) + 1
+            return False
+        return any(
+            old != fingerprint(after_index, after[family], slot)
+            for slot, old in zip(slots, baseline, strict=True)
+        )
+
     return {
         component
         for component, families in OBSERVATION_FAMILIES.items()
-        if any(
-            family in before
-            and family in after
-            and before[family] != after[family]
-            and any(
-                fingerprint(before_index, before[family], slot)
-                != fingerprint(after_index, after[family], slot)
-                for slot in slots
-            )
-            for family in families
-        )
+        if any(changed(family) for family in families)
     }
 
 

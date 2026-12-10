@@ -1141,8 +1141,12 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
             telemetry["mia_reference_index"] = {"mode": "fallback", "error": str(exc)}
     # Until bootstrap catches the confirmed pin, retain the previous read path
     # and precisely the same arithmetic used by the index during replay.
-    sets = _reference_rows(previous, "mia_reference_sets", budget)
-    values = _reference_rows(previous, "mia_reference_values", budget)
+    try:
+        sets = _reference_rows(previous, "mia_reference_sets", budget)
+        values = _reference_rows(previous, "mia_reference_values", budget)
+    except (IntegrityError, OSError, DeltaError, pa.ArrowException) as exc:
+        telemetry["mia_reference_index"] = {"mode": "unavailable", "error": str(exc)}
+        return {"sets": [], "values": [], "members": []}, {}
     telemetry.setdefault("mia_reference_index", {"mode": "fallback"})["fallback_rows"] = len(
         sets
     ) + len(values)

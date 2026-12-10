@@ -48,6 +48,18 @@ def test_window_fingerprint_ignores_other_hours_and_origins(tmp_path):
     assert revised_components({family: first}, {family: None}, index, index, "AV32", hour, 600) == {
         "ZC"
     }
+    warnings = {}
+    assert not revised_components(
+        {family: first},
+        {family: corrected},
+        FragmentIndex(tmp_path / "archived"),
+        index,
+        "AV32",
+        hour,
+        600,
+        warnings=warnings,
+    )
+    assert warnings == {family: 1}
 
 
 def test_lagging_lista_rech_does_not_set_the_live_cut_for_cont_zc():

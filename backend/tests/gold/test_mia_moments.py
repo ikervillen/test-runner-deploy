@@ -60,6 +60,27 @@ def test_provisional_observation_can_use_prior_statistics_without_creating_a_sam
     assert effective["B"]["values"][0]["estado"] == "WAITING_INPUT"
 
 
+def test_unavailable_historical_mia_does_not_abort_the_live_score_job():
+    from types import SimpleNamespace
+
+    from app.gold.common import IntegrityError
+    from app.gold.pipeline import _live_mia_references
+
+    def unavailable(*_args, **_kwargs):
+        raise IntegrityError("Historical reference is unavailable")
+
+    previous = SimpleNamespace(
+        manifest={"tables": [{"name": "mia_reference_sets"}]}, rows=unavailable
+    )
+    request = [(CUT, {"A": {DEFECT: 5.0}}, {}, {}, False, True)]
+    telemetry = {}
+    assert _live_mia_references(previous, request, {}, "catalog", 100, None, telemetry) == (
+        {"sets": [], "values": [], "members": []},
+        {},
+    )
+    assert telemetry["mia_reference_index"]["mode"] == "unavailable"
+
+
 def _source(root, name, rows, operation, *, merge=False, row_group_size=None):
     path = root / "tables" / name
     data = pa.Table.from_pylist(rows, schema=SCHEMAS[name])
