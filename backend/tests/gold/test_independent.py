@@ -1309,7 +1309,7 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
     from types import SimpleNamespace
 
     from app.gold.common import read_json
-    from app.gold.live_hours import retry_closures
+    from app.gold.live_hours import recover_closures, retry_closures
     from app.gold.pipeline import run
     from app.gold.publications import Snapshot
     from app.gold.scoring import has_official_total
@@ -1364,7 +1364,14 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
     older = (closing - timedelta(hours=1), closing) if delay_hours else None
     if older:
         assert not retry_closures(before, coverage, later, 100000)
-    retry = retry_closures(before, coverage, later, 100000, older=older)
+    retry = recover_closures(
+        before,
+        coverage,
+        (closing - timedelta(hours=1), closing),
+        100000,
+        prepare=lambda *args, **kwargs: None,
+        dependency_changed=lambda *_: True,
+    )
     assert retry and all(item[3] == closing.isoformat() for item in retry)
     after = save(source.root, {**metadata, "retry_closures": retry}, tables, window_seconds=600)
     assert (
@@ -1757,14 +1764,14 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
             ar_categories=doc["ar_categories"],
             score_config_id=doc["score_config_id"],
         )
-        assert advanced.document["older_retry_before"] < automatic.document["older_retry_before"]
-        assert not any(
-            item[-1] == close.isoformat() for item in advanced.document["retry_closures"]
-        )
+        # A restart after saving inputs but before publishing must not consume the cursor.
+        assert advanced.document["older_retry_before"] == automatic.document["older_retry_before"]
+        assert any(item[-1] == close.isoformat() for item in advanced.document["retry_closures"])
 
     revised = {
         **doc,
         "ar_pin": "corrected",
+        "recovery_scan": True,
         "ar_attribution_rule": getattr(associations, "AR_ATTRIBUTION_RULE", "test"),
     }
     changes = ar_revisions(
@@ -1784,6 +1791,20 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     run(new.root, output, confirmed_input=new, cutoff=later, **options)
     after = Snapshot.open(output)
     assert after.rows("ar_intervals")
+    accepted_events = {row["id_observacion"] for row in after.rows("ar_intervals")}
+    source_reviews = {
+        row["scope_id"]
+        for row in before.rows("publication_scope_status")
+        if row["source"] == "LISTA_AR"
+        and row["reason_code"] == "SOURCE_REVIEW"
+        and row["evidence_reference"] in accepted_events
+    }
+    assert source_reviews
+    assert source_reviews <= {
+        row["scope_id"]
+        for row in after.rows("publication_scope_status")
+        if row["source"] == "LISTA_AR" and row["estado"] == "READY"
+    }
     assert any(row["tiempo_afectado_us"] > 0 for row in after.rows("ar_window_bases"))
     score = next(row for row in after.rows("quality_scores") if row["corte"] == close)
     components = after.rows("quality_score_components")
