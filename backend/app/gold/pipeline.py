@@ -50,7 +50,7 @@ from .metrics import Window, ar_bases, live_windows, mia_bases, production_windo
 from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
 from .schemas import KEYS, SCHEMAS, check_row
-from .scoring import ScoreResult, calculate, paired_mia, validate_config
+from .scoring import ScoreResult, calculate, paired_defect_keys, validate_config
 from .spill import FactStore
 
 
@@ -817,7 +817,7 @@ def _score_production(
                     provisional_mia=bool(
                         component_coverage
                         and component_coverage.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING"
-                        and paired_mia(m, mia_facts[1], w)
+                        and paired_defect_keys(m, mia_facts[1], w)
                     ),
                 )
         for name, seconds in clock.stages.items():
@@ -1169,18 +1169,20 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
             if not accredited and not (rejections and inspections):
                 continue
             basis = mia_bases(rejections, inspections, window)
-            if not accredited:
-                if paired_mia(basis, rejections, window):
-                    requested[model].update(
-                        (row["espacio_defecto"], row["codigo_defecto"]) for row in basis["rates"]
-                    )
+            keys = paired_defect_keys(basis, rejections, window)
+            if not accredited and not keys:
                 continue
             inspected = basis["exposure"]["inspeccionadas"]
             if inspected <= 0:
                 continue
+            # Coverage is metadata. A paired numerator and denominator stay in the population.
             denominators[model] += inspected
             for row in basis["rates"]:
-                counts[model][row["espacio_defecto"], row["codigo_defecto"]] += row["rechazos"]
+                key = (row["espacio_defecto"], row["codigo_defecto"])
+                if accredited or key in keys:
+                    counts[model][key] += row["rechazos"]
+            if not accredited:
+                requested[model].update(keys)
     return (
         {
             model: {key: 100 * rejected / inspected for key, rejected in counts[model].items()}

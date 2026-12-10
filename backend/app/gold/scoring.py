@@ -19,6 +19,7 @@ from app.domain.score_math import (
 
 from .common import IntegrityError
 from .metrics import Window
+from .mia_statistics import ready_reference
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,26 @@ def paired_mia(mia, rejections, window):
         and row["rechazos"] > 0
         and window.includes_sample(row)
     )
+
+
+def paired_defect_keys(mia, rejections, window):
+    """Defects whose own sample has an accepted denominator."""
+    if mia["exposure"]["inspeccionadas"] <= 0:
+        return set()
+    fields = ("linea", "ramal", "periodo_inicio", "periodo_fin")
+    paired = {
+        tuple(row[k] for k in fields)
+        for row in mia["inspection_bases"]
+        if row["inspeccionadas"] > 0
+    }
+    return {
+        (row["espacio_defecto"], row["codigo_defecto"])
+        for row in rejections
+        if row["id_produccion"] == window.production_id
+        and row["rechazos"] > 0
+        and window.includes_sample(row)
+        and tuple(row[k] for k in fields) in paired
+    }
 
 
 def without_ar(score, components):
@@ -148,17 +169,28 @@ def calculate(
         mia_pending.append("LISTA_RECH_BASE_MISSING")
     if not independent and not mia_coverage_ready:
         mia_pending.append("MIA_SOURCE_COVERAGE_PENDING")
-    for rate in mia["rates"] if "MIA_NOT_APPLICABLE" not in mia_pending else ():
-        stat = stats.get((rate["espacio_defecto"], rate["codigo_defecto"]))
-        if stat is None or stat["estado"] != "READY":
-            mia_pending.append(f"MIA_REFERENCE_PENDING:{rate['codigo_defecto']}")
+    mia_blocked = (
+        "MIA_NOT_APPLICABLE" in mia_pending
+        or "LISTA_RECH_BASE_MISSING" in mia_pending
+        or "MIA" in blockers
+        or "MIA_SOURCE_COVERAGE_PENDING" in mia_pending
+    )
+    known = []
+    if not mia_blocked:
+        for rate in mia["rates"]:
+            stat = ready_reference(stats, rate["espacio_defecto"], rate["codigo_defecto"])
+            if stat is None or rate["percent"] is None:
+                mia_pending.append(f"MIA_REFERENCE_PENDING:{rate['codigo_defecto']}")
+            else:
+                known.append((rate, stat))
     pending = ar_pending + dar_pending + zc_pending + list(ar_components.values())
     if not coverage_ready:
         pending.append("SOURCE_COVERAGE_PENDING")
     reasons = tuple(sorted(set(pending + mia_pending + warnings)))
     if not independent and (pending or (mia_pending and not live_mia)):
         return ScoreResult({}, reasons)
-    evaluate_mia = not mia_pending
+    # A missing reference omits that defect. It does not discard defects that already have one.
+    evaluate_mia = not mia_blocked and (bool(known) or not mia["rates"])
     score_config = _ScoreConfig(int(config["version"]), config)
     identity = window.identity
     tables: dict[str, list[dict]] = {
@@ -186,8 +218,7 @@ def calculate(
         )
 
     mia_weight = float(config["weights"]["mia_defect"])
-    for rate in mia["rates"] if evaluate_mia else ():
-        stat = stats[(rate["espacio_defecto"], rate["codigo_defecto"])]
+    for rate, stat in known if evaluate_mia else ():
         mean, sigma = stat["media_percent"], stat["sigma_percent"]
         z = (rate["percent"] - mean) / sigma if sigma > 0 else None
         value = (

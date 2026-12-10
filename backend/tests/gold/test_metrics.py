@@ -491,3 +491,67 @@ def test_live_mia_without_denominator_publishes_other_evaluated_components():
     assert score["evaluated_weight"] == sum(row["peso"] for row in components)
     assert len(components) == 7 and all(row["componente"] != "MIA" for row in components)
     validate(result.tables)
+
+
+def test_one_missing_mia_reference_keeps_the_calculable_defect():
+    from app.gold.contracts import validate
+
+    config = json.loads(
+        (Path(__file__).resolve().parents[3] / "config/customer_score.json").read_text()
+    )
+    base = inspection(1, 1000)
+    known = {**base, "rechazos": 20, "espacio_defecto": "fenix_mia", "codigo_defecto": "7"}
+    unknown = {**known, "codigo_defecto": "9", "rechazos": 50}
+    reference = {
+        "sets": [{"reference_id": "reference"}],
+        "values": [
+            {
+                "espacio_defecto": "fenix_mia",
+                "codigo_defecto": "1:7",
+                "estado": "READY",
+                "media_percent": 1.0,
+                "sigma_percent": 1.0,
+                "muestras": 4,
+            },
+            {
+                "espacio_defecto": "fenix_mia",
+                "codigo_defecto": "9",
+                "estado": "WAITING_INPUT",
+                "media_percent": None,
+                "sigma_percent": None,
+                "muestras": 0,
+            },
+        ],
+    }
+    result = calculate(
+        window(),
+        mia=mia_bases([known, unknown], [base], window()),
+        ar=ar_bases([], capacity(), window()),
+        zc=[{"rueda": 90, "teoricos": 100, "muestras": 1, "id_base_zc": "wheel"}],
+        reference=reference,
+        config=config,
+        config_id="c",
+        profile_confirmed=True,
+        coverage_ready=True,
+        calculation_time=END,
+        component_coverage={},
+    )
+    details = result.tables["mia_score_details"]
+    mia = next(
+        row for row in result.tables["quality_score_components"] if row["componente"] == "MIA"
+    )
+    assert [row["codigo_defecto"] for row in details] == ["7"]
+    assert details[0]["current_percent"] == 2.0
+    assert details[0]["historical_mean_percent"] == 1.0
+    assert details[0]["z_score"] == 1.0
+    assert details[0]["score"] == 0.8
+    assert details[0]["contribucion"] == 0.8
+    assert mia["score"] == 0.8
+    assert mia["contribucion"] == 0.8
+    assert "MIA_REFERENCE_PENDING:9" in result.pending
+    assert "MIA_REFERENCE_PENDING:7" not in result.pending
+    assert result.tables["quality_scores"][0]["formula_version"].startswith(
+        "shared-score-partial-v2:"
+    )
+    assert "MIA" in result.tables["quality_scores"][0]["formula_version"]
+    validate(result.tables)

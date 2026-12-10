@@ -228,6 +228,49 @@ def test_recovery_finds_missing_and_partial_canonical_hours_with_ar_still_blocke
     assert not recover_closures(snapshot, coverage[-1:], (START, end), 100, **options)
 
 
+def test_mia_reference_pending_closures_retry_from_the_industrial_start():
+    window = Window("mia", "HOUR", START, END, END)
+    snapshot = FixtureSnapshot(
+        {
+            "productions": [
+                dict(
+                    prod("mia"),
+                    fecha_inicio_operativo_zc=START - timedelta(hours=1),
+                    fecha_inicio_zf=START - timedelta(hours=1),
+                )
+            ],
+            "publication_scope_status": [
+                scope("mia", END, "MIA_REFERENCE_PENDING:9;MIA_SOURCE_COVERAGE_PENDING")
+            ],
+            "quality_scores": [
+                dict(
+                    id_resultado=window.identity,
+                    **window.key,
+                    formula_version="shared-score-partial-v2:AR,ZC",
+                )
+            ],
+        }
+    )
+    coverage = [
+        dict(source=family, origin="AV31", estado="READY")
+        for family in ("LISTA_RECH", "LISTA_DEFECTOS", "CONT_ZC", "LISTA_AR")
+    ]
+
+    def changed(scope_row, component):
+        return component == "MIA" and "MIA_REFERENCE_PENDING" in (
+            scope_row.get("reason_code") or ""
+        )
+
+    assert recover_closures(
+        snapshot,
+        coverage,
+        (START, END),
+        100,
+        prepare=lambda *args, **kwargs: None,
+        dependency_changed=changed,
+    ) == [["mia", START.isoformat(), END.isoformat(), END.isoformat()]]
+
+
 def test_only_exact_ar_reviews_with_acknowledged_event_facts_are_resolved():
     scope_rows = [
         dict(

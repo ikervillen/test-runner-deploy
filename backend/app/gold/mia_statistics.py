@@ -77,6 +77,35 @@ def _key(row):
     return row["espacio_defecto"], row["codigo_defecto"]
 
 
+def reference_aliases(space, code):
+    """The cold-zone catalog key and the observation code name the same defect."""
+    text = str(code)
+    keys = [(space, text)]
+    if ":" in text:
+        zone, plain = text.split(":", 1)
+        if zone == "1" and plain:
+            keys.append((space, plain))
+    elif text:
+        keys.append((space, f"1:{text}"))
+    return keys
+
+
+def ready_reference(stats, space, code):
+    for key in reference_aliases(space, code):
+        stat = stats.get(key)
+        if stat is not None and stat.get("estado") == "READY":
+            return stat
+    return None
+
+
+def _historical_match(historical, level, group, key):
+    for space, code in reference_aliases(*key):
+        selected = historical.get((level, group, space, code))
+        if selected is not None:
+            return selected
+    return None
+
+
 def _segment(model, segments):
     row = segments.get(model, {})
     if row.get("estado_correspondencia") == "CONFIRMED":
@@ -202,9 +231,9 @@ def live_statistics(
         fallback = []
         keys = sorted(current.keys() | requested.get(model, set()))
         for key in keys:
-            selected = historical.get(("MODEL", model, *key))
+            selected = _historical_match(historical, "MODEL", model, key)
             if selected is None and segment:
-                selected = historical.get(("SEGMENT", segment, *key))
+                selected = _historical_match(historical, "SEGMENT", segment, key)
             if selected is None:
                 fallback.append(key)
             values.append(selected)

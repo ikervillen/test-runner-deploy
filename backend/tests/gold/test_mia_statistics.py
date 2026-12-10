@@ -78,6 +78,47 @@ def test_historical_model_then_segment_then_live_per_defect():
     assert (b_main["muestras"], b_main["media_percent"]) == (3, 4)
 
 
+def test_cold_zone_key_reuses_the_previous_code_without_inventing_a_population():
+    alias = {
+        "espacio_defecto": "fenix_mia",
+        "codigo_defecto": "1:1",
+        "estado": "READY",
+        "media_percent": 1.5,
+        "sigma_percent": 0.5,
+        "muestras": 4,
+        "reference_id": "historical",
+    }
+    exact = {**alias, "codigo_defecto": "1", "media_percent": 2.0}
+    _, effective = cycle(
+        {"A": {DEFECT: 9.0}}, 0, settings={("MODEL", "A", "fenix_mia", "1:1"): alias}
+    )
+    assert len(effective["A"]["values"]) == 1
+    assert effective["A"]["values"][0]["codigo_defecto"] == "1:1"
+    assert effective["A"]["values"][0]["media_percent"] == 1.5
+    _, preferred = cycle(
+        {"A": {DEFECT: 9.0}},
+        0,
+        settings={
+            ("MODEL", "A", "fenix_mia", "1"): exact,
+            ("MODEL", "A", "fenix_mia", "1:1"): alias,
+        },
+    )
+    assert preferred["A"]["values"][0]["codigo_defecto"] == "1"
+    assert preferred["A"]["values"][0]["media_percent"] == 2.0
+    _, missing = live_statistics(
+        {},
+        CUT,
+        previous_sets=[],
+        previous_values=[],
+        historical={},
+        segments=SEGMENTS,
+        catalog="catalog",
+        requested={"A": {("fenix_mia", "9")}},
+    )
+    assert missing["A"]["values"][0]["estado"] == "WAITING_INPUT"
+    assert missing["A"]["values"][0]["media_percent"] is None
+
+
 def test_hourly_revision_uses_only_statistical_samples_known_at_its_cut():
     first, _ = cycle({"A": {DEFECT: 1.0}}, 0)
     exact, _ = cycle({"A": {DEFECT: 3.0}}, 10, previous=first)

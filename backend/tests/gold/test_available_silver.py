@@ -149,7 +149,7 @@ def _stamp(value):
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
-def _seven_positions(evidence, source):
+def _seven_positions(evidence, source, extra_defects=()):
     """One accredited position per machine. Each origin keeps a single production."""
     from ingesta_delta_lake.pipeline_rows import portable
 
@@ -250,6 +250,20 @@ def _seven_positions(evidence, source):
                 ):
                     continue
                 rows[family].append({**row, "origen_fenix": origin})
+    for code, minute in extra_defects:
+        additions = []
+        for row in rows["LISTA_DEFECTOS"]:
+            if row.get("COD_DEF") != 1 or _stamp(row.get("FECHA")) != _stamp(sample):
+                continue
+            additions.append(
+                {
+                    **row,
+                    "COD_DEF": code,
+                    "FECHA": start + timedelta(minutes=minute),
+                    "RECH": 4,
+                }
+            )
+        rows["LISTA_DEFECTOS"].extend(additions)
     stored = {
         name: pa.Table.from_pylist(rows[name], schema=table.schema)
         for name, table in tables.items()
@@ -422,3 +436,138 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     )
     assert repeated["status"] == "UNCHANGED"
     assert Snapshot.open(output).publication_id == published.publication_id
+
+
+def test_pending_coverage_publishes_referenced_mia_on_seven_positions(tmp_path, monkeypatch):
+    from app.gold.common import read_json
+
+    native = pytest.importorskip("ingesta_delta_lake")
+    source_start = START + timedelta(hours=6)
+    slots = [source_start + timedelta(minutes=10 * step) for step in (2, 3, 4)]
+    evidence = industrial_evidence(
+        tmp_path / "inputs",
+        "live",
+        recent=True,
+        native=native,
+        horizon=slots[-1],
+        window_seconds=600,
+    )
+    tables, planted = _seven_positions(evidence, "production-3", extra_defects=((9, 15),))
+    coverage_rows = [
+        *evidence.manifest["coverage"],
+        *(
+            dict(row, origin=origin)
+            for origin in planted["origins"]
+            for row in evidence.manifest["coverage"]
+            if row["origin"] == "AV23"
+        ),
+    ]
+    config = read_json(Path(__file__).parents[3] / "config/customer_score.json")
+    output = tmp_path / "published"
+
+    class Clock(datetime):
+        stamp = datetime(2026, 11, 1, 13, 30, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.stamp
+
+    monkeypatch.setattr("app.gold.live_view.datetime", Clock)
+    settings = Settings(
+        data_root=tmp_path / "no-legacy-files",
+        data_backend="gold",
+        gold_root=output,
+        customer_score_config_path=tmp_path / "nonexistent.json",
+    )
+    client = TestClient(create_app(settings))
+    for slot in slots:
+        coverage = []
+        for row in coverage_rows:
+            item = dict(
+                row,
+                live_until=(slot - timedelta(hours=27)).isoformat(),
+                covered_until=slot.isoformat(),
+            )
+            if row["source"] in {"LISTA_RECH", "LISTA_DEFECTOS"}:
+                item["estado"] = "WAITING_INPUT"
+                item["reason_code"] = "MIA_SOURCE_COVERAGE_PENDING"
+            coverage.append(item)
+        current = save(
+            evidence.root,
+            dict(
+                evidence.document,
+                coverage=coverage,
+                registry=planted["registry"],
+                lines=planted["lines"],
+                bundle={
+                    **evidence.document["bundle"],
+                    "catalog_composition": planted["composition"],
+                },
+                retry_closures=[
+                    [
+                        "production-0",
+                        START.isoformat(),
+                        (START + timedelta(hours=1)).isoformat(),
+                        (START + timedelta(hours=1)).isoformat(),
+                    ]
+                ],
+            ),
+            tables,
+            window_seconds=600,
+            reuse=evidence,
+        )
+        result = run(
+            current.root,
+            output,
+            confirmed_input=current,
+            bundle=bundle(),
+            config=config,
+            cutoff=slot,
+            environment="test",
+            plant="AV",
+            lane="live",
+            current_slot_seconds=600,
+            mia_reference_mode="live",
+        )
+        assert result["status"] == "PUBLISHED"
+        published = Snapshot.open(output, require_gold_contract=True)
+        scores = [row for row in published.rows("quality_scores") if row["corte"] == slot]
+        assert len(scores) == 7
+        for score in scores:
+            assert score["formula_version"].startswith("shared-score-partial-v2:")
+            assert "MIA" in score["formula_version"]
+            details = [
+                row
+                for row in published.rows("mia_score_details")
+                if row["id_resultado"] == score["id_resultado"]
+            ]
+            assert [row["codigo_defecto"] for row in details] == ["1"]
+            assert details[0]["current_percent"] == 4.0
+            assert details[0]["score"] == 0.0
+            mia = next(
+                row
+                for row in published.rows("quality_score_components")
+                if row["id_resultado"] == score["id_resultado"] and row["componente"] == "MIA"
+            )
+            assert mia["score"] == 0.0
+            reason = next(
+                row["reason_code"]
+                for row in published.rows("publication_scope_status")
+                if row["scope_id"] == score["id_resultado"]
+            )
+            assert "MIA_REFERENCE_PENDING:9" in reason
+            assert "MIA_REFERENCE_PENDING:1" not in reason
+        assert any(
+            row["corte"] == START + timedelta(hours=1) for row in published.rows("quality_scores")
+        )
+        body = client.get("/api/live/scores").json()
+        delivered = [
+            row
+            for hour in body["hours"]
+            for row in hour["results"]
+            if row["cutoff"] == slot.isoformat()
+        ]
+        assert len(delivered) == 7
+        for row in delivered:
+            assert row["contributions"]["MIA"] == 0.0
+            assert row["component_states"]["MIA"] == "READY"
