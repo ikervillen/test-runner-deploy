@@ -486,13 +486,12 @@ class Intake:
             "audited": 0,
         }
         cursors = json.loads(self.setting("live_capture_cursors") or "{}")
-        ar_pending = {
-            str(item.path): item.origin
-            for tier in ("current", "unseen")
-            for item in tiers[tier]
-            if item.family == "LISTA_AR"
+        current_ar = {
+            str(item.path): item.origin for item in tiers["current"] if item.family == "LISTA_AR"
         }
-        ar_failed = json.loads(self.setting("live_ar_failed_captures") or "{}")
+        ar_pending = dict(current_ar)
+        stored_failures = json.loads(self.setting("live_ar_failed_captures") or "{}")
+        ar_failed = {path: origin for path, origin in stored_failures.items() if path in current_ar}
         last, attempts = None, 0
         for tier, items in tiers.items():
             cursor = cursors.setdefault(tier, {})
@@ -516,7 +515,7 @@ class Intake:
                     if accepted:
                         ar_pending.pop(path, None)
                         ar_failed.pop(path, None)
-                    else:
+                    elif tier == "current":
                         ar_failed[path] = item.origin
                 if audit:
                     counts["audited"] += 1

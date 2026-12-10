@@ -17,7 +17,7 @@ import portalocker
 
 from .ar_storage import ar_document_pin, ar_reference_controls, ar_silver_pin
 from .catalog_storage import historical_mp9
-from .common import IntegrityError, canonical, digest, now
+from .common import LIVE_SLOT_FAMILIES, CaptureError, IntegrityError, canonical, digest, now
 from .config import load_config
 from .contracts import CONTRACTS
 from .live_epoch import BOOTSTRAP, epoch
@@ -31,7 +31,7 @@ from .pipeline_retirement_queue import RetirementQueue
 from .pipeline_view import ArchiveSnapshot
 from .reviews import pending_families
 from .runtime import atomic_json
-from .sources import SILVER_EXPORTS, export_kind
+from .sources import SILVER_EXPORTS, export_kind, parse_name
 from .workers import PHASES, run_phase
 
 # Reserve one overdue source batch after three ordinary dispatches.
@@ -318,17 +318,29 @@ class PipelineWorker:
             bronze_failed = True
             self.event({"event": "BRONZE_PUBLICATION_FAILED", "error": str(exc)})
         if self.lane == "live":
+            self.live_window = window
             blocked = set(captured.get("ar_capture_pending", ()))
+            folders = dict(self.source.sources)
             for failure in failures:
                 origin = failure["origin"]
                 path = Path(failure["path"])
+                if path == folders[origin]:
+                    blocked.add(origin)
+                    continue
+                if export_kind(path.name) != "LISTA_AR" or window is None:
+                    continue
+                try:
+                    stamp_name = parse_name(path.name, "LISTA_AR")
+                except CaptureError:
+                    continue
                 if (
-                    path == dict(self.source.sources)[origin]
-                    or export_kind(path.name) == "LISTA_AR"
+                    stamp_name
+                    and "T" in stamp_name
+                    and window.contains(datetime.fromisoformat(stamp_name))
                 ):
                     blocked.add(origin)
             if bronze_failed:
-                blocked.update(dict(self.source.sources))
+                blocked.update(folders)
             self.ar_discovery = (stamp.isoformat(), blocked)
             self.publish_ar_intake(intake)
         intake.lots.publish(self.storage)
@@ -339,12 +351,21 @@ class PipelineWorker:
         if self.lane != "live" or self.ar_discovery is None:
             return
         stamp, blocked = self.ar_discovery
-        pending = intake.db.execute(
-            "SELECT DISTINCT origin FROM inputs AS i WHERE family='LISTA_AR' AND "
-            "state IN ('CAPTURED','WAITING_REVIEW','WAITING_RETRY','LOT_WAIT','TRANSFERRED') "
-            "AND NOT EXISTS (SELECT 1 FROM inputs AS newer WHERE "
-            "newer.source_path=i.source_path AND newer.family=i.family AND newer.rowid>i.rowid)"
-        )
+        window = getattr(self, "live_window", None)
+        pending = set()
+        if window is not None:
+            pending.update(
+                row[0]
+                for row in intake.db.execute(
+                    "SELECT DISTINCT origin FROM inputs AS i WHERE family='LISTA_AR' AND "
+                    "state IN ('CAPTURED','WAITING_REVIEW','WAITING_RETRY','LOT_WAIT',"
+                    "'TRANSFERRED') AND producer_time>=? AND producer_time<? "
+                    "AND NOT EXISTS (SELECT 1 FROM inputs AS newer WHERE "
+                    "newer.source_path=i.source_path AND newer.family=i.family "
+                    "AND newer.rowid>i.rowid)",
+                    (window.start.isoformat(), window.end.isoformat()),
+                )
+            )
         pin, semantic_pin, invalid_references = self.ar_result
         atomic_json(
             self.storage.exchange / "ar-intake.json",
@@ -353,9 +374,7 @@ class PipelineWorker:
                 "pin": pin,
                 "semantic_pin": semantic_pin,
                 "discovered_at": stamp,
-                "blocked_origins": sorted(
-                    blocked | invalid_references | {row[0] for row in pending}
-                ),
+                "blocked_origins": sorted(blocked | invalid_references | pending),
             },
         )
 
@@ -368,7 +387,7 @@ class PipelineWorker:
         selected_window = (
             intake.lots.pending_window(ids, self.policy) if self.lane == "live" else None
         )
-        if not backlog and family == "CONT_ZC" and self.lane == "live" and window:
+        if not backlog and self.lane == "live" and window and family in LIVE_SLOT_FAMILIES:
             current_ids = intake.pending(
                 family, self.policy.live_batch_files, window=window, include_untimed=False
             )

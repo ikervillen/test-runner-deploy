@@ -1,3 +1,4 @@
+import json
 from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -5,7 +6,7 @@ from datetime import UTC, datetime
 import pytest
 
 from ingesta_delta_lake import pipeline_intake
-from ingesta_delta_lake.common import IntegrityError
+from ingesta_delta_lake.common import IntegrityError, canonical
 from ingesta_delta_lake.pipeline_intake import Intake, discover_lanes
 from ingesta_delta_lake.pipeline_policy import PipelinePolicy
 from ingesta_delta_lake.service import run
@@ -202,6 +203,70 @@ def test_idle_audit_detects_content_change_with_unchanged_size_and_mtime(config,
         result = intake.capture_live(config, policy, lanes["live"], window=window)
         assert result["captured"] == 1 and result["audited"] == 1
         assert len(list(config.bronze_root.rglob("*.csv"))) == 2
+
+
+def test_historical_ar_files_do_not_keep_the_five_lines_pending(config, policy, tmp_path):
+    origins = ("AV21", "AV22", "AV23", "AV31", "AV32")
+    sources = tuple((origin, config.input_root / origin) for origin in origins)
+    cfg = replace(config, sources=sources)
+    for _, folder in sources:
+        folder.mkdir(exist_ok=True)
+        (folder / "18112026_100000_LISTA_AR.csv").write_text("1\n", encoding="utf-8")
+    lanes, _, errors = discover_lanes(cfg.sources, policy)
+    assert not errors
+    window = policy.source_window(datetime.fromisoformat("2026-11-18T11:10:00"))
+    with closing(Intake(tmp_path / "ar-live.sqlite", lane="live", identity="live")) as intake:
+        intake.set("live_ar_failed_captures", canonical({"/old/AV21.csv": "AV21"}))
+        result = intake.capture_live(
+            cfg, replace(policy, live_batch_files=1), lanes["live"], window=window
+        )
+        assert result["current_unseen"] == 0 and result["failed"] == 0
+        assert result["ar_capture_pending"] == []
+        assert json.loads(intake.setting("live_ar_failed_captures")) == {}
+
+
+def test_unfinished_current_ar_blocks_only_that_line(config, policy, tmp_path):
+    origins = ("AV21", "AV22")
+    sources = tuple((origin, config.input_root / origin) for origin in origins)
+    cfg = replace(config, sources=sources)
+    for _, folder in sources:
+        folder.mkdir(exist_ok=True)
+        (folder / "18112026_100000_LISTA_AR.csv").write_text("old\n", encoding="utf-8")
+        (folder / "18112026_111000_LISTA_AR.csv").write_text("now\n", encoding="utf-8")
+    lanes, window, errors = discover_lanes(cfg.sources, policy)
+    assert not errors and window.start.isoformat() == "2026-11-18T11:10:00"
+    with closing(Intake(tmp_path / "ar-current.sqlite", lane="live", identity="live")) as intake:
+        result = intake.capture_live(
+            cfg,
+            replace(policy, live_batch_files=1),
+            lanes["live"] + lanes["history"],
+            window=window,
+        )
+        assert result["current_unseen"] == 2 and result["captured"] == 1 and result["failed"] == 0
+        assert len(result["ar_capture_pending"]) == 1
+        assert result["ar_capture_pending"][0] in origins
+
+
+def test_current_ar_failure_blocks_its_line_only_while_the_slot_is_current(
+    config, policy, tmp_path, monkeypatch
+):
+    folder = config.sources[0][1]
+    origin = config.sources[0][0]
+    (folder / "18112026_111000_LISTA_AR.csv").write_text("now\n", encoding="utf-8")
+
+    def fail(*_args, **_kwargs):
+        raise pipeline_intake.CaptureError("unreadable")
+
+    monkeypatch.setattr(pipeline_intake, "capture", fail)
+    lanes, window, errors = discover_lanes(config.sources, policy)
+    assert not errors
+    with closing(Intake(tmp_path / "ar-failed.sqlite", lane="live", identity="live")) as intake:
+        result = intake.capture_live(config, policy, lanes["live"], window=window)
+        assert result["failed"] == 1 and result["ar_capture_pending"] == [origin]
+        later = policy.source_window(datetime.fromisoformat("2026-11-18T12:00:00"))
+        result = intake.capture_live(config, policy, lanes["live"], window=later)
+        assert result["current_unseen"] == 0 and result["ar_capture_pending"] == []
+        assert json.loads(intake.setting("live_ar_failed_captures")) == {}
 
 
 def test_ar_partial_lot_advances_only_certified_deliveries_and_retries_once(policy, tmp_path):
