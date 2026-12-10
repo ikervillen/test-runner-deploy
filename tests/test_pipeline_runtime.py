@@ -11,7 +11,7 @@ from deltalake import DeltaTable
 
 from ingesta_delta_lake.common import IntegrityError
 from ingesta_delta_lake.contracts import CONTRACTS
-from ingesta_delta_lake.pipeline_intake import Intake
+from ingesta_delta_lake.pipeline_intake import Intake, discover_lanes
 from ingesta_delta_lake.pipeline_policy import STORES, IndependentPipelines
 from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
@@ -346,3 +346,32 @@ def test_live_cont_zc_dispatch_groups_every_ready_origin_in_the_current_cut(
             >= timings["newest_capture_to_dispatch_seconds"]
             >= 0
         )
+
+
+def test_live_lista_rech_follows_the_current_slot_ahead_of_its_backlog(config, pipeline_config):
+    folder = config.sources[0][1]
+    (folder / "23112026_163000_LISTA_RECH.csv").write_text("old\n", encoding="utf-8")
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        earlier, first_window, errors = discover_lanes(config.sources, worker.policy)
+        assert not errors
+        intake.capture_live(config, worker.policy, earlier["live"], window=first_window)
+        (folder / "23112026_173000_LISTA_RECH.csv").write_text("now\n", encoding="utf-8")
+        lanes, window, errors = discover_lanes(config.sources, worker.policy)
+        assert not errors and window.start.isoformat() == "2026-11-23T17:30:00"
+        intake.capture_live(config, worker.policy, lanes["live"] + lanes["history"], window=window)
+        selected = worker.selected_config(intake, "LISTA_RECH", window)
+        assert selected.processing_window == ("2026-11-23T17:30:00", "2026-11-23T17:40:00")
+        times = {
+            row[0]
+            for row in intake.db.execute(
+                "SELECT producer_time FROM inputs WHERE input_id IN ({})".format(
+                    ",".join("?" * len(selected.intake_ids))
+                ),
+                selected.intake_ids,
+            )
+        }
+        assert times == {"2026-11-23T17:30:00"}
