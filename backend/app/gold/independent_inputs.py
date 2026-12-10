@@ -495,9 +495,6 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
             if family == "LISTA_AR" and lane == "live":
                 row["ar_event_source"] = True
                 row["ar_review_intervals"] = ar_review_intervals(cases[family], origin)
-                if origin in ar_blocked:
-                    row["estado"] = "WAITING_INPUT"
-                    row["reason_code"] = "AR_INGESTION_PENDING"
             instants = (
                 ()
                 if lane == "live"
@@ -525,6 +522,14 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     family, {}
                 ).get("control_id"):
                     _apply_live(row, family, origin, control["meta"].get("live_until"))
+            if (
+                family == "LISTA_AR"
+                and lane == "live"
+                and origin in ar_blocked
+                and not (row.get("covered_until") or row.get("live_until"))
+            ):
+                row["estado"] = "WAITING_INPUT"
+                row["reason_code"] = "AR_INGESTION_PENDING"
             coverage.append(portable(row))
     assoc = [
         confirmed_control(s, "ASIGNACION_PRODUCCION_RAMAL")
@@ -1249,13 +1254,19 @@ def cutoff(evidence):
 
 
 def _source_horizon(coverage):
-    # This schedules the cut. Each component still proves its own coverage.
-    instants = (
-        row.get("live_until") or row.get("covered_until")
-        for row in coverage
-        if row.get("source") in OPERATIONS
-    )
-    return max((datetime.fromisoformat(value) for value in instants if value), default=None)
+    """Newest stored data. A stale live cursor does not hide a later covered cursor."""
+    instants = []
+    for row in coverage:
+        if row.get("source") not in OPERATIONS:
+            continue
+        stamps = [
+            datetime.fromisoformat(row[name])
+            for name in ("live_until", "covered_until")
+            if row.get(name)
+        ]
+        if stamps:
+            instants.append(max(stamps))
+    return max(instants, default=None)
 
 
 def published_evidence(root, publication_id=None):

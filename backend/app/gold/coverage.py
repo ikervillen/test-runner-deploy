@@ -42,9 +42,9 @@ def accredited(
 ) -> Accreditation:
     """Latest moment every family covers for the origin.
 
-    `covered_until` is the history cursor. A family without it is open.
-    `live_until` is the newest ten-minute slot. For the three operational
-    families, a missing live slot means the line is not ready.
+    `covered_until` is the stored Silver data. `live_until` is the slot cursor.
+    A stale slot cursor does not hide newer stored data. A family with neither
+    cursor is not ready.
     """
     bounds: dict[str, datetime | None] = {}
     missing = []
@@ -59,7 +59,18 @@ def accredited(
         if not ready:
             missing.append(family)
             continue
-        untils = [stamp(r[until_field]) for r in ready if r.get(until_field) is not None]
+        if until_field == "live_until":
+            untils = []
+            for row in ready:
+                stamps = [
+                    stamp(row[name])
+                    for name in ("live_until", "covered_until")
+                    if row.get(name) is not None
+                ]
+                if stamps:
+                    untils.append(max(stamps))
+        else:
+            untils = [stamp(r[until_field]) for r in ready if r.get(until_field) is not None]
         live_required = until_field == "live_until" and family in LIVE_SLOT_FAMILIES
         if live_required and len(untils) != len(ready):
             missing.append(family)

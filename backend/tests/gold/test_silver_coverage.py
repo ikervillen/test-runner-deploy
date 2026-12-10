@@ -62,6 +62,29 @@ def test_window_fingerprint_ignores_other_hours_and_origins(tmp_path):
     assert warnings == {family: 1}
 
 
+def test_a_stale_live_cursor_does_not_hide_newer_silver_data():
+    from app.gold.independent_inputs import _source_horizon
+
+    stored = START + timedelta(hours=27)
+    assert (
+        _source_horizon(
+            [
+                {
+                    "source": "LISTA_RECH",
+                    "live_until": START.isoformat(),
+                    "covered_until": stored.isoformat(),
+                },
+                {
+                    "source": "CONT_ZC",
+                    "live_until": START.isoformat(),
+                    "covered_until": stored.isoformat(),
+                },
+            ]
+        )
+        == stored
+    )
+
+
 def test_lagging_lista_rech_does_not_set_the_live_cut_for_cont_zc():
     from app.gold.independent_inputs import _source_horizon
 
