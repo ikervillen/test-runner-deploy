@@ -42,6 +42,24 @@ def stats(result, model="A"):
     return row["muestras"], row["media_percent"], row["sigma_percent"]
 
 
+def test_provisional_observation_can_use_prior_statistics_without_creating_a_sample():
+    earlier, _ = calculate({"A": {DEFECT: 5.0}}, CUT - timedelta(minutes=10))
+    future, _ = calculate({"A": {DEFECT: 99.0}}, CUT + timedelta(minutes=10))
+    stored, effective = live_statistics(
+        {},
+        CUT,
+        previous_sets=earlier["sets"] + future["sets"],
+        previous_values=earlier["values"] + future["values"],
+        historical={},
+        segments={},
+        catalog="catalog",
+        requested={"A": {DEFECT}, "B": {DEFECT}},
+    )
+    assert stored["sets"] == stored["values"] == []
+    assert stats((stored, effective)) == (1, 5.0, 0.0)
+    assert effective["B"]["values"][0]["estado"] == "WAITING_INPUT"
+
+
 def _source(root, name, rows, operation, *, merge=False, row_group_size=None):
     path = root / "tables" / name
     data = pa.Table.from_pylist(rows, schema=SCHEMAS[name])
@@ -157,7 +175,7 @@ def test_bootstrap_read_budget_falls_back_to_the_same_reference(tmp_path, monkey
             _source(root, name, rows, op) for name, rows in zip(NAMES, (sets, values), strict=True)
         ]
         snapshot = _promote(root, refs, op)
-    request = [(CUT, {"A": {DEFECT: 2.0}}, {}, False, True)]
+    request = [(CUT, {"A": {DEFECT: 2.0}}, {}, {}, False, True)]
     first, second = {}, {}
     assert _live_mia_references(snapshot, request, {}, "catalog", 100, path, first) == (
         _live_mia_references(snapshot, request, {}, "catalog", 100, path, second)

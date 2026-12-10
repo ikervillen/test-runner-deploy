@@ -149,6 +149,7 @@ def live_statistics(
     catalog,
     reuse_cut_sample=False,
     prefix=None,
+    requested=None,
 ):
     """One sample per model and calculation cut. Replaying a cut replaces its measurements."""
     series = defaultdict(lambda: defaultdict(Moments))
@@ -180,9 +181,12 @@ def live_statistics(
             series[model][_key(row)] += Moments.sample(row["media_percent"])
     stored = {"sets": [], "values": [], "members": []}
     effective = {}
-    for identity, model in sorted(models.items()):
+    requested = requested or {}
+    effective_models = {**models, **{_sample_id(model, cutoff): model for model in requested}}
+    for identity, model in sorted(effective_models.items()):
         current = samples.get(model, {})
-        stored["sets"].append(_set(identity, "MODEL", model, LIVE_SAMPLE, catalog, current))
+        if identity in models:
+            stored["sets"].append(_set(identity, "MODEL", model, LIVE_SAMPLE, catalog, current))
         rates = {}
         for key in sorted(current.keys() | replaced[model]):
             rate = (
@@ -196,7 +200,8 @@ def live_statistics(
         segment = _segment(model, segments)
         values = []
         fallback = []
-        for key in sorted(current):
+        keys = sorted(current.keys() | requested.get(model, set()))
+        for key in keys:
             selected = historical.get(("MODEL", model, *key))
             if selected is None and segment:
                 selected = historical.get(("SEGMENT", segment, *key))
@@ -210,7 +215,7 @@ def live_statistics(
                 moments = previous.get(key, Moments())
                 if key in rates:
                     moments += Moments.sample(rates[key])
-                mean, sigma = moments.values()
+                mean, sigma = moments.values() if moments.n else (None, None)
                 by_key[key] = {
                     "reference_id": identity,
                     "espacio_defecto": key[0],
@@ -218,11 +223,11 @@ def live_statistics(
                     "muestras": moments.n,
                     "media_percent": mean,
                     "sigma_percent": sigma,
-                    "estado": "READY",
+                    "estado": "READY" if moments.n else "WAITING_INPUT",
                 }
             values = [
                 value if value is not None else by_key[key]
-                for key, value in zip(sorted(current), values, strict=True)
+                for key, value in zip(keys, values, strict=True)
             ]
         effective_id = digest([LIVE_EFFECTIVE, identity, catalog, values])
         effective[model] = {

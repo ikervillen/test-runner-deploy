@@ -50,7 +50,7 @@ from .metrics import Window, ar_bases, live_windows, mia_bases, production_windo
 from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
 from .schemas import KEYS, SCHEMAS, check_row
-from .scoring import ScoreResult, calculate, validate_config
+from .scoring import ScoreResult, calculate, paired_mia, validate_config
 from .spill import FactStore
 
 
@@ -587,6 +587,9 @@ def _score_job(payload: dict) -> dict:
     )
     scope_rows = [scope_row]
     produced: dict[str, list] = {}
+    if "mia_reference" in payload and payload.get("windows"):
+        # A Live closure owns its cutoff. Coverage is evaluated per component below.
+        production_cutoff = payload["cutoff"]
     if production_cutoff is not None:
         local = {
             "ar_intervals": fact_rows["ar_intervals"],
@@ -759,7 +762,7 @@ def _score_production(
             component_coverage = _component_coverage(snapshot, p, w, pending) if live_mia else None
             if component_coverage is not None and w.cutoff < w.end:
                 for component, groups in (("MIA", mia_facts), ("ZC", (tables["zc_observations"],))):
-                    if component not in component_coverage and any(
+                    if not component_coverage.get(component, "").endswith("NOT_APPLICABLE") and any(
                         row["periodo_inicio"] < w.cutoff < row["periodo_fin"]
                         for rows in groups
                         for row in rows
@@ -811,6 +814,11 @@ def _score_production(
                     ar_pending_reason=ar_pending_reason,
                     live_mia=live_mia,
                     component_coverage=component_coverage,
+                    provisional_mia=bool(
+                        component_coverage
+                        and component_coverage.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING"
+                        and paired_mia(m, mia_facts[1], w)
+                    ),
                 )
         for name, seconds in clock.stages.items():
             production_clock.stages[name] = round(
@@ -1087,7 +1095,7 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
     def calculate(lookup, prefix=None):
         stored = {"sets": [], "values": [], "members": []}
         effective = {}
-        for when, samples, historical, reuse, publish in requests:
+        for when, samples, requested, historical, reuse, publish in requests:
             sets, values = lookup(when)
             rows, effective[when] = mia_statistics.live_statistics(
                 samples,
@@ -1099,6 +1107,7 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
                 catalog=catalog,
                 reuse_cut_sample=reuse,
                 prefix=prefix,
+                requested=requested,
             )
             if publish:
                 stored = rows
@@ -1143,6 +1152,7 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
 def _live_mia_samples(snapshot, store, selected, windows, pending):
     denominators = defaultdict(int)
     counts = defaultdict(lambda: defaultdict(int))
+    requested = defaultdict(set)
     for p in selected:
         model = p["codigo_modelo_botella"]
         if not model:
@@ -1151,19 +1161,29 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
         rejections = store.load("mia_rejections", pid)
         inspections = store.load("mia_inspections", pid)
         for window in windows[pid]:
-            if not _coverage_ready(snapshot, p, window, pending, MIA_FAMILIES):
+            accredited = _coverage_ready(snapshot, p, window, pending, MIA_FAMILIES)
+            if not accredited and not (rejections and inspections):
                 continue
             basis = mia_bases(rejections, inspections, window)
+            if not accredited:
+                if paired_mia(basis, rejections, window):
+                    requested[model].update(
+                        (row["espacio_defecto"], row["codigo_defecto"]) for row in basis["rates"]
+                    )
+                continue
             inspected = basis["exposure"]["inspeccionadas"]
             if inspected <= 0:
                 continue
             denominators[model] += inspected
             for row in basis["rates"]:
                 counts[model][row["espacio_defecto"], row["codigo_defecto"]] += row["rechazos"]
-    return {
-        model: {key: 100 * rejected / inspected for key, rejected in counts[model].items()}
-        for model, inspected in denominators.items()
-    }
+    return (
+        {
+            model: {key: 100 * rejected / inspected for key, rejected in counts[model].items()}
+            for model, inspected in denominators.items()
+        },
+        requested,
+    )
 
 
 def _previous_coverage(previous, max_rows: int) -> dict:
@@ -1758,21 +1778,28 @@ def build(
                             if window.cutoff < cutoff:
                                 prior_windows[window.cutoff][identity].append(window)
                     with clock.stage("reference_samples"):
-                        samples = _live_mia_samples(
+                        samples, requested = _live_mia_samples(
                             snapshot, store, selected, current_windows, pending
                         )
                     with clock.stage("reference_statistics"):
                         requests = []
                         if current_windows:
                             requests.append(
-                                (cutoff, samples, historical, review_hour is not None, True)
+                                (
+                                    cutoff,
+                                    samples,
+                                    requested,
+                                    historical,
+                                    review_hour is not None,
+                                    True,
+                                )
                             )
                         for when, review_windows in sorted(prior_windows.items()):
                             earlier = [p for p in selected if p["id_produccion"] in review_windows]
-                            measurements = _live_mia_samples(
+                            measurements, requested = _live_mia_samples(
                                 snapshot, store, earlier, review_windows, pending
                             )
-                            requests.append((when, measurements, {}, True, False))
+                            requests.append((when, measurements, requested, {}, True, False))
                         published_refs, effective = _live_mia_references(
                             previous,
                             requests,

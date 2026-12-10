@@ -332,7 +332,7 @@ def _score_components(formula, reference):
         components = set(members)
         if (
             sorted(components) != members
-            or not components < SCORE_COMPONENTS
+            or not components <= SCORE_COMPONENTS
             or ("MIA" not in components and reference is not None)
         ):
             raise IntegrityError("Invalid partial score component membership")

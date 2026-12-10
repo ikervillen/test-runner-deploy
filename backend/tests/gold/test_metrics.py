@@ -9,7 +9,7 @@ from app.gold.common import IntegrityError
 from app.gold.metrics import Window, ar_bases, live_windows, mia_bases, zc_bases
 from app.gold.references import population
 from app.gold.schemas import make_table
-from app.gold.scoring import calculate
+from app.gold.scoring import calculate, paired_mia
 
 START = datetime(2026, 10, 14, 10)
 END = START + timedelta(hours=1)
@@ -326,7 +326,7 @@ def test_all_components_publish_together_and_missing_profile_publishes_nothing()
             {"Critico", "Grave", "Mayor", "Menor", "Leve", "DAR", "ZC"},
         ),
         ({"ZC": "ZC_NOT_APPLICABLE"}, {"MIA", "Critico", "Grave", "Mayor", "Menor", "Leve", "DAR"}),
-        ({"AR": "AR_SOURCE_COVERAGE_PENDING", "ZC": "ZC_SOURCE_COVERAGE_PENDING"}, {"MIA"}),
+        ({"AR": "AR_SOURCE_COVERAGE_PENDING", "ZC": "ZC_SOURCE_COVERAGE_PENDING"}, {"MIA", "ZC"}),
     ],
 )
 def test_independent_components_have_an_unclassified_partial_result(blocked, expected):
@@ -354,6 +354,47 @@ def test_independent_components_have_an_unclassified_partial_result(blocked, exp
     assert {r["componente"] for r in result.tables["quality_score_components"]} == expected
     assert result.tables["quality_scores"][0]["estado_interpretacion"] == "partial"
     validate(result.tables)
+
+
+def test_pending_delivery_publishes_only_observed_ar_and_zc_with_a_basis():
+    config = json.loads(
+        (Path(__file__).resolve().parents[3] / "config/customer_score.json").read_text()
+    )
+    args = dict(
+        mia=mia_bases([], [], window()),
+        ar=ar_bases([event(START, END)], capacity(), window()),
+        reference={"values": [], "sets": []},
+        config=config,
+        config_id="c",
+        profile_confirmed=True,
+        coverage_ready=True,
+        calculation_time=END,
+        component_coverage={"AR": "AR_SOURCE_COVERAGE_PENDING", "ZC": "ZC_SOURCE_COVERAGE_PENDING"},
+    )
+    zc = [{"rueda": 100, "teoricos": 100, "muestras": 1, "id_base_zc": "wheel"}]
+    measured = calculate(window(), zc=zc, **args)
+    assert {row["componente"] for row in measured.tables["quality_score_components"]} == {
+        "Grave",
+        "DAR",
+        "ZC",
+    }
+    assert measured.tables["quality_scores"][0]["estado_interpretacion"] == "partial"
+    missing = calculate(window(), zc=[], **args)
+    assert {row["componente"] for row in missing.tables["quality_score_components"]} == {
+        "Grave",
+        "DAR",
+    }
+    assert "ZC_THEORETICAL_BASE_MISSING" in missing.pending
+
+
+def test_late_lista_rech_needs_the_denominator_of_the_same_physical_sample():
+    inspection_row = inspection(1, 96)
+    row = {**inspection_row, "rechazos": 4, "espacio_defecto": "fenix_mia", "codigo_defecto": "1"}
+    wrong_slot = mia_bases([row], [inspection(1, 96, 20)], window())
+    matched = mia_bases([row], [inspection_row], window())
+    assert not paired_mia(wrong_slot, [row], window())
+    assert paired_mia(matched, [row], window())
+    assert not paired_mia(mia_bases([], [inspection_row], window()), [], window())
 
 
 def test_physical_override_requires_independent_evidence_and_rejects_overlap():

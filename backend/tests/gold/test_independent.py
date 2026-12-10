@@ -899,6 +899,65 @@ def test_gold_live_publishes_first_mia_reference_and_score_in_delta(tmp_path, na
         assert values(published, name) == values(reference, name)
 
 
+def test_live_publishes_zc_even_when_production_has_no_common_silver_cut(tmp_path, native):
+    from datetime import timedelta
+
+    from app.gold.common import read_json
+    from app.gold.mia_statistics import LIVE_SAMPLE
+    from app.gold.pipeline import run
+    from app.gold.publications import Snapshot
+
+    from .test_pipeline import CUTOFF, bundle
+
+    target = CUTOFF - timedelta(hours=1)
+    evidence = industrial_evidence(
+        tmp_path / "inputs", "live", recent=True, native=native, horizon=target, window_seconds=600
+    )
+    coverage = [
+        dict(row, estado="WAITING_INPUT", reason_code="PENDING_SILVER_DELIVERY")
+        for row in evidence.manifest["coverage"]
+    ]
+    evidence = save(
+        evidence.root,
+        dict(evidence.document, coverage=coverage),
+        {
+            ref["name"]: evidence.table(ref["name"], max_rows=100000)
+            for ref in evidence.manifest["tables"]
+        },
+        window_seconds=600,
+        reuse=evidence,
+    )
+    output = tmp_path / "published"
+    result = run(
+        evidence.root,
+        output,
+        confirmed_input=evidence,
+        bundle=bundle(),
+        config=read_json(Path(__file__).parents[3] / "config/customer_score.json"),
+        cutoff=target,
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    assert result["status"] == "PUBLISHED"
+    published = Snapshot.open(output)
+    scores = {
+        row["id_resultado"]
+        for row in published.rows("quality_scores")
+        if row["corte"] == target and row["estado_interpretacion"] == "partial"
+    }
+    assert scores
+    assert any(
+        row["id_resultado"] in scores and row["componente"] == "ZC"
+        for row in published.rows("quality_score_components")
+    )
+    assert all(
+        row["reference_rule_id"] != LIVE_SAMPLE for row in published.rows("mia_reference_sets")
+    )
+
+
 def test_historical_gold_publishes_model_and_segment_statistics(tmp_path, native):
     from app.gold.common import read_json
     from app.gold.mia_statistics import HISTORICAL
@@ -1357,10 +1416,12 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
     prior_ids = {r["id_resultado"] for r in prior}
     missing = "ZC" if gap_family == "CONT_ZC" else "MIA"
     assert prior_ids and all(not has_official_total(row["formula_version"]) for row in prior)
-    assert not any(
+    measured = any(
         r["id_resultado"] in prior_ids and r["componente"] == missing
         for r in before.rows("quality_score_components")
     )
+    # ZC already has a valid positive denominator. MIA has no earlier reference at this cut.
+    assert measured == (gap_family == "CONT_ZC")
     older = (closing - timedelta(hours=1), closing) if delay_hours else None
     if older:
         assert not retry_closures(before, coverage, later, 100000)
