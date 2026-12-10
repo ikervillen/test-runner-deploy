@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 
@@ -140,5 +141,284 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
     assert all(delivered[0]["component_states"][name] == "READY" for name in components)
 
     repeated = run(evidence.root, output, confirmed_input=evidence, **options)
+    assert repeated["status"] == "UNCHANGED"
+    assert Snapshot.open(output).publication_id == published.publication_id
+
+
+def _stamp(value):
+    return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def _seven_positions(evidence, source):
+    """One accredited position per machine. Each origin keeps a single production."""
+    from ingesta_delta_lake.pipeline_rows import portable
+
+    tables = {
+        ref["name"]: evidence.table(ref["name"], max_rows=100000)
+        for ref in evidence.manifest["tables"]
+    }
+    rows = {name: table.to_pylist() for name, table in tables.items()}
+    catalog = next(row for row in rows["CATALOGO_PRODUCCIONES"] if row["id_produccion"] == source)
+    start, end = catalog["fecha_inicio_zc"], catalog["fecha_fin_zf"]
+    root = next(row for row in rows["MP9_CAMBIO_MODELO"] if row["ID"] == catalog["id_zc_raiz"])
+    child = next(
+        row
+        for row in rows["MP9_CAMBIO_MODELO"]
+        if row["STATUS"] == 2 and row["ID_ST1_REL"] == catalog["id_zc_raiz"]
+    )
+    parameter = next(
+        row
+        for row in rows["production_parameters"]
+        if row["id_cambio_modelo"] == catalog["id_zc_raiz"]
+    )
+    machine_row = next(row for row in rows["SIP_MAQUINA_MOLDEO"] if row["id_maquina_fenix"] == 1)
+    gobs = next(row for row in rows["machine_gobs"] if row["id_maquina_fenix"] == 1)
+    document = evidence.document
+    composition = dict(document["bundle"]["catalog_composition"])
+    registry = dict(document["registry"])
+    lines = dict(document["lines"])
+    origins = []
+    sample = start + timedelta(minutes=10)
+    for family in ("LISTA_DEFECTOS", "LISTA_RECH", "CONT_ZC"):
+        for row in rows[family]:
+            if row.get("origen_fenix") != catalog["origen_fenix"]:
+                continue
+            if _stamp(row.get("FECHA")) != _stamp(end):
+                continue
+            row["FECHA"] = sample
+            if row.get("FECHA_R") is not None:
+                row["FECHA_R"] = sample
+    for machine in range(2, 8):
+        origin = f"AV{22 + machine}"
+        identity = f"{source}-m{machine}"
+        root_id = 100 + machine * 2
+        origins.append(origin)
+        rows["CATALOGO_PRODUCCIONES"].append(
+            {
+                **catalog,
+                "id_produccion": identity,
+                "origen_fenix": origin,
+                "linea": origin,
+                "ID_MAQUINA": machine,
+                "id_zc_raiz": root_id,
+            }
+        )
+        cloned_root = {
+            **root,
+            "ID": root_id,
+            "origen_fenix": origin,
+            "ID_MAQUINA": machine,
+            "ID_ST1_REL": None,
+        }
+        cloned_child = {
+            **child,
+            "ID": root_id + 1,
+            "origen_fenix": origin,
+            "ID_MAQUINA": machine,
+            "ID_ST1_REL": root_id,
+        }
+        rows["MP9_CAMBIO_MODELO"].extend((cloned_root, cloned_child))
+        rows["production_parameters"].append(
+            {**parameter, "id": 100 + machine, "origen_fenix": origin, "id_cambio_modelo": root_id}
+        )
+        rows["SIP_MAQUINA_MOLDEO"].append(
+            {**machine_row, "id_maquina_fenix": machine, "nombre_maquina": f"Machine {machine}"}
+        )
+        rows["machine_gobs"].append({**gobs, "id_maquina_fenix": machine})
+        composition[identity] = {
+            "coverage": "VALID",
+            "root": portable(cloned_root),
+            "zf": [portable(cloned_child)],
+        }
+        lines[origin] = origin
+        for decision in document["registry"].values():
+            if decision.get("production") != source:
+                continue
+            cloned = dict(
+                decision,
+                id=f"{decision['id']}-m{machine}",
+                origin=origin,
+                production=identity,
+            )
+            registry[cloned["id"]] = cloned
+        for family in ("LISTA_AR", "LISTA_DEFECTOS", "LISTA_RECH", "CONT_ZC"):
+            for row in list(rows[family]):
+                if row.get("origen_fenix") != catalog["origen_fenix"]:
+                    continue
+                if _stamp(row.get("FECHA_ON")) != _stamp(start) and _stamp(row.get("FECHA")) != (
+                    _stamp(sample)
+                ):
+                    continue
+                rows[family].append({**row, "origen_fenix": origin})
+    stored = {
+        name: pa.Table.from_pylist(rows[name], schema=table.schema)
+        for name, table in tables.items()
+    }
+    from app.gold.evidence import attribution
+
+    planted_document = {
+        **evidence.document,
+        "registry": registry,
+        "lines": lines,
+        "bundle": {**evidence.document["bundle"], "catalog_composition": composition},
+    }
+    stored.update(attribution(planted_document, stored))
+    return stored, {
+        "origins": origins,
+        "composition": composition,
+        "registry": registry,
+        "lines": lines,
+    }
+
+
+def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slots(
+    tmp_path, monkeypatch
+):
+    from app.gold.common import read_json
+
+    native = pytest.importorskip("ingesta_delta_lake")
+    source_start = START + timedelta(hours=6)
+    slots = [source_start + timedelta(minutes=10 * step) for step in (2, 3, 4)]
+    evidence = industrial_evidence(
+        tmp_path / "inputs",
+        "live",
+        recent=True,
+        native=native,
+        horizon=slots[-1],
+        window_seconds=600,
+    )
+    tables, planted = _seven_positions(evidence, "production-3")
+    coverage_rows = [
+        *evidence.manifest["coverage"],
+        *(
+            dict(row, origin=origin)
+            for origin in planted["origins"]
+            for row in evidence.manifest["coverage"]
+            if row["origin"] == "AV23"
+        ),
+    ]
+    config = read_json(Path(__file__).parents[3] / "config/customer_score.json")
+    output = tmp_path / "published"
+    published = None
+
+    class Clock(datetime):
+        stamp = datetime(2026, 11, 1, 13, 30, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.stamp
+
+    monkeypatch.setattr("app.gold.live_view.datetime", Clock)
+    settings = Settings(
+        data_root=tmp_path / "no-legacy-files",
+        data_backend="gold",
+        gold_root=output,
+        customer_score_config_path=tmp_path / "nonexistent.json",
+    )
+    client = TestClient(create_app(settings))
+    absent = {"Critico", "Mayor", "Menor", "Leve"}
+    for slot in slots:
+        coverage = []
+        for row in coverage_rows:
+            item = dict(
+                row,
+                live_until=(slot - timedelta(hours=27)).isoformat(),
+                covered_until=slot.isoformat(),
+            )
+            if row["source"] == "LISTA_AR":
+                item["estado"] = "WAITING_INPUT"
+                item["reason_code"] = "AR_INGESTION_PENDING"
+            coverage.append(item)
+        current = save(
+            evidence.root,
+            dict(
+                evidence.document,
+                coverage=coverage,
+                registry=planted["registry"],
+                lines=planted["lines"],
+                bundle={
+                    **evidence.document["bundle"],
+                    "catalog_composition": planted["composition"],
+                },
+                retry_closures=[
+                    [
+                        "production-0",
+                        START.isoformat(),
+                        (START + timedelta(hours=1)).isoformat(),
+                        (START + timedelta(hours=1)).isoformat(),
+                    ]
+                ],
+            ),
+            tables,
+            window_seconds=600,
+            reuse=evidence,
+        )
+        assert cutoff(current) == slot
+        result = run(
+            current.root,
+            output,
+            confirmed_input=current,
+            bundle=bundle(),
+            config=config,
+            cutoff=slot,
+            environment="test",
+            plant="AV",
+            lane="live",
+            current_slot_seconds=600,
+            mia_reference_mode="live",
+        )
+        assert result["status"] == "PUBLISHED"
+        published = Snapshot.open(output, require_gold_contract=True)
+        scores = [row for row in published.rows("quality_scores") if row["corte"] == slot]
+        assert len(scores) == 7
+        assert {row["id_produccion"] for row in scores} == {
+            "production-3",
+            *(f"production-3-m{machine}" for machine in range(2, 8)),
+        }
+        for score in scores:
+            assert score["formula_version"].startswith("shared-score-partial-v2:")
+            parts = [
+                row
+                for row in published.rows("quality_score_components")
+                if row["id_resultado"] == score["id_resultado"]
+            ]
+            assert {row["componente"]: row["score"] for row in parts} == {
+                "MIA": 0.0,
+                "Grave": 10.0,
+                "DAR": 10.0,
+                "ZC": 0.0,
+            }
+            assert absent.isdisjoint({row["componente"] for row in parts})
+        assert any(
+            row["corte"] == START + timedelta(hours=1) for row in published.rows("quality_scores")
+        )
+        body = client.get("/api/live/scores").json()
+        delivered = [
+            row
+            for hour in body["hours"]
+            for row in hour["results"]
+            if row["cutoff"] == slot.isoformat()
+        ]
+        assert len(delivered) == 7
+        assert {row["production"] for row in delivered} == {row["id_produccion"] for row in scores}
+        for row in delivered:
+            assert set(row["contributions"]) == {"MIA", "Grave", "DAR", "ZC"}
+            assert row["contributions"]["Grave"] == 50.0
+            assert row["contributions"]["DAR"] == 80.0
+            assert absent.isdisjoint(row["contributions"])
+            assert all(row["component_states"][name] == "WAITING_DEPENDENCY" for name in absent)
+    repeated = run(
+        current.root,
+        output,
+        confirmed_input=current,
+        bundle=bundle(),
+        config=config,
+        cutoff=slots[-1],
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
     assert repeated["status"] == "UNCHANGED"
     assert Snapshot.open(output).publication_id == published.publication_id

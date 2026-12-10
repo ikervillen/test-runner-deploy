@@ -59,6 +59,26 @@ def evaluation_states(contributions, reason):
     return states
 
 
+def _latest_cut(scores, production, left, right, limit):
+    """Newest published slot inside the hour. An earlier official hour-end still matches."""
+    chosen = None
+    for row in scores:
+        corte = row.get("corte")
+        if (
+            row.get("id_produccion") != production
+            or row.get("inicio") != left
+            or row.get("fin") != right
+            or row.get("tipo_ventana") != "HOUR"
+            or row.get("seleccion_id") != "all"
+            or corte is None
+            or not left < corte <= limit
+        ):
+            continue
+        if chosen is None or corte > chosen["corte"]:
+            chosen = row
+    return chosen
+
+
 def presented_result(score, scope, production, *, floor, left, right, manifest, archive=False):
     """Same hour row the live and archive readers already show."""
     began = production.get("fecha_inicio_operativo_zc") or production.get("fecha_inicio_zc")
@@ -601,25 +621,30 @@ def _project(
             cutoff = min(right, finished) if finished else right
             if began is None or began >= right or cutoff <= left:
                 continue
-            key = Window(identity, "HOUR", left, right, cutoff).identity
+            chosen = _latest_cut(scores, identity, left, right, cutoff)
+            shown = chosen["corte"] if chosen is not None else right
             projected = presented_result(
-                lookup.get(key),
-                states.get(key, {}),
+                chosen,
+                states.get(chosen["id_resultado"], {}) if chosen is not None else {},
                 production,
                 floor=floor,
                 left=left,
-                right=right,
+                right=shown,
                 manifest=q.snapshot.manifest,
                 archive=archive_start is not None,
             )
-            if analysis:
-                if key in withdrawn_ids:
+            if analysis and projected.result_id:
+                if projected.result_id in withdrawn_ids:
                     projected.state = "withdrawn"
-                elif projected.result_id:
-                    projected.configuration_version = lookup[key]["config_id"]
+                else:
+                    projected.configuration_version = chosen["config_id"]
             results.append(projected)
             if certificates is not None and projected.result_id:
-                certificates[key] = (lookup[key], states[key], [])
+                certificates[projected.result_id] = (
+                    chosen,
+                    states.get(projected.result_id, {}),
+                    [],
+                )
         for (line, machine), candidates in ambiguous.items():
             results.append(
                 Result(

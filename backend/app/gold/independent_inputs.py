@@ -522,12 +522,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     family, {}
                 ).get("control_id"):
                     _apply_live(row, family, origin, control["meta"].get("live_until"))
-            if (
-                family == "LISTA_AR"
-                and lane == "live"
-                and origin in ar_blocked
-                and not (row.get("covered_until") or row.get("live_until"))
-            ):
+            if family == "LISTA_AR" and lane == "live" and origin in ar_blocked:
+                # Stored notices stay in the table. The missing capture is not an accredited zero.
                 row["estado"] = "WAITING_INPUT"
                 row["reason_code"] = "AR_INGESTION_PENDING"
             coverage.append(portable(row))
