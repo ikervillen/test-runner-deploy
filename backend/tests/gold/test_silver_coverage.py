@@ -6,6 +6,7 @@ from app.gold.silver_coverage import (
     BlankReceipts,
     SlotCoverage,
     covers,
+    missing_slots,
     revised_components,
     slot_number,
 )
@@ -137,6 +138,7 @@ def test_index_and_inline_match_without_bridging_missing_or_decoding_parquet(tmp
     indexed = project({"parts_root": tree})
     assert inline == indexed
     assert not covers(indexed, hour)
+    assert missing_slots(indexed, hour) == [START + 3 * STEP]
     assert indexed["covered_from"] == "2026-11-25T08:30:00"
     assert indexed["covered_until"] == "2026-11-25T09:00:00"
     assert indexed["live_until"] == "11:10"
@@ -295,6 +297,29 @@ def test_legacy_range_and_exact_slots_share_the_effective_t0_start(monkeypatch):
     diagnostics = {}
     assert not _coverage_ready(evidence, prod, window, [], {FAMILY}, diagnostics=diagnostics)
     assert diagnostics == {FAMILY: "UNCONFIRMED_SLOTS"}
+
+
+def test_untimed_administrative_scope_cannot_override_exact_receipts(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.gold.pipeline import _coverage_ready
+
+    monkeypatch.delenv("FENIX_LIVE_T0", raising=False)
+    end = START + 6 * STEP
+    win = Window("p", "HOUR", START, end, end)
+    confirmed = {
+        "source": FAMILY,
+        "origin": "AV32",
+        "estado": "READY",
+        "slot_seconds": 600,
+        "confirmed_slots": [slot_number(START + i * STEP, 600) for i in range(1, 7)],
+    }
+    administrative = dict(source=FAMILY, origin="AV32", estado="WAITING_INPUT")
+    evidence = SimpleNamespace(manifest={"coverage": [confirmed, administrative]})
+    prod = dict(origen_fenix="AV32", id_produccion="p")
+    assert _coverage_ready(evidence, prod, win, [], {FAMILY})
+    pending = dict(administrative, period_start=START, period_end=START + STEP)
+    assert not _coverage_ready(evidence, prod, win, [pending], {FAMILY})
 
 
 def test_event_intake_health_uses_discovery_age_and_silver_pin_not_csv_age(tmp_path):

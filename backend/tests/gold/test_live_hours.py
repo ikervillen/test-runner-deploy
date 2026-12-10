@@ -320,7 +320,7 @@ def test_previously_ready_close_is_revisited_only_with_new_ar_proof():
     ]
 
 
-def test_open_hour_has_no_score_and_zero_survives_for_closed_result():
+def test_open_hour_publishes_only_the_subtotal_of_the_accredited_cut():
     current = Window("p", "HOUR", END, END + timedelta(hours=1), LATER)
     closed = Window("p", "HOUR", START, END, END)
     scores = [
@@ -346,15 +346,28 @@ def test_open_hour_has_no_score_and_zero_survives_for_closed_result():
                     },
                 ],
                 "productions": [prod("p"), prod("ended", START - timedelta(minutes=5))],
-                "publication_scope_status": [scope("p", END)],
+                "publication_scope_status": [
+                    scope("p", END),
+                    dict(
+                        scope("p", END),
+                        scope_id=current.identity,
+                        period_start=END,
+                        period_end=LATER,
+                    ),
+                ],
             }
         ),
         max_rows=100,
         record_scan=lambda n: None,
     )
-    view = _project(q, END, datetime(2026, 11, 24, 14, 10, tzinfo=UTC))
+    view = _project(q, END, LATER.replace(tzinfo=UTC))
     assert len(view.hours) == 8 and view.hours[-1].state == "open"
-    assert view.hours[-1].results == []
+    assert len(view.hours[-1].results) == 1
+    opened = view.hours[-1].results[0]
+    assert opened.cutoff == LATER
+    assert opened.state == "partial" and opened.partial_subtotal == 123.0
+    assert opened.classification is None and opened.total_penalty is None
+    assert opened.contributions == {"Grave": 123.0}
     closed = view.hours[-2].results[0]
     assert closed.total_penalty == 0.0 and closed.state == "complete"
     assert closed.contributions == {"MIA": 0.0}

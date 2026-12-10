@@ -11,6 +11,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime, timedelta
 from errno import ENOTEMPTY
+from itertools import chain
 from pathlib import Path
 from time import perf_counter, sleep
 from typing import Any
@@ -135,7 +136,9 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
             missing = True
     if missing:
         return False
-    for r in [*scopes, *pending]:
+    # Source readiness was checked against the accredited scope above. A
+    # second, untimed administrative scope is not a pending measurement.
+    for r in chain(pending, (r for r in scopes if r.get("period_start") or r.get("period_end"))):
         if r.get("source") not in required:
             continue
         if r.get("id_produccion") not in {None, p["id_produccion"]}:
@@ -145,9 +148,9 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
         if r.get("estado") == "READY":
             continue
         left, right = r.get("period_start"), r.get("period_end")
-        if left and datetime.fromisoformat(str(left)) >= window.cutoff:
+        if left and context.stamp(left) >= coverage_window.cutoff:
             continue
-        if right and datetime.fromisoformat(str(right)) <= window.start:
+        if right and context.stamp(right) <= coverage_window.start:
             continue
         if diagnostics is not None:
             diagnostics[r["source"]] = r.get("reason_code") or r["estado"]

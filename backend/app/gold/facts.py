@@ -106,6 +106,9 @@ def ar(
                     "id_produccion": p["id_produccion"],
                     "estado": "WAITING_DEPENDENCY",
                     "reason_code": "AR_CATALOG_UNRESOLVED",
+                    "origin": row["origen_fenix"],
+                    "period_start": stamp(row["FECHA_ON"]),
+                    "period_end": stamp(row["FECHA_OFF"]),
                 }
             )
             continue
@@ -118,6 +121,9 @@ def ar(
                     "id_produccion": p["id_produccion"],
                     "estado": "WAITING_DEPENDENCY",
                     "reason_code": "AR_ZONE_UNRESOLVED",
+                    "origin": row["origen_fenix"],
+                    "period_start": stamp(row["FECHA_ON"]),
+                    "period_end": stamp(row["FECHA_OFF"]),
                 }
             )
             continue

@@ -79,7 +79,9 @@ def _latest_cut(scores, production, left, right, limit):
     return chosen
 
 
-def presented_result(score, scope, production, *, floor, left, right, manifest, archive=False):
+def presented_result(
+    score, scope, production, *, floor, left, right, manifest, archive=False, provisional=False
+):
     """Same hour row the live and archive readers already show."""
     began = production.get("fecha_inicio_operativo_zc") or production.get("fecha_inicio_zc")
     finished = production.get("fecha_fin_zf")
@@ -90,7 +92,11 @@ def presented_result(score, scope, production, *, floor, left, right, manifest, 
         if score and score.get("corte") == cutoff and (scope or {}).get("period_end") == cutoff
         else None
     )
-    official = matched is not None and has_official_total(matched.get("formula_version"))
+    official = (
+        matched is not None
+        and not provisional
+        and has_official_total(matched.get("formula_version"))
+    )
     revision = _revision(matched, scope or {}, manifest) if matched else None
     if revision and not archive:
         revision = digest([revision, _detail_operations(manifest)])
@@ -457,6 +463,9 @@ def _project(
     analysis=False,
 ):
     start = archive_start if archive_start is not None else open_hour - timedelta(hours=7)
+    live = archive_start is None
+    end = open_hour + timedelta(hours=1) if live else open_hour
+    local_now = (now.astimezone(timezone) if timezone is not None else now).replace(tzinfo=None)
     field = ds.field
     published_at = datetime.fromisoformat(q.snapshot.manifest["created_at"])
     presence = defaultdict(set)
@@ -483,8 +492,8 @@ def _project(
                 episodes[*position, "ZC"].add(episode)
                 if episode[2] is None or episode[2] > at:
                     presence[position].add(episode[0])
-    horizon = (field("inicio") >= start) & (field("fin") <= open_hour)
-    scope_horizon = (field("period_start") >= start) & (field("period_start") < open_hour)
+    horizon = (field("inicio") >= start) & (field("fin") <= end)
+    scope_horizon = (field("period_start") >= start) & (field("period_start") < end)
     bounded = bool(getattr(q, "physical_budget", None))
     production_filter = [("id_produccion", "=", result_production)] if result_production else []
     belongs = (
@@ -502,7 +511,7 @@ def _project(
         score_filter & belongs if belongs is not None else score_filter,
         [
             ("inicio", ">=", start),
-            ("fin", "<=", open_hour),
+            ("fin", "<=", end),
             ("tipo_ventana", "=", "HOUR"),
             *production_filter,
         ],
@@ -515,7 +524,7 @@ def _project(
         scope_filter & belongs if belongs is not None else scope_filter,
         [
             ("period_start", ">=", start),
-            ("period_start", "<", open_hour),
+            ("period_start", "<", end),
             ("source", "=", "quality_scores"),
             *production_filter,
         ],
@@ -524,10 +533,10 @@ def _project(
     )
     active_ids = sorted({episode[0] for group in episodes.values() for episode in group})
     before_window = (
-        ("fecha_inicio_zc", "<=", at) if at is not None else ("fecha_inicio_zc", "<", open_hour)
+        ("fecha_inicio_zc", "<=", at) if at is not None else ("fecha_inicio_zc", "<", end)
     )
     begins = field(before_window[0])
-    window_productions = (begins <= at if at is not None else begins < open_hour) & (
+    window_productions = (begins <= at if at is not None else begins < end) & (
         field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") >= start)
     )
     productions = _rows(
@@ -539,7 +548,7 @@ def _project(
         [[before_window], [("id_produccion", "in", active_ids)]]
         if active_ids
         else (
-            f"fecha_inicio_zc < CAST('{open_hour.isoformat(sep=' ')}' AS TIMESTAMP(6)) AND "
+            f"fecha_inicio_zc < CAST('{end.isoformat(sep=' ')}' AS TIMESTAMP(6)) AND "
             f"(fecha_fin_zf IS NULL OR fecha_fin_zf >= "
             f"CAST('{start.isoformat(sep=' ')}' AS TIMESTAMP(6)))"
             if bounded
@@ -608,9 +617,10 @@ def _project(
             lookup.pop(row["scope_id"], None)
     floor = live_epoch()
     hours = []
-    for i in range((open_hour - start) // timedelta(hours=1)):
+    for i in range((end - start) // timedelta(hours=1)):
         left = start + timedelta(hours=i)
         right = left + timedelta(hours=1)
+        is_open = live and left == open_hour
         before = floor is not None and right <= floor
         results = []
         owners, ambiguous = canonical_hour(productions, left, right) if not before else ({}, {})
@@ -623,7 +633,10 @@ def _project(
                 continue
             key = Window(identity, "HOUR", left, right, cutoff).identity
             # A withdrawn score leaves lookup. A slot that was not invalidated stays visible.
-            chosen = _latest_cut(lookup.values(), identity, left, right, cutoff)
+            limit = min(cutoff, local_now) if is_open else cutoff
+            chosen = _latest_cut(lookup.values(), identity, left, right, limit)
+            if is_open and chosen is None:
+                continue
             projected = presented_result(
                 chosen,
                 states.get(chosen["id_resultado"] if chosen is not None else key, {}),
@@ -633,6 +646,7 @@ def _project(
                 right=chosen["corte"] if chosen is not None else right,
                 manifest=q.snapshot.manifest,
                 archive=archive_start is not None,
+                provisional=is_open or (chosen is not None and chosen["corte"] < cutoff),
             )
             if analysis:
                 invalidated = (chosen is None and key in withdrawn_ids) or (
@@ -650,6 +664,8 @@ def _project(
                     [],
                 )
         for (line, machine), candidates in ambiguous.items():
+            if is_open:
+                continue
             results.append(
                 Result(
                     production="",
@@ -665,13 +681,9 @@ def _project(
             Hour(
                 start=left,
                 end=right,
-                state="before_t0" if before else "closed",
+                state="open" if is_open else "before_t0" if before else "closed",
                 results=results,
             )
-        )
-    if archive_start is None:
-        hours.append(
-            Hour(start=open_hour, end=open_hour + timedelta(hours=1), state="open", results=[])
         )
     if include_contributions:
         results = {

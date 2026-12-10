@@ -289,6 +289,9 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     tmp_path, monkeypatch
 ):
     from app.gold.common import read_json
+    from app.gold.evidence import attribution
+    from app.gold.live_hours import recover_closures
+    from app.gold.silver_coverage import SLOT_FAMILIES, required_slots
 
     native = pytest.importorskip("ingesta_delta_lake")
     source_start = START + timedelta(hours=6)
@@ -332,6 +335,7 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     client = TestClient(create_app(settings))
     absent = {"Critico", "Mayor", "Menor", "Leve"}
     for slot in slots:
+        Clock.stamp = (slot - timedelta(minutes=59)).replace(tzinfo=UTC)
         coverage = []
         for row in coverage_rows:
             item = dict(
@@ -407,15 +411,14 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
             row["corte"] == START + timedelta(hours=1) for row in published.rows("quality_scores")
         )
         body = client.get("/api/live/scores").json()
+        assert body["hours"][-1]["state"] == "open"
         delivered = [
-            row
-            for hour in body["hours"]
-            for row in hour["results"]
-            if row["cutoff"] == slot.isoformat()
+            row for row in body["hours"][-1]["results"] if row["cutoff"] == slot.isoformat()
         ]
         assert len(delivered) == 7
         assert {row["production"] for row in delivered} == {row["id_produccion"] for row in scores}
         for row in delivered:
+            assert row["partial_subtotal"] == 130.0 and row["total_penalty"] is None
             assert set(row["contributions"]) == {"MIA", "Grave", "DAR", "ZC"}
             assert row["contributions"]["Grave"] == 50.0
             assert row["contributions"]["DAR"] == 80.0
@@ -436,6 +439,72 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     )
     assert repeated["status"] == "UNCHANGED"
     assert Snapshot.open(output).publication_id == published.publication_id
+
+    close = source_start + timedelta(hours=1)
+    Clock.stamp = (close - timedelta(minutes=59)).replace(tzinfo=UTC)
+    uncertain = {"AV23", planted["origins"][-1]}
+    closed_coverage = []
+    for row in coverage_rows:
+        item = dict(row, live_until=close.isoformat(), covered_until=close.isoformat())
+        if row["source"] in SLOT_FAMILIES:
+            item.update(
+                confirmed_slots=list(required_slots(source_start, close, 600)), slot_seconds=600
+            )
+        if row["source"] == "LISTA_AR":
+            item["ar_event_source"] = True
+            if row["origin"] in uncertain:
+                item.update(estado="WAITING_INPUT", reason_code="AR_INGESTION_PENDING")
+        closed_coverage.append(item)
+    document = dict(current.document, coverage=closed_coverage, retry_closures=[])
+    tables["LISTA_AR"] = tables["LISTA_AR"].slice(0, 0)
+    tables.update(attribution(document, tables))
+    closure = save(evidence.root, document, tables, window_seconds=600, reuse=current)
+    options = dict(
+        bundle=bundle(),
+        config=config,
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    run(closure.root, output, confirmed_input=closure, cutoff=close, **options)
+    delivered = client.get("/api/live/scores").json()["hours"][-2]["results"]
+    assert len(delivered) == 7
+    for row in delivered:
+        if row["line"] in uncertain:
+            assert set(row["contributions"]) == {"MIA", "ZC"}
+            assert row["total_penalty"] is None and row["partial_subtotal"] is not None
+        else:
+            assert len(row["contributions"]) == 8
+            assert row["contributions"]["DAR"] == row["contributions"]["Grave"] == 0
+            assert row["state"] == "complete" and row["total_penalty"] is not None
+
+    credited = [
+        dict(row, estado="READY", reason_code=None)
+        if row["source"] == "LISTA_AR" and row["origin"] in uncertain
+        else row
+        for row in closed_coverage
+    ]
+    retries = recover_closures(
+        Snapshot.open(output),
+        credited,
+        (source_start, close),
+        100_000,
+        prepare=lambda *_args, **_kwargs: None,
+        dependency_changed=lambda *_args: True,
+    )
+    assert len(retries) == 2
+    corrected = save(
+        evidence.root,
+        dict(document, coverage=credited, retry_closures=retries),
+        tables,
+        window_seconds=600,
+        reuse=closure,
+    )
+    run(corrected.root, output, confirmed_input=corrected, cutoff=close, **options)
+    rows = client.get("/api/live/scores").json()["hours"][-2]["results"]
+    assert len(rows) == 7 and all(row["state"] == "complete" for row in rows)
 
 
 def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path, monkeypatch):

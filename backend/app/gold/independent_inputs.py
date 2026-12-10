@@ -50,7 +50,8 @@ def ar_review_intervals(cases, origin):
             origins = {item.get("origin") for item in evidence}
             if source is None and origins and None not in origins and origin not in origins:
                 continue
-            spans.add((row.get("FECHA_ON"), row.get("FECHA_OFF")))
+            if row.get("FECHA_ON"):
+                spans.add((row["FECHA_ON"], row.get("FECHA_OFF")))
     return sorted(spans, key=lambda span: (span[0] or "", span[1] or ""))
 
 

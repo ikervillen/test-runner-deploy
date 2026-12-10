@@ -34,9 +34,19 @@ def required_slots(start, end, seconds):
 def covers(row, window):
     if "confirmed_slots" not in row:
         return None
-    known = set(row["confirmed_slots"])
     required = required_slots(window.start, window.cutoff, row["slot_seconds"])
-    return bool(required) and all(slot in known for slot in required)
+    return bool(required) and not missing_slots(row, window)
+
+
+def missing_slots(row, window):
+    """The concrete gaps, using the period end stamp and the accredited window."""
+    known = set(row.get("confirmed_slots", ()))
+    seconds = row["slot_seconds"]
+    return [
+        EPOCH + timedelta(seconds=seconds * slot)
+        for slot in required_slots(window.start, window.cutoff, seconds)
+        if slot not in known
+    ]
 
 
 def revised_components(
@@ -206,9 +216,10 @@ class SlotCoverage:
                         )
 
     def observed(self, family, origin, slot):
-        return slot in self.slots[family, origin] or bool(
-            family in self.roots and self.index.find(self.roots[family], (origin, slot))
-        )
+        if slot in self.slots[family, origin]:
+            return True
+        part = self.index.find(self.roots[family], (origin, slot)) if family in self.roots else None
+        return bool(part and part["rows"] and part.get("time_bounds"))
 
     def observable_components(self, origin, window):
         slots = required_slots(window.start, window.cutoff, self.seconds)
