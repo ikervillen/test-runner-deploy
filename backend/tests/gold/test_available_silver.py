@@ -70,10 +70,21 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
     scores = [row for row in published.rows("quality_scores") if row["corte"] == target]
     assert scores
     current = scores[0]
-    components = {
-        row["componente"]: row["contribucion"]
+    rows = [
+        row
         for row in published.rows("quality_score_components")
         if row["id_resultado"] == current["id_resultado"]
+    ]
+    components = {row["componente"]: row["contribucion"] for row in rows}
+    assert {row["componente"]: row["score"] for row in rows} == {
+        "MIA": 0.0,
+        "Critico": 0.0,
+        "Grave": 10.0,
+        "Mayor": 0.0,
+        "Menor": 0.0,
+        "Leve": 0.0,
+        "DAR": 10.0,
+        "ZC": 0.0,
     }
     assert set(components) == {
         "MIA",
@@ -85,8 +96,16 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
         "DAR",
         "ZC",
     }
-    assert components["MIA"] == 0.0
-    assert components["ZC"] == 0.0
+    assert components == {
+        "MIA": 0.0,
+        "Critico": 0.0,
+        "Grave": 50.0,
+        "Mayor": 0.0,
+        "Menor": 0.0,
+        "Leve": 0.0,
+        "DAR": 80.0,
+        "ZC": 0.0,
+    }
     zc = next(
         row
         for row in published.rows("zc_score_details")
