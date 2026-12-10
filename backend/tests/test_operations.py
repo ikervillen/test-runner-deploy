@@ -76,6 +76,16 @@ def test_score_query_executor_returns_controlled_timeout() -> None:
 def test_cancelled_request_holds_capacity_until_worker_finishes_then_recovers() -> None:
     async def scenario() -> None:
         metrics = OperationalMetrics()
+        released = asyncio.Event()
+        record = metrics.score_query_finished
+
+        def finished(outcome: str, *, cache_hit: bool | None = None) -> None:
+            # The executor releases the slot before recording this outcome.
+            record(outcome, cache_hit=cache_hit)
+            if outcome == "cancelled_completed":
+                released.set()
+
+        metrics.score_query_finished = finished
         executor = ScoreQueryExecutor(
             max_concurrency=1,
             queue_timeout_seconds=0.01,
@@ -84,22 +94,24 @@ def test_cancelled_request_holds_capacity_until_worker_finishes_then_recovers() 
         )
         started, finish = threading.Event(), threading.Event()
 
-        def work():
+        def work() -> None:
             started.set()
-            finish.wait(timeout=2)
+            finish.wait()
 
         running = asyncio.create_task(executor.execute(work))
-        assert await asyncio.to_thread(started.wait, 1)
         try:
+            assert await asyncio.to_thread(started.wait, 1)
             running.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await running
+            assert not released.is_set()
             with pytest.raises(ApplicationError) as rejected:
                 await executor.execute(lambda: "too soon")
             assert rejected.value.status_code == 429
+            assert not released.is_set()
         finally:
             finish.set()
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(released.wait(), timeout=5)
         assert await executor.execute(lambda: "recovered") == "recovered"
         assert "calidad_score_queries_active 0.0" in metrics.render_prometheus()
 
