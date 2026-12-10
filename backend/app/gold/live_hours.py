@@ -30,6 +30,158 @@ COMPONENT_COVERAGE_REASONS = {
     AR_COVERAGE_PENDING: {"LISTA_AR"},
     "ZC_SOURCE_COVERAGE_PENDING": {"CONT_ZC"},
 }
+MIA_DEPENDENCIES = {
+    "LISTA_RECH_BASE_MISSING",
+    "MIA_REFERENCE_PENDING",
+    "MIA_TRANSITION_SAMPLE_UNRESOLVED",
+}
+ZC_DEPENDENCIES = {"ZC_THEORETICAL_BASE_MISSING", "ZC_TRANSITION_SAMPLE_UNRESOLVED"}
+
+
+def recover_closures(
+    previous, coverage, bounds, budget, *, prepare, dependency_changed, after=None
+):
+    """Find absent and incomplete canonical closures in one bounded time slice."""
+    from .pipeline import _component_coverage
+    from .scoring import has_official_total
+
+    left, right = bounds
+    if left >= right:
+        return []
+    field = ds.field
+    operational = field("fecha_inicio_operativo_zc")
+    started = (operational < right) | (operational.is_null() & (field("fecha_inicio_zc") < right))
+    productions = previous.rows(
+        "productions",
+        expression=started & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > left)),
+        file_pruning_predicate=(
+            f"(fecha_fin_zf IS NULL OR fecha_fin_zf > timestamp '{left:%Y-%m-%d %H:%M:%S}')"
+            f" AND (fecha_inicio_operativo_zc < timestamp '{right:%Y-%m-%d %H:%M:%S}'"
+            f" OR fecha_inicio_zc < timestamp '{right:%Y-%m-%d %H:%M:%S}')"
+        ),
+        max_rows=budget,
+    )
+    if not productions:
+        return []
+    floor = [("period_start", ">=", left), ("period_start", "<", right)]
+    scopes = {
+        r["scope_id"]: r
+        for r in previous.rows(
+            "publication_scope_status",
+            expression=(field("source").cast("string") == "quality_scores")
+            & (field("period_start") >= left)
+            & (field("period_start") < right),
+            file_pruning_predicate=[*floor, ("source", "=", "quality_scores")],
+            max_rows=budget,
+        )
+    }
+    results = {
+        r["id_resultado"]: (r["corte"], has_official_total(r["formula_version"]))
+        for r in previous.rows(
+            "quality_scores",
+            columns=["id_resultado", "corte", "formula_version"],
+            expression=(field("tipo_ventana").cast("string") == "HOUR")
+            & (field("inicio") >= left)
+            & (field("inicio") < right),
+            file_pruning_predicate=[
+                ("inicio", ">=", left),
+                ("inicio", "<", right),
+                ("tipo_ventana", "=", "HOUR"),
+            ],
+            max_rows=budget,
+        )
+    }
+    ready = SimpleNamespace(manifest={"coverage": coverage})
+    candidates = []
+    for offset in range((right - left) // timedelta(hours=1)):
+        start = left + timedelta(hours=offset)
+        end = start + timedelta(hours=1)
+        owners, _ = canonical_hour(productions, start, end)
+        for identity, production in sorted(owners.items()):
+            if after is not None and (start.isoformat(), identity) <= tuple(after):
+                continue
+            chunk = _clip(production, start, end, end)
+            if chunk is None:
+                continue
+            window = Window(identity, "HOUR", start, end, chunk.cutoff)
+            scope = scopes.get(window.identity)
+            reasons = {
+                r.split(":", 1)[0] for r in ((scope or {}).get("reason_code") or "").split(";")
+            }
+            result = results.get(window.identity)
+            if result == (chunk.cutoff, True) and reasons == {""}:
+                continue
+            targets = {"MIA", "AR", "ZC"}
+            if scope is not None and scope["period_end"] == chunk.cutoff and reasons != {""}:
+                targets = set()
+                if reasons & (MIA_DEPENDENCIES | {"MIA_SOURCE_COVERAGE_PENDING"}):
+                    targets.add("MIA")
+                if reasons & (
+                    AR_REVIEW_REASONS | {AR_COVERAGE_PENDING, "ASSIGNED_CAPACITY_PENDING"}
+                ):
+                    targets.add("AR")
+                if reasons & (ZC_DEPENDENCIES | {"ZC_SOURCE_COVERAGE_PENDING"}):
+                    targets.add("ZC")
+                if "SOURCE_COVERAGE_PENDING" in reasons or window.identity not in results:
+                    targets.update(("MIA", "AR", "ZC"))
+                targets = {c for c in targets if dependency_changed(scope, c)}
+            if not targets:
+                continue
+            prepare(start, chunk.cutoff, origin=production["origen_fenix"])
+            blocked = _component_coverage(ready, production, window, [])
+            if not targets.difference(blocked):
+                continue
+            candidates.append(
+                [identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()]
+            )
+    return candidates
+
+
+def resolved_ar_reviews(previous, snapshot, store, pending, budget, seen):
+    """Resolve legacy source reviews only when the exact event now reaches Gold facts."""
+    from .pipeline import _coverage_ready
+
+    pending_ids = {row.get("source_id") for row in pending if row["source"] == "LISTA_AR"}
+    accepted = {}
+    for event in store.iter_rows("ar_intervals"):
+        identity = event["id_observacion"]
+        if identity in pending_ids:
+            continue
+        begin = event["fecha_on"]
+        end = begin + timedelta(microseconds=1)
+        production = {
+            "id_produccion": event["id_produccion"],
+            "origen_fenix": event["origen_fenix"],
+        }
+        window = Window(event["id_produccion"], "HOUR", begin, end, end)
+        if _coverage_ready(snapshot, production, window, [], {"LISTA_AR"}):
+            accepted[identity] = event["origen_fenix"]
+    if not accepted:
+        return []
+    field = ds.field
+    rows = previous.rows(
+        "publication_scope_status",
+        expression=(field("source").cast("string") == "LISTA_AR")
+        & (field("estado").cast("string") == "WAITING_DEPENDENCY")
+        & (field("reason_code").cast("string") == "SOURCE_REVIEW")
+        & field("evidence_reference").cast("string").isin(list(accepted)),
+        file_pruning_predicate=[
+            ("source", "=", "LISTA_AR"),
+            ("reason_code", "=", "SOURCE_REVIEW"),
+            ("evidence_reference", "in", list(accepted)),
+        ],
+        max_rows=budget,
+    )
+    return [
+        {
+            **row,
+            "estado": "READY",
+            "reason_code": None,
+            "last_successful_discovery": seen,
+        }
+        for row in rows
+        if row["origin"] == accepted[row["evidence_reference"]]
+    ]
 
 
 def retry_closures(
@@ -44,6 +196,7 @@ def retry_closures(
     invalidate=None,
     prepare=None,
     older=None,
+    ar_only=False,
 ):
     from .pipeline import LIVE_FAMILIES, _coverage_ready
 
@@ -123,6 +276,8 @@ def retry_closures(
         ):
             continue
         revised = ar_changed(row, window) if ar_changed else False
+        if ar_only and not revised:
+            continue
         if not revised and row["period_end"] == chunk.cutoff and not coverage_reasons:
             if closed is not None and row["estado"] == "READY":
                 closed.append(window.identity)

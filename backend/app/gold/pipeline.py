@@ -928,7 +928,7 @@ class _SharedHistoryBudget(Exception):
     """The selected projections cannot be held within a single cycle's row budget."""
 
 
-def _shared_history(previous, windows, max_rows, *, clock, decoded):
+def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_before=None):
     """Load only the inputs that the independent Live MIA reuse path consumes."""
     import pyarrow as pa
     import pyarrow.dataset as ds
@@ -943,7 +943,7 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded):
         if not owners or name not in available:
             return
         keys = list(owners)
-        expression = ds.field(field).isin(keys)
+        expression = ds.field(field).cast("string").isin(keys)
         if filter_ is not None:
             expression &= filter_
 
@@ -968,6 +968,21 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded):
 
     productions = {identity: identity for identity in windows}
     load("production_calculation_state", "id_produccion", productions)
+    if recovered_before is not None:
+        recovering = {
+            window.identity: window
+            for group in windows.values()
+            for window in group
+            if window.start < recovered_before
+        }
+        if recovering:
+            starts = [window.start for window in recovering.values()]
+            load(
+                "quality_scores",
+                "id_resultado",
+                {key: window.production_id for key, window in recovering.items()},
+                pruning=(("inicio", ">=", min(starts)), ("inicio", "<=", max(starts))),
+            )
     wanted = {window_key(w.key): w for group in windows.values() for w in group}
     if wanted:
         cutoffs = sorted({w.cutoff for w in wanted.values()})
@@ -1007,7 +1022,7 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded):
         identity: (
             tables,
             {r["id_produccion"]: r for r in tables.get("production_calculation_state", [])},
-            {},
+            {r["id_resultado"]: r for r in tables.get("quality_scores", [])},
         )
         for identity, tables in old.items()
     }
@@ -1453,17 +1468,20 @@ def build(
             ]
         current_keys = {(chunk.production_id, chunk.start) for chunk in hour_plan}
         if isinstance(snapshot, Evidence):
+            owners_by_hour: dict[datetime, dict] = {}
             for identity, left, right, accredited in snapshot.document.get("retry_closures", []):
                 start = datetime.fromisoformat(left)
                 if (identity, start) not in current_keys:
-                    hour_plan.append(
-                        lanes.HourChunk(
-                            identity,
-                            start,
-                            datetime.fromisoformat(right),
-                            datetime.fromisoformat(accredited),
-                        )
-                    )
+                    end = datetime.fromisoformat(right)
+                    target = datetime.fromisoformat(accredited)
+                    if snapshot.document.get("recovery_scan"):
+                        if start not in owners_by_hour:
+                            owners_by_hour[start] = lanes.canonical_hour(prods, start, end)[0]
+                        owner = owners_by_hour[start].get(identity)
+                        chunk = lanes._clip(owner, start, end, end) if owner else None
+                        if chunk is None or chunk.cutoff != target:
+                            continue
+                    hour_plan.append(lanes.HourChunk(identity, start, end, target))
                     current_keys.add((identity, start))
     if review_hour is not None:
         if not isinstance(snapshot, Evidence) or review_hour.cutoff > cutoff:
@@ -1857,6 +1875,9 @@ def build(
                             max_total_rows,
                             clock=history_clock,
                             decoded=history_decoded,
+                            recovered_before=lanes.hour_holding(cutoff)[0]
+                            if score_policy is not None
+                            else None,
                         )
                     except _SharedHistoryBudget:
                         shared_history_fallback = True
@@ -1897,6 +1918,18 @@ def build(
         }
         store.dedupe()
         scope_rows.extend(_pending_scope_rows(pending, snapshot, last_discovery))
+        if (
+            previous is not None
+            and isinstance(snapshot, Evidence)
+            and snapshot.document.get("recovery_scan")
+        ):
+            from .live_hours import resolved_ar_reviews
+
+            scope_rows.extend(
+                resolved_ar_reviews(
+                    previous, snapshot, store, pending, max_total_rows, last_discovery
+                )
+            )
         score_chunks = [chunk for chunk in hour_plan or [] if not chunk.facts_only]
         published.replace_ids = None if chosen is None or facts_only else scoring
         published.hours = (

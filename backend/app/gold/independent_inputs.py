@@ -673,10 +673,102 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 doc["ar_blocked_origins"] = ar_blocked
                 doc["ar_pin"] = ar_pin(doc, silver_refs)
             if (published / "current.json").exists():
-                from .live_hours import ar_revisions, retry_closures
+                from .live_hours import ar_revisions, recover_closures, retry_closures
                 from .publications import Snapshot
 
-                visible = Snapshot.open(published, require_gold_contract=True)
+                visible = Snapshot.open(published, require_gold_contract=True, scoped=True)
+                epoch = live_epoch() if active is None else None
+                recovery = previous
+                if (
+                    epoch is not None
+                    and previous is not None
+                    and previous.document.get("recovery_scan")
+                    and visible.manifest["input_publication_id"] != previous.publication_id
+                ):
+                    # The prior input may have been saved just before a crash.
+                    # Only the published input can advance the recovery cursor.
+                    try:
+                        recovery = Evidence.open(
+                            published / "evidence", visible.manifest["input_publication_id"]
+                        )
+                    except FileNotFoundError:
+                        recovery = None
+
+                @cache
+                def prior_input(identity):
+                    for root in (storage.gold / "inputs", published / "evidence"):
+                        try:
+                            prior = (
+                                previous.document
+                                if previous is not None and identity == previous.publication_id
+                                else Evidence.open(root, identity, families=set()).document
+                            )
+                        except (FileNotFoundError, IntegrityError):
+                            continue
+                        return {
+                            "ar_pin": prior.get("ar_pin"),
+                            "ar_categories": digest(prior.get("ar_categories")),
+                            "ar_attribution_rule": prior.get("ar_attribution_rule"),
+                            "composition": digest(
+                                prior.get("bundle", {}).get("catalog_composition")
+                            ),
+                            "registry": digest(prior.get("registry")),
+                            "silver_refs": prior.get("silver_refs", {}),
+                            "source_vector": prior.get("source_vector", []),
+                        }
+                    return {}
+
+                registry_hash = digest(accepted_registry)
+                composition_hash = digest(composition)
+                categories_hash = digest(ar_categories)
+
+                def dependency_changed(scope, component):
+                    reasons = scope.get("reason_code") or ""
+                    if set(reasons.split(";")) & {
+                        "SOURCE_COVERAGE_PENDING",
+                        f"{component}_SOURCE_COVERAGE_PENDING",
+                    }:
+                        return True  # recover_closures also checks current component coverage.
+                    identity = scope.get("evidence_reference")
+                    before = prior_input(identity) if identity else {}
+                    prior_vector = before.get("source_vector") or []
+                    prior_auxiliary = (
+                        prior_vector[2][0]
+                        if len(prior_vector) > 2
+                        and isinstance(prior_vector[2], list)
+                        and prior_vector[2]
+                        else None
+                    )
+                    composition_changed = (
+                        before.get("composition") != composition_hash
+                        or prior_auxiliary != auxiliary_version[0]
+                        or before.get("registry") != registry_hash
+                    )
+                    if component in {"AR", "ZC"} and composition_changed:
+                        return True
+                    if component == "AR":
+                        return (
+                            before.get("ar_pin") != doc.get("ar_pin")
+                            or before.get("ar_categories") != categories_hash
+                            or before.get("ar_attribution_rule") != ar_attribution_rule
+                        )
+                    families = {
+                        "MIA": ("LISTA_RECH", "LISTA_DEFECTOS", "SIP_MP9_DEFECTO_MIA"),
+                        "ZC": ("CONT_ZC", "MP9_PARAM_MODELO", "SIP_NUMERO_GOTAS_SIMULTANEAS"),
+                    }[component]
+                    return (
+                        any(
+                            before.get("silver_refs", {}).get(f) != silver_refs.get(f)
+                            for f in families
+                        )
+                        or before.get("registry") != registry_hash
+                        or (
+                            component == "MIA"
+                            and "MIA_REFERENCE_PENDING" in reasons
+                            and scope["period_end"] <= horizon
+                        )
+                    )
+
                 doc["closed_hours"] = []
                 changed = None
                 if ar_categories is not None:
@@ -768,11 +860,38 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                                 datetime.fromisoformat(target),
                             ).identity
                         )
-                epoch = live_epoch()
                 if epoch is not None:
+                    doc["recovery_scan"] = True
                     fence = window[0] - timedelta(hours=7)
                     first_hour = epoch.replace(minute=0, second=0, microsecond=0)
-                    cursor = previous.document.get("older_retry_before") if previous else None
+                    recent_after = (
+                        recovery.document.get("recent_retry_after")
+                        if recovery
+                        and recovery.document.get("source_vector") == vector
+                        and recovery.document.get("recent_retry_cutoff") == horizon.isoformat()
+                        else None
+                    )
+                    recent = recover_closures(
+                        visible,
+                        coverage,
+                        (max(first_hour, fence), window[0]),
+                        policy.read_max_rows,
+                        prepare=observed.prepare,
+                        dependency_changed=dependency_changed,
+                        after=recent_after,
+                    )
+                    scheduled = {tuple(r) for r in doc["retry_closures"]}
+                    recent = [r for r in recent if tuple(r) not in scheduled]
+                    doc["retry_closures"].extend(recent[:2])
+                    if recent:
+                        last = recent[:2][-1]
+                        recent_after = [last[1], last[0]]
+                    if recent_after is not None:
+                        doc["recent_retry_cutoff"] = horizon.isoformat()
+                        doc["recent_retry_after"] = recent_after
+                    if len(recent) > 2:
+                        doc["more_hourly_revisions"] = True
+                    cursor = recovery.document.get("older_retry_before") if recovery else None
                     upper = min(fence, datetime.fromisoformat(cursor)) if cursor else fence
                     if upper <= first_hour:
                         upper = fence
@@ -801,12 +920,37 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             ar_changed=older_changed,
                             prepare=observed.prepare,
                             invalidate=old_invalidations,
+                            ar_only=True,
                         )
                         # Old work has its own small allocation after the current hour.
-                        doc["retry_closures"].extend(old[:2])
+                        after = None
+                        if (
+                            recovery
+                            and recovery.document.get("older_retry_before") == upper.isoformat()
+                        ):
+                            after = recovery.document.get("older_retry_after")
+                        discovered = recover_closures(
+                            visible,
+                            coverage,
+                            (lower, upper),
+                            policy.read_max_rows,
+                            prepare=observed.prepare,
+                            dependency_changed=dependency_changed,
+                            after=after,
+                        )
+                        selected = sorted(
+                            {
+                                (r[1], r[0]): r
+                                for r in [*discovered, *old]
+                                if after is None or (r[1], r[0]) > tuple(after)
+                            }.items()
+                        )
+                        doc["retry_closures"].extend(r for _, r in selected[:2])
                         doc["ar_invalidations"].extend(old_invalidations[:2])
-                        more_old = len(old) > 2 or len(old_invalidations) > 2
+                        more_old = len(selected) > 2 or len(old_invalidations) > 2
                         doc["older_retry_before"] = (upper if more_old else lower).isoformat()
+                        if len(selected) > 2:
+                            doc["older_retry_after"] = list(selected[1][0])
                         doc["older_retry_scan"] = more_old or lower > first_hour
                         if more_old:
                             doc["more_hourly_revisions"] = True
