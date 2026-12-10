@@ -54,11 +54,10 @@ def recover_closures(
     productions = previous.rows(
         "productions",
         expression=started & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > left)),
-        file_pruning_predicate=(
-            f"(fecha_fin_zf IS NULL OR fecha_fin_zf > timestamp '{left:%Y-%m-%d %H:%M:%S}')"
-            f" AND (fecha_inicio_operativo_zc < timestamp '{right:%Y-%m-%d %H:%M:%S}'"
-            f" OR fecha_inicio_zc < timestamp '{right:%Y-%m-%d %H:%M:%S}')"
-        ),
+        file_pruning_predicate=[
+            [("fecha_inicio_operativo_zc", "<", right)],
+            [("fecha_inicio_zc", "<", right)],
+        ],
         max_rows=budget,
     )
     if not productions:

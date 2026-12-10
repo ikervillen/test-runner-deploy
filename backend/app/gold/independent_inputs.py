@@ -882,14 +882,16 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     )
                     scheduled = {tuple(r) for r in doc["retry_closures"]}
                     recent = [r for r in recent if tuple(r) not in scheduled]
-                    doc["retry_closures"].extend(recent[:2])
-                    if recent:
-                        last = recent[:2][-1]
+                    recent_limit = min(2, 12 - len(scheduled))
+                    recent_batch = recent[:recent_limit]
+                    doc["retry_closures"].extend(recent_batch)
+                    if recent_batch:
+                        last = recent_batch[-1]
                         recent_after = [last[1], last[0]]
                     if recent_after is not None:
                         doc["recent_retry_cutoff"] = horizon.isoformat()
                         doc["recent_retry_after"] = recent_after
-                    if len(recent) > 2:
+                    if len(recent) > recent_limit and recent_limit:
                         doc["more_hourly_revisions"] = True
                     cursor = recovery.document.get("older_retry_before") if recovery else None
                     upper = min(fence, datetime.fromisoformat(cursor)) if cursor else fence

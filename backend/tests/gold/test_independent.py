@@ -1771,6 +1771,7 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     revised = {
         **doc,
         "ar_pin": "corrected",
+        "recovery_scan": True,
         "ar_attribution_rule": getattr(associations, "AR_ATTRIBUTION_RULE", "test"),
     }
     changes = ar_revisions(
@@ -1790,6 +1791,20 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     run(new.root, output, confirmed_input=new, cutoff=later, **options)
     after = Snapshot.open(output)
     assert after.rows("ar_intervals")
+    accepted_events = {row["id_observacion"] for row in after.rows("ar_intervals")}
+    source_reviews = {
+        row["scope_id"]
+        for row in before.rows("publication_scope_status")
+        if row["source"] == "LISTA_AR"
+        and row["reason_code"] == "SOURCE_REVIEW"
+        and row["evidence_reference"] in accepted_events
+    }
+    assert source_reviews
+    assert source_reviews <= {
+        row["scope_id"]
+        for row in after.rows("publication_scope_status")
+        if row["source"] == "LISTA_AR" and row["estado"] == "READY"
+    }
     assert any(row["tiempo_afectado_us"] > 0 for row in after.rows("ar_window_bases"))
     score = next(row for row in after.rows("quality_scores") if row["corte"] == close)
     components = after.rows("quality_score_components")
