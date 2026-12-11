@@ -76,7 +76,7 @@ def _coverage_ready(
     snapshot, p, window, pending, required=None, *, diagnostics=None, accepted_ar=False
 ):
     from .common import live_epoch
-    from .silver_coverage import covers
+    from .silver_coverage import covers, required_slots
 
     floor = live_epoch()
     coverage_window = window
@@ -107,6 +107,13 @@ def _coverage_ready(
         if family == "LISTA_AR" and any(r.get("ar_event_source") for r in matching):
 
             def absence_pending(row):
+                if "ar_confirmed_cuts" in row:
+                    slots = required_slots(
+                        coverage_window.start, coverage_window.cutoff, row["slot_seconds"]
+                    )
+                    return not accepted_ar and (
+                        not slots or slots[-1] not in row["ar_confirmed_cuts"]
+                    )
                 if accepted_ar or not row.get("ar_absence_pending"):
                     return False
                 horizon = row.get("live_until") or row.get("covered_until")

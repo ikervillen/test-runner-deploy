@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
+
 from app.gold.fragment_index import DEPTH, FragmentIndex
 from app.gold.metrics import Window
 from app.gold.pipeline import _live_mia_samples
@@ -17,6 +19,54 @@ from app.gold.silver_coverage import (
 START = datetime(2026, 11, 25, 8)
 STEP = timedelta(minutes=10)
 FAMILY = "LISTA_DEFECTOS"
+
+
+def test_owner_pin_distinguishes_empty_absent_pending_and_event_silence(tmp_path):
+    from app.gold.pipeline import _coverage_ready
+
+    native = pytest.importorskip("ingesta_delta_lake.pipeline_coverage")
+    end = START + STEP
+    earlier = Window("p", "HOUR", START, end, end)
+    production = {"id_produccion": "p", "origen_fenix": "origin"}
+    source = {"source": FAMILY, "origin": "origin", "estado": "READY"}
+    ar = {"source": "LISTA_AR", "origin": "origin", "estado": "READY", "ar_event_source": True}
+    sources = [source, ar]
+    evidence = SimpleNamespace(manifest={"coverage": sources})
+    root = native.Coverage(tmp_path, None).updated(
+        [("LISTA_AR", "origin", end.isoformat(), [0, "discovery", "swept"])]
+    )
+
+    def prepare(pin):
+        projection = SlotCoverage(
+            sources,
+            seconds=600,
+            indexed={},
+            tables={},
+            index=None,
+            receipts=None,
+            owner=native.Coverage(tmp_path, pin),
+        )
+        projection.prepare(START, end)
+
+    prepare(root)
+    assert not _coverage_ready(evidence, production, earlier, [], {FAMILY})
+    assert _coverage_ready(evidence, production, earlier, [], {"LISTA_AR"})
+    accredited = native.Coverage(tmp_path, root).updated(
+        [(FAMILY, "origin", end.isoformat(), [1, "empty-ack", "empty"])]
+    )
+    prepare(accredited)
+    assert _coverage_ready(evidence, production, earlier, [], {FAMILY})
+    pending = native.Coverage(tmp_path, accredited).updated(
+        [
+            (FAMILY, "origin", end.isoformat(), [2, "later-revision", "pending"]),
+            ("LISTA_AR", "origin", end.isoformat(), [0, "discovery", "pending"]),
+        ]
+    )
+    prepare(pending)
+    assert not _coverage_ready(evidence, production, earlier, [], {FAMILY})
+    assert not _coverage_ready(evidence, production, earlier, [], {"LISTA_AR"})
+    prepare(accredited)
+    assert _coverage_ready(evidence, production, earlier, [], {FAMILY, "LISTA_AR"})
 
 
 def test_silver_exact_empty_attestation_survives_without_bronze(tmp_path):

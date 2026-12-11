@@ -8,7 +8,7 @@ from .evidence import OPERATIONS
 from .fragment_delta import EPOCH
 
 SLOT_FAMILIES = OPERATIONS - {"LISTA_AR"}
-COVERAGE_RULE = "silver-component-evidence-v2"
+COVERAGE_RULE = "silver-owner-coverage-v3"
 OBSERVATION_FAMILIES = {
     "MIA": ("LISTA_DEFECTOS", "LISTA_RECH"),
     "ZC": ("CONT_ZC",),
@@ -193,7 +193,7 @@ class BlankReceipts:
 
 
 class SlotCoverage:
-    def __init__(self, coverage, *, seconds, indexed, tables, index, receipts):
+    def __init__(self, coverage, *, seconds, indexed, tables, index, receipts, owner=None):
         self.seconds = seconds
         self.index = index
         self.roots = {}
@@ -205,6 +205,11 @@ class SlotCoverage:
             if row["source"] in SLOT_FAMILIES and row.get("estado") == "READY"
         }
         self.receipts = receipts
+        self.owner = owner
+        self.events = {row["origin"]: row for row in coverage if row.get("ar_event_source")}
+        if owner is not None:
+            for row in self.events.values():
+                row.update(ar_confirmed_cuts=[], slot_seconds=seconds)
         for name in SLOT_FAMILIES:
             if name in indexed:
                 ref = indexed[name][0]
@@ -242,6 +247,17 @@ class SlotCoverage:
 
     def prepare(self, start, cutoff, *, origin=None, inherited=None):
         slots = tuple(required_slots(start, cutoff, self.seconds))
+        if self.owner is not None and slots:
+            for line, row in self.events.items():
+                if origin is not None and origin != line:
+                    continue
+                known = set(row.get("ar_confirmed_cuts", ()))
+                for end in slots:
+                    stamp = EPOCH + timedelta(seconds=end * self.seconds)
+                    proof = self.owner.lookup("LISTA_AR", line, stamp)
+                    if proof and proof[2] == "swept":
+                        known.add(end)
+                row.update(ar_confirmed_cuts=sorted(known), slot_seconds=self.seconds)
         for (family, line), row in self.coverage.items():
             if origin is not None and line != origin:
                 continue
@@ -252,6 +268,17 @@ class SlotCoverage:
                 if key in self.examined and slot not in prior:
                     continue
                 self.examined.add(key)
+                if self.owner is not None:
+                    stamp = EPOCH + timedelta(seconds=self.seconds * slot)
+                    proof = self.owner.lookup(family, line, stamp)
+                    if proof and (
+                        proof[2] == "empty"
+                        or (proof[2] == "data" and self.observed(family, line, slot))
+                    ):
+                        known.add(slot)
+                    else:
+                        known.discard(slot)
+                    continue
                 observed = self.observed(family, line, slot)
                 capture = self.receipts.entry(family, line, slot)
                 pending_revision = (

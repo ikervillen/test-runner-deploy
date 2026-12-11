@@ -21,6 +21,8 @@ from .producer import FAMILIES, _apply_horizon, _apply_live, auxiliary
 from .series_handover import RELATION, apply_series_handover, recent_relations
 from .silver_coverage import (
     COVERAGE_RULE,
+    EPOCH,
+    OBSERVATION_FAMILIES,
     SLOT_FAMILIES,
     BlankReceipts,
     SlotCoverage,
@@ -260,9 +262,14 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         historical_gold = None
     if active is not None:
         historical_gold = active["history"]
+    coverage_owner = None
+    if lane == "live" and own.manifest.get("coverage_root"):
+        from ingesta_delta_lake.pipeline_coverage import Coverage
+
+        coverage_owner = Coverage(storage.exchange / "silver", own.manifest["coverage_root"])
     ar_blocked = (
         ar_blocked_origins(storage, own.manifest, config, policy.latency_seconds)
-        if lane == "live"
+        if lane == "live" and coverage_owner is None
         else None
     )
     vector = [s.manifest["publication_id"] for s in snapshots]
@@ -611,6 +618,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     recovery_stats: dict = {}
     if lane == "live":
         doc["ar_semantic_pin"] = semantic_ar_pin
+        if coverage_owner is not None:
+            doc["silver_coverage_root"] = coverage_owner.ref
         doc["ar_unit_rule"] = AR_UNIT_RULE
         doc["score_config_id"] = score_config_id
         full_families = OPERATIONS - incremental_families
@@ -634,63 +643,68 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         doc["coverage_rule"] = COVERAGE_RULE
         if horizon:
             window = (hour_holding(horizon)[0], horizon)
-            receipts = BlankReceipts(
-                storage.gold / "inputs" / "coverage-slots-v2" / digest(own.manifest["identity"]),
-                policy.window_seconds,
-                persist=active is None,
-            )
-            # Gold can recover an older reconciliation pin. Never regress a newer receipt
-            # index with capture acknowledgements belonging to a frozen Silver input.
-            after = (
-                previous.document.get("receipt_cursor")
-                if previous
-                and previous.document.get("coverage_rule") == COVERAGE_RULE
-                and not previous.document.get("receipt_frozen")
-                and active is None
-                else None
-            )
-            receipt_cursor = (
-                min(cursor, after + min(512, max(256, policy.live_batch_files)))
-                if after is not None
-                else cursor
-            )
-            receipt_vector = digest(
-                [
-                    receipt_cursor,
+            receipts = None
+            if coverage_owner is None:
+                receipts = BlankReceipts(
+                    storage.gold
+                    / "inputs"
+                    / "coverage-slots-v2"
+                    / digest(own.manifest["identity"]),
+                    policy.window_seconds,
+                    persist=active is None,
+                )
+                # Gold can recover an older reconciliation pin. Never regress a newer receipt
+                # index with capture acknowledgements belonging to a frozen Silver input.
+                after = (
+                    previous.document.get("receipt_cursor")
+                    if previous
+                    and previous.document.get("coverage_rule") == COVERAGE_RULE
+                    and not previous.document.get("receipt_frozen")
+                    and active is None
+                    else None
+                )
+                receipt_cursor = (
+                    min(cursor, after + min(512, max(256, policy.live_batch_files)))
+                    if after is not None
+                    else cursor
+                )
+                receipt_vector = digest(
                     [
+                        receipt_cursor,
                         [
-                            family,
-                            slot_receipts(own, family),
-                        ]
-                        for family in sorted(SLOT_FAMILIES)
-                    ],
-                ]
-            )
-            if (
-                active is not None
-                or previous is None
-                or (
-                    previous.document.get("receipt_frozen")
-                    or previous.document.get("receipt_vector") != receipt_vector
+                            [
+                                family,
+                                slot_receipts(own, family),
+                            ]
+                            for family in sorted(SLOT_FAMILIES)
+                        ],
+                    ]
                 )
-            ):
-                receipts.update(
-                    *confirmed_blanks(
-                        storage,
-                        own,
-                        policy,
-                        receipts=receipts,
-                        after=after,
-                        through=receipt_cursor if active is None else None,
+                if (
+                    active is not None
+                    or previous is None
+                    or (
+                        previous.document.get("receipt_frozen")
+                        or previous.document.get("receipt_vector") != receipt_vector
                     )
+                ):
+                    receipts.update(
+                        *confirmed_blanks(
+                            storage,
+                            own,
+                            policy,
+                            receipts=receipts,
+                            after=after,
+                            through=receipt_cursor if active is None else None,
+                        )
+                    )
+                doc["receipt_cursor"] = receipt_cursor
+                doc["receipt_frozen"] = active is not None
+                doc["receipt_vector"] = (
+                    previous.document.get("receipt_vector")
+                    if active is not None and previous
+                    else receipt_vector
                 )
-            doc["receipt_cursor"] = receipt_cursor
-            doc["receipt_frozen"] = active is not None
-            doc["receipt_vector"] = (
-                previous.document.get("receipt_vector")
-                if active is not None and previous
-                else receipt_vector
-            )
             observed = SlotCoverage(
                 coverage,
                 seconds=policy.window_seconds,
@@ -698,6 +712,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 tables=tables,
                 index=previous.index if previous else None,
                 receipts=receipts,
+                owner=coverage_owner,
             )
             inherited = (
                 {
@@ -708,7 +723,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     and previous.document["silver_refs"][r["source"]]
                     == silver_refs.get(r["source"])
                 }
-                if previous
+                if previous and coverage_owner is None
                 else {}
             )
             observed.prepare(window[0] - timedelta(hours=1), horizon, inherited=inherited)
@@ -767,6 +782,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             continue
                         return {
                             "coverage_rule": prior.get("coverage_rule"),
+                            "silver_coverage_root": prior.get("silver_coverage_root"),
                             "coverage": prior.get("coverage", ()),
                             "ar_pin": prior.get("ar_pin"),
                             "ar_categories": digest(prior.get("ar_categories")),
@@ -799,7 +815,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     origin = production["origen_fenix"]
                     inherited = {}
                     slots = required_slots(hour.start, hour.cutoff, policy.window_seconds)
-                    for row in before.get("coverage", ()):
+                    for row in before.get("coverage", ()) if coverage_owner is None else ():
                         family = row["source"]
                         if (
                             row.get("origin") != origin
@@ -851,16 +867,38 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 categories_hash = digest(ar_categories)
 
                 def dependency_changed(scope, component):
-                    reasons = scope.get("reason_code") or ""
-                    if set(reasons.split(";")) & {
+                    reasons = set((scope.get("reason_code") or "").split(";"))
+                    needs_coverage = reasons & {
                         "SOURCE_COVERAGE_PENDING",
                         f"{component}_SOURCE_COVERAGE_PENDING",
-                    }:
-                        return True  # recover_closures also checks current component coverage.
+                    }
+                    if needs_coverage and coverage_owner is None:
+                        return True
                     identity = scope.get("evidence_reference")
                     before = prior_input(identity) if identity else {}
                     if before and before["coverage_rule"] != COVERAGE_RULE:
                         return True
+                    if needs_coverage and coverage_owner is not None:
+                        old_root = before.get("silver_coverage_root")
+                        if old_root != coverage_owner.ref:
+                            from ingesta_delta_lake.pipeline_coverage import Coverage
+
+                            previous_owner = Coverage(storage.exchange / "silver", old_root)
+                            slots = required_slots(
+                                scope["period_start"], scope["period_end"], policy.window_seconds
+                            )
+                            if component == "AR":
+                                slots = slots[-1:]
+                            families = OBSERVATION_FAMILIES.get(component, ("LISTA_AR",))
+                            for slot in slots:
+                                stamp = EPOCH + timedelta(seconds=slot * policy.window_seconds)
+                                for family in families:
+                                    key = family, scope["origin"], stamp
+                                    old = None
+                                    with suppress(OSError, ValueError, IntegrityError):
+                                        old = previous_owner.lookup(*key)
+                                    if old != coverage_owner.lookup(*key):
+                                        return True
                     prior_vector = before.get("source_vector") or []
                     prior_auxiliary = (
                         prior_vector[2][0]
@@ -969,6 +1007,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     invalidate=invalidations,
                     prepare=observed.prepare,
                     ar_observed=ar_observed,
+                    ar_only=coverage_owner is not None and epoch is not None,
                 )
                 priority = []
                 first_hour = None
