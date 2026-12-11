@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 
 from .ar_units import affected_intervals, continuity
 from .common import IntegrityError, PendingBasis, digest
+from .context import capacity_start
 
 AR_CATEGORIES = ("Critico", "Grave", "Mayor", "Menor", "Leve")
 
@@ -229,12 +230,7 @@ def ar_bases(
         key=lambda r: r["vigente_desde"],
     )
     production = production or {}
-    accredited_starts = [
-        value
-        for name in ("fecha_inicio_operativo_zc", "fecha_inicio_zf")
-        if (value := production.get(name)) is not None
-    ]
-    left_limit = max(window.start, min(accredited_starts)) if accredited_starts else window.start
+    left_limit = max(window.start, capacity_start(production) or window.start)
     cursor, available = left_limit, 0
     for row in pieces:
         left, right = (

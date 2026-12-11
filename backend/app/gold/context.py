@@ -12,6 +12,17 @@ def stamp(value):
     return datetime.fromisoformat(value) if isinstance(value, str) else value
 
 
+def capacity_start(production):
+    return min(
+        (
+            stamp(value)
+            for name in ("fecha_inicio_operativo_zc", "fecha_inicio_zf")
+            if (value := production.get(name)) is not None
+        ),
+        default=None,
+    )
+
+
 def capacity_revisions(rows: list[dict], previous: list[dict]) -> list[dict]:
     """A late closure is the same episode with a higher material revision."""
     accepted = {r["id_capacidad"]: r for r in previous}
@@ -167,11 +178,12 @@ def capacity(
             ],
             key=lambda r: stamp(r["fecha_on"]),
         )
-        if not params or p["fecha_inicio_operativo_zc"] is None:
+        physical_start = capacity_start(p)
+        if not params or physical_start is None:
             pending.append(issue("production_capacity", "PARAMETERS_OR_BOUNDARY_MISSING", identity))
             continue
         for param in params:
-            start = max(stamp(param["fecha_on"]), p["fecha_inicio_operativo_zc"])
+            start = max(stamp(param["fecha_on"]), physical_start)
             ends = [stamp(param["fecha_off"]), p["fecha_fin_zf"]]
             end = min((value for value in ends if value is not None), default=None)
             physical = sorted(

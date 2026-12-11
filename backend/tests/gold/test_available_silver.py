@@ -12,12 +12,16 @@ from app.factory import create_app
 from app.gold.independent_inputs import cutoff
 from app.gold.pipeline import run
 from app.gold.publications import Snapshot
+from app.gold.scoring import has_official_total
 
 from .test_independent import industrial_evidence, save
 from .test_pipeline import CUTOFF, START, bundle
 
 
-def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_path, monkeypatch):
+@pytest.mark.parametrize("confirm_event_silence", [False, True])
+def test_live_scores_the_stored_slot_and_the_api_returns_every_component(
+    tmp_path, monkeypatch, confirm_event_silence
+):
     from app.gold.common import read_json
 
     native = pytest.importorskip("ingesta_delta_lake")
@@ -35,15 +39,25 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
         dict(row, live_until=stale.isoformat(), covered_until=target.isoformat())
         for row in evidence.manifest["coverage"]
     ]
+    for row in coverage:
+        if confirm_event_silence and row["source"] == "LISTA_AR":
+            row.update(
+                ar_event_source=True,
+                ar_absence_pending=True,
+                ar_discovered_through=(target - timedelta(minutes=10)).isoformat(),
+            )
     old_end = START + timedelta(hours=1)
+    retries = (
+        []
+        if confirm_event_silence
+        else [["production-0", START.isoformat(), old_end.isoformat(), old_end.isoformat()]]
+    )
     evidence = save(
         evidence.root,
         dict(
             evidence.document,
             coverage=coverage,
-            retry_closures=[
-                ["production-0", START.isoformat(), old_end.isoformat(), old_end.isoformat()]
-            ],
+            retry_closures=retries,
         ),
         {
             ref["name"]: evidence.table(ref["name"], max_rows=100000)
@@ -71,6 +85,32 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
     scores = [row for row in published.rows("quality_scores") if row["corte"] == target]
     assert scores
     current = scores[0]
+    if confirm_event_silence:
+        provisional = current
+        assert not has_official_total(provisional["formula_version"])
+        for row in coverage:
+            if row["source"] == "LISTA_AR":
+                row["ar_discovered_through"] = target.isoformat()
+        evidence = save(
+            evidence.root,
+            dict(evidence.document, coverage=coverage),
+            {
+                ref["name"]: evidence.table(ref["name"], max_rows=100000)
+                for ref in evidence.manifest["tables"]
+            },
+            window_seconds=600,
+            reuse=evidence,
+        )
+        updated = run(evidence.root, output, confirmed_input=evidence, **options)
+        assert updated["status"] == "PUBLISHED"
+        published = Snapshot.open(output, require_gold_contract=True)
+        current = next(
+            row
+            for row in published.rows("quality_scores")
+            if row["id_resultado"] == provisional["id_resultado"]
+        )
+        assert has_official_total(current["formula_version"])
+        assert current["total_penalty"] == provisional["total_penalty"] == 130.0
     rows = [
         row
         for row in published.rows("quality_score_components")
@@ -114,7 +154,8 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
     )
     assert zc["actual_percent"] == 95.0
     assert zc["score"] == 0.0
-    assert any(row["corte"] == old_end for row in published.rows("quality_scores"))
+    if not confirm_event_silence:
+        assert any(row["corte"] == old_end for row in published.rows("quality_scores"))
 
     class Clock(datetime):
         @classmethod
@@ -139,7 +180,8 @@ def test_live_scores_the_stored_slot_and_the_api_returns_every_component(tmp_pat
     assert delivered[0]["contributions"] == components
     assert set(delivered[0]["component_states"]) >= set(components)
     assert all(delivered[0]["component_states"][name] == "READY" for name in components)
-
+    assert delivered[0]["total_penalty"] == 130.0
+    assert delivered[0]["partial_subtotal"] is None
     repeated = run(evidence.root, output, confirmed_input=evidence, **options)
     assert repeated["status"] == "UNCHANGED"
     assert Snapshot.open(output).publication_id == published.publication_id

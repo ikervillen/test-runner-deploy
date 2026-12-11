@@ -21,7 +21,7 @@ STEP = timedelta(minutes=10)
 FAMILY = "LISTA_DEFECTOS"
 
 
-def test_owner_pin_distinguishes_empty_absent_pending_and_event_silence(tmp_path):
+def test_incomplete_migration_preserves_exact_silver_slots_and_older_ar_silence(tmp_path):
     from app.gold.pipeline import _coverage_ready
 
     native = pytest.importorskip("ingesta_delta_lake.pipeline_coverage")
@@ -29,12 +29,21 @@ def test_owner_pin_distinguishes_empty_absent_pending_and_event_silence(tmp_path
     earlier = Window("p", "HOUR", START, end, end)
     production = {"id_produccion": "p", "origen_fenix": "origin"}
     source = {"source": FAMILY, "origin": "origin", "estado": "READY"}
-    ar = {"source": "LISTA_AR", "origin": "origin", "estado": "READY", "ar_event_source": True}
+    ar = {
+        "source": "LISTA_AR",
+        "origin": "origin",
+        "estado": "READY",
+        "ar_event_source": True,
+        "ar_absence_pending": True,
+        "ar_discovered_through": (end + STEP).isoformat(),
+    }
     sources = [source, ar]
     evidence = SimpleNamespace(manifest={"coverage": sources})
     root = native.Coverage(tmp_path, None).updated(
-        [("LISTA_AR", "origin", end.isoformat(), [0, "discovery", "swept"])]
+        [("CONT_ZC", "other-origin", end.isoformat(), [1, "other-receipt", "data"])]
     )
+    receipts = BlankReceipts(tmp_path / "legacy", 600, persist=False)
+    inherited = {}
 
     def prepare(pin):
         projection = SlotCoverage(
@@ -43,14 +52,21 @@ def test_owner_pin_distinguishes_empty_absent_pending_and_event_silence(tmp_path
             indexed={},
             tables={},
             index=None,
-            receipts=None,
+            receipts=receipts,
             owner=native.Coverage(tmp_path, pin),
         )
-        projection.prepare(START, end)
+        projection.prepare(START, end, inherited=inherited)
 
     prepare(root)
     assert not _coverage_ready(evidence, production, earlier, [], {FAMILY})
     assert _coverage_ready(evidence, production, earlier, [], {"LISTA_AR"})
+    inherited[FAMILY, "origin"] = {slot_number(end, 600)}
+    prepare(root)
+    assert _coverage_ready(evidence, production, earlier, [], {FAMILY})
+    inherited.clear()
+    receipts.add_attestations(FAMILY, [(1, "empty-ack", "origin", end.isoformat(), 2)])
+    prepare(root)
+    assert _coverage_ready(evidence, production, earlier, [], {FAMILY})
     accredited = native.Coverage(tmp_path, root).updated(
         [(FAMILY, "origin", end.isoformat(), [1, "empty-ack", "empty"])]
     )
@@ -59,12 +75,16 @@ def test_owner_pin_distinguishes_empty_absent_pending_and_event_silence(tmp_path
     pending = native.Coverage(tmp_path, accredited).updated(
         [
             (FAMILY, "origin", end.isoformat(), [2, "later-revision", "pending"]),
-            ("LISTA_AR", "origin", end.isoformat(), [0, "discovery", "pending"]),
         ]
     )
     prepare(pending)
     assert not _coverage_ready(evidence, production, earlier, [], {FAMILY})
+    assert _coverage_ready(evidence, production, earlier, [], {"LISTA_AR"})
+    ar["ar_review_intervals"] = [(START.isoformat(), None)]
     assert not _coverage_ready(evidence, production, earlier, [], {"LISTA_AR"})
+    ar["ar_review_intervals"] = []
+    later = Window("p", "HOUR", end, end + 2 * STEP, end + 2 * STEP)
+    assert not _coverage_ready(evidence, production, later, [], {"LISTA_AR"})
     prepare(accredited)
     assert _coverage_ready(evidence, production, earlier, [], {FAMILY, "LISTA_AR"})
 
@@ -524,10 +544,15 @@ def test_event_intake_health_uses_discovery_age_and_silver_pin_not_csv_age(tmp_p
         "pin": digest(["ar", 230, [None] * 4]),
         "discovered_at": clock.isoformat(),
         "blocked_origins": ["AV23"],
+        "producer_cut": START.isoformat(),
+        "discovered_through": dict.fromkeys(("AV21", "AV23"), START.isoformat()),
     }
     atomic_json(tmp_path / "ar-intake.json", status)
     assert ar_blocked_origins(storage, manifest, config, 300, now=clock) == ["AV23"]
     assert ar_blocked_origins(storage, manifest, config, 300, now=clock + STEP) is None
+    frontiers = {}
+    ar_blocked_origins(storage, manifest, config, 300, now=clock + STEP, discovered=frontiers)
+    assert frontiers == {"AV21": START, "AV23": START - datetime.resolution}
     manifest["tables"]["LISTA_AR"]["version"] = 231
     assert ar_blocked_origins(storage, manifest, config, 300, now=clock) == ["AV23"]
 

@@ -114,7 +114,12 @@ def _coverage_ready(
                     return not accepted_ar and (
                         not slots or slots[-1] not in row["ar_confirmed_cuts"]
                     )
-                if accepted_ar or not row.get("ar_absence_pending"):
+                if accepted_ar:
+                    return False
+                discovery = row.get("ar_discovered_through")
+                if discovery is not None:
+                    return coverage_window.cutoff > context.stamp(discovery)
+                if not row.get("ar_absence_pending"):
                     return False
                 horizon = row.get("live_until") or row.get("covered_until")
                 closed = coverage_window.cutoff == coverage_window.end
@@ -136,7 +141,7 @@ def _coverage_ready(
                     return False
                 diagnostics[family] = (
                     "AR_DISCOVERY_UNCONFIRMED"
-                    if all(r.get("ar_absence_pending") for r in matching)
+                    if all(absence_pending(r) for r in matching if r.get("ar_event_source"))
                     else "AR_REVIEW_INTERVAL"
                 )
                 missing = True
@@ -820,7 +825,11 @@ def _score_production(
                 else None
             )
             if component_coverage is not None and w.cutoff < w.end:
-                for component, groups in (("MIA", mia_facts), ("ZC", (tables["zc_observations"],))):
+                assigned_zc = by_zc[p["id_produccion"]]
+                zc_facts = [
+                    row for row in tables["zc_observations"] if row["id_observacion"] in assigned_zc
+                ]
+                for component, groups in (("MIA", mia_facts), ("ZC", (zc_facts,))):
                     if not component_coverage.get(component, "").endswith("NOT_APPLICABLE") and any(
                         row["periodo_inicio"] < w.cutoff < row["periodo_fin"]
                         for rows in groups

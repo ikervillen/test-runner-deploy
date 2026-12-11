@@ -628,6 +628,12 @@ def test_capacity_uses_both_accredited_machine_validities():
     )
     with pytest.raises(IntegrityError, match="does not cover"):
         ar_bases([], capacities[:1], window(), production=production)
+    # The ZF boundary can be independently accredited before the operative
+    # ZC check. The parameters and physical machine are valid throughout.
+    production.update(fecha_inicio_operativo_zc=middle, fecha_inicio_zf=START)
+    recovered, pending = capacity_timeline([production], parameters, machines, drops)
+    assert not pending
+    assert recovered == capacities
 
 
 def test_day_of_live_cuts_keeps_numeric_subtotals_when_late_evidence_closes_the_hour():

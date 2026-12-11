@@ -8,7 +8,7 @@ from .evidence import OPERATIONS
 from .fragment_delta import EPOCH
 
 SLOT_FAMILIES = OPERATIONS - {"LISTA_AR"}
-COVERAGE_RULE = "silver-owner-coverage-v3"
+COVERAGE_RULE = "silver-owner-coverage-v4"
 OBSERVATION_FAMILIES = {
     "MIA": ("LISTA_DEFECTOS", "LISTA_RECH"),
     "ZC": ("CONT_ZC",),
@@ -153,16 +153,20 @@ def confirmed_blanks(storage, snapshot, policy, *, receipts=None, after=None, th
 class BlankReceipts:
     """Compact per-day index of verified empty captures, outside the worker checkpoint."""
 
-    def __init__(self, root, seconds, *, persist=True):
+    def __init__(self, root, seconds, *, persist=True, read_existing=None):
         self.root, self.seconds = root, seconds
         self.persist = persist
+        self.read_existing = persist if read_existing is None else read_existing
         self.pages = {}
 
     def page(self, slot):
         day = (EPOCH + timedelta(seconds=self.seconds * slot)).date().isoformat()
         if day not in self.pages:
             path = self.root / f"{day}.json"
-            self.pages[day] = (path, read_json(path) if self.persist and path.is_file() else {})
+            self.pages[day] = (
+                path,
+                read_json(path) if self.read_existing and path.is_file() else {},
+            )
         return self.pages[day]
 
     def confirmed(self, family, origin, slot):
@@ -180,7 +184,10 @@ class BlankReceipts:
             key = f"{family}:{origin}:{slot}"
             prior = page.get(key)
             capture = verified.get((family, origin, slot)) == newest
-            if prior and (prior[0] > sequence or (prior[:2] == [sequence, newest] and prior[3])):
+            if prior and (
+                prior[0] > sequence
+                or (prior[:2] == [sequence, newest] and (prior[2] or prior[3:4] == [True]))
+            ):
                 continue
             value = [sequence, newest, capture, (family, origin, slot) in verified]
             if prior == value:
@@ -190,6 +197,18 @@ class BlankReceipts:
         for path, page in edits.items() if self.persist else ():
             path.parent.mkdir(parents=True, exist_ok=True)
             atomic_json(path, page)
+
+    def add_attestations(self, family, receipts):
+        seen, verified = {}, {}
+        for sequence, identity, origin, stamp, confirmed in receipts:
+            key = family, origin, slot_number(datetime.fromisoformat(stamp), self.seconds)
+            if sequence > seen.get(key, (-1, ""))[0]:
+                seen[key] = sequence, identity
+                if confirmed == 2:
+                    verified[key] = identity
+                else:
+                    verified.pop(key, None)
+        self.update(seen, verified)
 
 
 class SlotCoverage:
@@ -206,10 +225,6 @@ class SlotCoverage:
         }
         self.receipts = receipts
         self.owner = owner
-        self.events = {row["origin"]: row for row in coverage if row.get("ar_event_source")}
-        if owner is not None:
-            for row in self.events.values():
-                row.update(ar_confirmed_cuts=[], slot_seconds=seconds)
         for name in SLOT_FAMILIES:
             if name in indexed:
                 ref = indexed[name][0]
@@ -247,17 +262,6 @@ class SlotCoverage:
 
     def prepare(self, start, cutoff, *, origin=None, inherited=None):
         slots = tuple(required_slots(start, cutoff, self.seconds))
-        if self.owner is not None and slots:
-            for line, row in self.events.items():
-                if origin is not None and origin != line:
-                    continue
-                known = set(row.get("ar_confirmed_cuts", ()))
-                for end in slots:
-                    stamp = EPOCH + timedelta(seconds=end * self.seconds)
-                    proof = self.owner.lookup("LISTA_AR", line, stamp)
-                    if proof and proof[2] == "swept":
-                        known.add(end)
-                row.update(ar_confirmed_cuts=sorted(known), slot_seconds=self.seconds)
         for (family, line), row in self.coverage.items():
             if origin is not None and line != origin:
                 continue
@@ -271,16 +275,16 @@ class SlotCoverage:
                 if self.owner is not None:
                     stamp = EPOCH + timedelta(seconds=self.seconds * slot)
                     proof = self.owner.lookup(family, line, stamp)
-                    if proof and (
-                        proof[2] == "empty"
-                        or (proof[2] == "data" and self.observed(family, line, slot))
-                    ):
-                        known.add(slot)
-                    else:
-                        known.discard(slot)
-                    continue
+                    if proof is not None:
+                        if proof[2] == "empty" or (
+                            proof[2] == "data" and self.observed(family, line, slot)
+                        ):
+                            known.add(slot)
+                        else:
+                            known.discard(slot)
+                        continue
                 observed = self.observed(family, line, slot)
-                capture = self.receipts.entry(family, line, slot)
+                capture = self.receipts.entry(family, line, slot) if self.receipts else None
                 pending_revision = (
                     capture is not None
                     and len(capture) > 3
@@ -291,12 +295,7 @@ class SlotCoverage:
                 if pending_revision:
                     known.discard(slot)
                     continue
-                if (
-                    observed
-                    or self.receipts.confirmed(family, line, slot)
-                    or slot in prior
-                    or slot in known
-                ):
+                if observed or (capture and capture[2]) or slot in prior or slot in known:
                     known.add(slot)
             row["confirmed_slots"] = sorted(known)
             row["slot_seconds"] = self.seconds

@@ -66,7 +66,7 @@ def ar_reference_controls(manifest):
     }
 
 
-def ar_blocked_origins(storage, manifest, config, latency, *, now=None):
+def ar_blocked_origins(storage, manifest, config, latency, *, now=None, discovered=None):
     """Discovery health qualifies absence; Silver owns accepted AR and its references."""
     from .common import read_json
 
@@ -76,11 +76,23 @@ def ar_blocked_origins(storage, manifest, config, latency, *, now=None):
         age = (now or datetime.now(UTC)) - datetime.fromisoformat(status["discovered_at"])
         blocked = status["blocked_origins"]
         if (
-            status["identity"] == manifest["identity"]
-            and isinstance(blocked, list)
-            and all(origin in origins for origin in blocked)
-            and 0 <= age.total_seconds() < latency
+            status["identity"] != manifest["identity"]
+            or not isinstance(blocked, list)
+            or any(origin not in origins for origin in blocked)
         ):
+            return None
+        if discovered is not None:
+            cut = status.get("producer_cut")
+            for origin, until in status.get("discovered_through", {}).items():
+                if origin in origins:
+                    instant = datetime.fromisoformat(until)
+                    if instant.tzinfo is None:
+                        discovered[origin] = (
+                            min(instant, datetime.fromisoformat(cut) - datetime.resolution)
+                            if cut is not None and origin in blocked
+                            else instant
+                        )
+        if 0 <= age.total_seconds() < latency:
             return sorted(set(blocked))
     except (OSError, ValueError, TypeError, KeyError):
         pass
@@ -267,9 +279,16 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         from ingesta_delta_lake.pipeline_coverage import Coverage
 
         coverage_owner = Coverage(storage.exchange / "silver", own.manifest["coverage_root"])
+    ar_discovered = {}
     ar_blocked = (
-        ar_blocked_origins(storage, own.manifest, config, policy.latency_seconds)
-        if lane == "live" and coverage_owner is None
+        ar_blocked_origins(
+            storage,
+            own.manifest,
+            config,
+            policy.latency_seconds,
+            discovered=ar_discovered if active is None else None,
+        )
+        if lane == "live"
         else None
     )
     vector = [s.manifest["publication_id"] for s in snapshots]
@@ -284,8 +303,16 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     previous = None
     if (storage.gold / "inputs" / "current.json").exists():
         previous = Evidence.open(storage.gold / "inputs")
+        previous_horizon = _source_horizon(previous.manifest["coverage"])
+        advanced_discovery = previous_horizon is not None and any(
+            (until := ar_discovered.get(row.get("origin"))) is not None
+            and row.get("ar_discovered_through") != min(until, previous_horizon).isoformat()
+            for row in previous.document["coverage"]
+            if row["source"] == "LISTA_AR"
+        )
         if (
             previous.document.get("source_vector") == vector
+            and not advanced_discovery
             and previous.document.get("ar_attribution_rule") == ar_attribution_rule
             and previous.document.get("ar_reference_controls") == ar_controls
             and previous.document.get("ar_semantic_pin") == semantic_ar_pin
@@ -643,16 +670,18 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         doc["coverage_rule"] = COVERAGE_RULE
         if horizon:
             window = (hour_holding(horizon)[0], horizon)
-            receipts = None
+            for row in coverage:
+                if row["source"] == "LISTA_AR" and row["origin"] in ar_discovered:
+                    row["ar_discovered_through"] = min(
+                        horizon, ar_discovered[row["origin"]]
+                    ).isoformat()
+            receipts = BlankReceipts(
+                storage.gold / "inputs" / "coverage-slots-v2" / digest(own.manifest["identity"]),
+                policy.window_seconds,
+                persist=active is None and coverage_owner is None,
+                read_existing=active is None,
+            )
             if coverage_owner is None:
-                receipts = BlankReceipts(
-                    storage.gold
-                    / "inputs"
-                    / "coverage-slots-v2"
-                    / digest(own.manifest["identity"]),
-                    policy.window_seconds,
-                    persist=active is None,
-                )
                 # Gold can recover an older reconciliation pin. Never regress a newer receipt
                 # index with capture acknowledgements belonging to a frozen Silver input.
                 after = (
@@ -705,6 +734,10 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     if active is not None and previous
                     else receipt_vector
                 )
+            else:
+                # The last legacy Silver pin still contains exact empty attestations.
+                for family in SLOT_FAMILIES:
+                    receipts.add_attestations(family, slot_receipts(own, family))
             observed = SlotCoverage(
                 coverage,
                 seconds=policy.window_seconds,
@@ -723,7 +756,10 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     and previous.document["silver_refs"][r["source"]]
                     == silver_refs.get(r["source"])
                 }
-                if previous and coverage_owner is None
+                if previous
+                and (
+                    active is None or own.manifest["publication_id"] in previous.document["sources"]
+                )
                 else {}
             )
             observed.prepare(window[0] - timedelta(hours=1), horizon, inherited=inherited)
@@ -815,7 +851,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     origin = production["origen_fenix"]
                     inherited = {}
                     slots = required_slots(hour.start, hour.cutoff, policy.window_seconds)
-                    for row in before.get("coverage", ()) if coverage_owner is None else ():
+                    for row in before.get("coverage", ()):
                         family = row["source"]
                         if (
                             row.get("origin") != origin
@@ -865,6 +901,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 registry_hash = digest(accepted_registry)
                 composition_hash = digest(composition)
                 categories_hash = digest(ar_categories)
+                ar_coverage = {
+                    row["origin"]: row for row in coverage if row["source"] == "LISTA_AR"
+                }
 
                 def dependency_changed(scope, component):
                     reasons = set((scope.get("reason_code") or "").split(";"))
@@ -878,6 +917,25 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     before = prior_input(identity) if identity else {}
                     if before and before["coverage_rule"] != COVERAGE_RULE:
                         return True
+                    if needs_coverage and component == "AR":
+                        origin = scope["origin"]
+                        old = next(
+                            (
+                                row
+                                for row in before.get("coverage", ())
+                                if row["source"] == "LISTA_AR" and row["origin"] == origin
+                            ),
+                            {},
+                        )
+                        current = ar_coverage.get(origin, {})
+                        return any(
+                            old.get(key) != current.get(key)
+                            for key in (
+                                "ar_absence_pending",
+                                "ar_discovered_through",
+                                "ar_review_intervals",
+                            )
+                        ) or before.get("ar_pin") != doc.get("ar_pin")
                     if needs_coverage and coverage_owner is not None:
                         old_root = before.get("silver_coverage_root")
                         if old_root != coverage_owner.ref:
@@ -887,9 +945,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             slots = required_slots(
                                 scope["period_start"], scope["period_end"], policy.window_seconds
                             )
-                            if component == "AR":
-                                slots = slots[-1:]
-                            families = OBSERVATION_FAMILIES.get(component, ("LISTA_AR",))
+                            families = OBSERVATION_FAMILIES[component]
                             for slot in slots:
                                 stamp = EPOCH + timedelta(seconds=slot * policy.window_seconds)
                                 for family in families:
@@ -1066,6 +1122,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         different_pin = (
                             acknowledged.get("source_vector") != vector
                             or acknowledged.get("coverage_rule") != COVERAGE_RULE
+                            or advanced_discovery
                         )
                         recent_after = (
                             acknowledged.get("recent_retry_after")
@@ -1121,7 +1178,15 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         )
                 if first_hour is not None:
                     fence = window[0] - timedelta(hours=7)
-                    cursor = recovery.document.get("older_retry_before") if recovery else None
+                    cursor = (
+                        recovery.document.get("older_retry_before")
+                        if recovery
+                        and (
+                            coverage_owner is None
+                            or recovery.document.get("coverage_rule") == COVERAGE_RULE
+                        )
+                        else None
+                    )
                     upper = min(fence, datetime.fromisoformat(cursor)) if cursor else fence
                     if upper <= first_hour:
                         upper = fence
