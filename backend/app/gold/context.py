@@ -172,43 +172,56 @@ def capacity(
             continue
         for param in params:
             start = max(stamp(param["fecha_on"]), p["fecha_inicio_operativo_zc"])
-            end_candidates = [stamp(param["fecha_off"]), p["fecha_fin_zf"]]
+            ends = [stamp(param["fecha_off"]), p["fecha_fin_zf"]]
+            end = min((value for value in ends if value is not None), default=None)
             physical = [
                 r
                 for r in machines
                 if r["id_maquina_fenix"] == p["id_maquina_fenix"]
-                and stamp(r["vigente_desde"]) <= start
+                and (end is None or stamp(r["vigente_desde"]) < end)
                 and (r["vigente_hasta"] is None or start < stamp(r["vigente_hasta"]))
             ]
-            if len(physical) != 1 or physical[0]["id_gotas"] not in drop_values:
+            if not physical:
                 pending.append(issue("production_capacity", "GOBS_CONFIGURATION_MISSING", identity))
-                continue
-            if physical[0]["vigente_hasta"] is not None:
-                end_candidates.append(stamp(physical[0]["vigente_hasta"]))
-            end = min((x for x in end_candidates if x is not None), default=None)
-            if end is not None and end <= start:
-                continue
-            n, g = param["num_secciones"], drop_values[physical[0]["id_gotas"]]
-            if type(n) is not int or type(g) is not int or n <= 0 or g <= 0:
-                raise IntegrityError(
-                    "Confirmed assigned capacity must have positive integer inputs"
+            for machine in physical:
+                left = max(start, stamp(machine["vigente_desde"]))
+                right = min(
+                    (
+                        value
+                        for value in (end, stamp(machine["vigente_hasta"]))
+                        if value is not None
+                    ),
+                    default=None,
                 )
-            result.append(
-                {
-                    "id_capacidad": digest([identity, param["id"]]),
-                    "id_produccion": identity,
-                    "id_maquina_fenix": p["id_maquina_fenix"],
-                    "numero_secciones": n,
-                    "numero_gotas": g,
-                    "cavidades_asignadas": n * g,
-                    "vigente_desde": start,
-                    "vigente_hasta": end,
-                    "estado_capacidad": "CONFIRMED",
-                    "version_regla": "assigned-sections-gobs-v1",
-                    "revision": 1,
-                    "referencia_evidencia": f"production_parameters:{param['id']}",
-                }
-            )
+                if right is not None and right <= left:
+                    continue
+                if machine["id_gotas"] not in drop_values:
+                    pending.append(
+                        issue("production_capacity", "GOBS_CONFIGURATION_MISSING", identity)
+                    )
+                    continue
+                n, g = param["num_secciones"], drop_values[machine["id_gotas"]]
+                if type(n) is not int or type(g) is not int or n <= 0 or g <= 0:
+                    raise IntegrityError(
+                        "Confirmed assigned capacity must have positive integer inputs"
+                    )
+                key = [identity, param["id"]] if left == start else [identity, param["id"], left]
+                result.append(
+                    {
+                        "id_capacidad": digest(key),
+                        "id_produccion": identity,
+                        "id_maquina_fenix": p["id_maquina_fenix"],
+                        "numero_secciones": n,
+                        "numero_gotas": g,
+                        "cavidades_asignadas": n * g,
+                        "vigente_desde": left,
+                        "vigente_hasta": right,
+                        "estado_capacidad": "CONFIRMED",
+                        "version_regla": "assigned-sections-gobs-v1",
+                        "revision": 1,
+                        "referencia_evidencia": f"production_parameters:{param['id']}",
+                    }
+                )
         intervals = sorted(
             (r for r in result if r["id_produccion"] == identity), key=lambda r: r["vigente_desde"]
         )
