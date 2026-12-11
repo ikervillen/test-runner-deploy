@@ -1098,7 +1098,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     doc["priority_recovery"] = state
                     doc["recovery_scan"] = True
                 deferred_retries = [r for r in retries if r not in priority]
-                retry_limit = 12 - len(priority)
+                # Reserve two slots for the T0 sweep even during sustained outages.
+                retry_limit = (10 if coverage_owner is not None else 12) - len(priority)
                 doc["retry_closures"] = [*priority, *deferred_retries[:retry_limit]]
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
@@ -1126,7 +1127,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         upper = fence
                     lower = max(first_hour, upper - timedelta(hours=4))
                     historical = recovery_stats["historical"] = {"cursor": cursor}
-                    if priority or doc.get("priority_retry_scan"):
+                    if coverage_owner is None and (priority or doc.get("priority_retry_scan")):
                         historical["deferred"] = "PRIORITY_RECOVERY"
                         if cursor:
                             doc["older_retry_before"] = cursor
@@ -1180,11 +1181,13 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             after=after,
                             telemetry=historical,
                         )
+                        existing = {(r[1], r[0]) for r in doc["retry_closures"]}
                         selected = sorted(
                             {
                                 (r[1], r[0]): r
                                 for r in [*discovered, *old]
-                                if after is None or (r[1], r[0]) > tuple(after)
+                                if (r[1], r[0]) not in existing
+                                and (after is None or (r[1], r[0]) > tuple(after))
                             }.items()
                         )
                         doc["retry_closures"].extend(r for _, r in selected[:2])
