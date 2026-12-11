@@ -317,7 +317,7 @@ class Intake:
             if ids
             else ()
         )
-        applied = set(ids) if self.accepted_result(result) else set()
+        applied = {identity for identity in ids if accepted_input(result, identity)}
         latest = {}
         from .common import slot_stamp
 
@@ -326,13 +326,23 @@ class Intake:
             if slot is None:
                 continue
             snapshot = json.loads(descriptor)
-            accepted = snapshot["size"] <= 4096 and (
-                identity in applied
-                or (state == "HANDLED" and receipt and self.accepted_result(json.loads(receipt)))
+            accepted = identity in applied or (
+                state == "HANDLED" and receipt and self.accepted_result(json.loads(receipt))
             )
             previous = latest.get((origin, slot))
             if previous is None or sequence > previous[0]:
-                latest[origin, slot] = [sequence, identity, origin, stamp, bool(accepted)]
+                exact_empty = (
+                    snapshot["size"] == 0 and snapshot["sha256"] == hashlib.sha256(b"").hexdigest()
+                )
+                # The fifth field stays truthy for older readers. They still
+                # verify the original bytes. Gold can trust this exact empty hash.
+                latest[origin, slot] = [
+                    sequence,
+                    identity,
+                    origin,
+                    stamp,
+                    2 if accepted and exact_empty else bool(accepted),
+                ]
         return list(latest.values())
 
     def acknowledge(self, ids, result, *, published_at):

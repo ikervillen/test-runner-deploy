@@ -36,9 +36,9 @@ def test_slot_receipts_only_attest_exact_successful_revisions(config, pipeline_c
                 [1, first, "AV21", stamp, False]
             ]
         accepted = {"status": "APPLIED", "delta_version": 1}
-        assert intake.slot_receipts(family, [first], accepted) == [[1, first, "AV21", stamp, True]]
+        assert intake.slot_receipts(family, [first], accepted) == [[1, first, "AV21", stamp, 2]]
         intake.acknowledge([first], accepted, published_at="2026-11-25T07:31:00+00:00")
-        assert intake.slot_receipts(family, [], {}) == [[1, first, "AV21", stamp, True]]
+        assert intake.slot_receipts(family, [], {}) == [[1, first, "AV21", stamp, 2]]
         path.write_bytes(b" ")
         second = intake.remember(family, capture(worker.source, "AV21", path, stamp))
         intake.publish_captures(worker.storage.exchange, limit=8)
