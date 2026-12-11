@@ -527,6 +527,33 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     assert Snapshot.open(output).publication_id == before
     assert [DeltaTable(str(path)).version() for path in tracked] == versions
 
+    # A later revision of another component must retain the already credited AR
+    # closure, even when discovery of the current slot is temporarily unavailable.
+    later = close + timedelta(minutes=10)
+    reconsidered = next(row for row in rows if row["line"] == "AV23")
+    retry = next(item for item in retries if item[0] == reconsidered["production"])
+    coverage = [
+        dict(row, ar_absence_pending=True)
+        if row["source"] == "LISTA_AR" and row["origin"] == "AV23"
+        else row
+        for row in credited
+    ]
+    newer = save(
+        evidence.root,
+        dict(document, coverage=coverage, retry_closures=[retry]),
+        tables,
+        window_seconds=600,
+        reuse=corrected,
+    )
+    run(newer.root, output, confirmed_input=newer, cutoff=later, **options)
+    score = next(
+        row
+        for row in Snapshot.open(output).rows("quality_scores")
+        if row["id_resultado"] == reconsidered["result_id"]
+    )
+    assert score["estado_interpretacion"] != "partial"
+    assert score["total_penalty"] == reconsidered["total_penalty"]
+
 
 def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path, monkeypatch):
     from app.gold.common import read_json

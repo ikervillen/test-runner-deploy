@@ -560,9 +560,9 @@ def _prepared_for(store, production, capacities, by_zc, previous_states, old_tab
 class _CoverageView:
     """The publication fields a score needs. A Delta snapshot does not travel to a worker."""
 
-    def __init__(self, publication_id, coverage_rows):
+    def __init__(self, publication_id, coverage_rows, ar_scope_changes=()):
         self.publication_id = publication_id
-        self.manifest = {"coverage": coverage_rows}
+        self.manifest = {"coverage": coverage_rows, "ar_scope_changes": ar_scope_changes}
 
 
 def _score_job(payload: dict) -> dict:
@@ -624,7 +624,11 @@ def _score_job(payload: dict) -> dict:
         scope_rows.extend(
             _score_production(
                 production,
-                snapshot=_CoverageView(payload["publication_id"], payload["coverage"]),
+                snapshot=_CoverageView(
+                    payload["publication_id"],
+                    payload["coverage"],
+                    payload.get("ar_scope_changes", ()),
+                ),
                 tables=local,
                 prepared=prepared,
                 capacities=payload["capacities"],
@@ -1945,6 +1949,10 @@ def build(
                 payload.update(score_policy=score_policy, score_root=score_root)
             if hour_plan is not None:
                 payload["windows"] = score_windows[production["id_produccion"]]
+                changes = snapshot.manifest.get("ar_scope_changes", {})
+                payload["ar_scope_changes"] = {
+                    window.identity for window in payload["windows"] if window.identity in changes
+                }
             if mia_reference_mode == "live":
                 empty_reference = {"sets": [], "members": [], "values": []}
                 payload["mia_reference"] = empty_reference
@@ -2020,9 +2028,7 @@ def build(
                             max_total_rows,
                             clock=history_clock,
                             decoded=history_decoded,
-                            recovered_before=lanes.hour_holding(cutoff)[0]
-                            if score_policy is not None
-                            else None,
+                            recovered_before=lanes.hour_holding(cutoff)[0],
                         )
                     except _SharedHistoryBudget:
                         shared_history_fallback = True

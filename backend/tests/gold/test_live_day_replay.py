@@ -91,6 +91,7 @@ def test_live_day_replay(monkeypatch):
     done = Event()
     url = os.environ.get("FENIX_LIVE_DAY_API")
     current = (0, start)
+    unexpected = []
 
     def read_api(user):
         done.wait(0.5)
@@ -127,13 +128,24 @@ def test_live_day_replay(monkeypatch):
                     status = response.status
             except HTTPError as exc:
                 status = exc.code
+                with exc:
+                    error = json.loads(exc.read()).get("error", {}).get("code")
+                if (
+                    status != 429
+                    or error != "SCORE_QUERY_CAPACITY_REACHED"
+                    or path
+                    not in {"/api/live/archive/analysis", "/api/live/configuration/simulate"}
+                ):
+                    unexpected.append((path, status, error))
             except (TimeoutError, URLError):
                 status = 0
+                unexpected.append((path, status, "timeout"))
             responses.append((path, status, perf_counter() - before, users))
 
     inputs = root / "inputs"
     previous = Evidence.open(inputs) if (inputs / "current.json").is_file() else None
     frozen = previous.wire_document["tables"] if previous else ()
+    requests = []
     with ThreadPoolExecutor(max_workers=20) as clients:
         try:
             for n in range(1, 145):
@@ -207,7 +219,7 @@ def test_live_day_replay(monkeypatch):
                 current = (users, cut)
                 if n == 1 and url:
                     for user in range(20):
-                        clients.submit(read_api, user)
+                        requests.append(clients.submit(read_api, user))
                 if n == 60 + 1:
                     previous = Evidence.open(previous.root)
             snapshot = Snapshot.open(out, scoped=True)
@@ -216,12 +228,18 @@ def test_live_day_replay(monkeypatch):
             target = {start + timedelta(hours=hour) for hour in range(1, 25)}
             closed = [row for row in scores if row["corte"] in target and row["inicio"] >= start]
             assert len(closed) == 24 * 7
-            assert all(has_official_total(row["formula_version"]) for row in closed)
+            assert [
+                (r["id_produccion"], r["corte"])
+                for r in closed
+                if not has_official_total(r["formula_version"])
+            ] == []
             repeat = run(previous.root, out, confirmed_input=previous, cutoff=end, **options)
             assert repeat["status"] == "UNCHANGED"
             assert Snapshot.open(out, scoped=True).publication_id == snapshot.publication_id
         finally:
             done.set()
+    for request in requests:
+        request.result()
 
     def distribution(values):
         values = sorted(values)
@@ -232,6 +250,22 @@ def test_live_day_replay(monkeypatch):
             "max": values[-1],
         }
 
+    memory = {}
+    cgroup = (
+        Path("/sys/fs/cgroup")
+        / Path(Path("/proc/self/cgroup").read_text().splitlines()[0].split(":", 2)[-1].lstrip("/"))
+        if Path("/proc/self/cgroup").is_file()
+        else None
+    )
+    if cgroup and (cgroup / "memory.events").is_file():
+        memory = {
+            key: int(count)
+            for key, count in (
+                line.split() for line in (cgroup / "memory.events").read_text().splitlines()
+            )
+        }
+        assert memory.get("oom", 0) == memory.get("oom_kill", 0) == 0
+        memory["peak_bytes"] = int((cgroup / "memory.peak").read_text())
     print(
         json.dumps(
             {
@@ -242,6 +276,7 @@ def test_live_day_replay(monkeypatch):
                     for users in (0, 1, 5, 10, 20)
                 },
                 "delta": counts,
+                "gold_cgroup": memory,
                 "replay_commits": 0,
                 "http": {
                     f"{users}:{path}:{status}": distribution(
@@ -255,4 +290,5 @@ def test_live_day_replay(monkeypatch):
         )
     )
     if url:
-        assert responses and all(status == 200 for _, status, _, _ in responses)
+        assert responses
+        assert not unexpected, unexpected[:20]
