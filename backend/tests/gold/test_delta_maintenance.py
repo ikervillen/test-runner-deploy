@@ -124,11 +124,221 @@ def test_live_release_keeps_the_current_scores_and_shortens_retention(store):
     checkpoint.mkdir()
     atomic_json(checkpoint / "identity.json", {"lane": "live", "identity": "test"})
     current = contents(root)
+    files = {path for path in root.rglob("*") if path.is_file()}
+    dry = release_space(root, dry_run=True)
+    assert dry["status"] == "DRY_RUN"
+    assert dry["physical_bytes_released"] == 0
+    assert dry["recoverable_bytes"] >= 0
+    assert {path for path in root.rglob("*") if path.is_file()} == files
+    assert contents(root) == current
     result = release_space(root)
     assert result["status"] == "MAINTAINED"
+    assert result["physical_bytes_released"] >= 0
     assert contents(root) == current
     tables = Snapshot.open(root).manifest["tables"]
     uri = next(row["uri"] for row in tables if row["name"] == "quality_scores")
     configuration = DeltaTable(str(root / uri)).metadata().configuration
     assert configuration["delta.deletedFileRetentionDuration"] == "interval 7 days"
     assert configuration["delta.logRetentionDuration"] == "interval 7 days"
+
+
+def _manifest(root, publication, previous, tables, dependencies, input_id="b" * 64):
+    from app.gold.common import atomic_json, digest
+    from app.gold.publications import MANIFEST_SCHEMA, POINTER_SCHEMA
+
+    manifest = {
+        "schema_id": MANIFEST_SCHEMA,
+        "publication_id": publication,
+        "environment": "test",
+        "plant": "AV",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "previous_publication_id": previous,
+        "input_publication_id": input_id,
+        "tables": tables,
+        "coverage": [],
+        "dependencies": dependencies,
+        "source_mode": "confirmed",
+    }
+    hashed = digest(manifest)
+    (root / "publications").mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        root / "publications" / f"{publication}.json",
+        {**manifest, "manifest_hash": hashed},
+    )
+    atomic_json(
+        root / "current.json",
+        {
+            "schema_id": POINTER_SCHEMA,
+            "generation": 1 if previous is None else 2,
+            "publication_id": publication,
+            "manifest_uri": f"publications/{publication}.json",
+            "manifest_hash": hashed,
+        },
+    )
+    return manifest
+
+
+def test_independent_input_dependencies_keep_their_identity():
+    from app.gold.maintenance import _carried_dependencies
+
+    evidence = "c" * 64
+    manifest = {
+        "dependencies": [
+            {"table": "quality_scores", "input_versions": {"productions": 1}},
+            {
+                "kind": "independent-input",
+                "input_versions": {},
+                "evidence_id": evidence,
+                "lane": "live",
+            },
+        ]
+    }
+    refs = {
+        "quality_scores": {"delta_version": 4},
+        "productions": {"delta_version": 3},
+    }
+    carried = _carried_dependencies(manifest, refs)
+    assert carried[0] == {"table": "quality_scores", "input_versions": {"productions": 3}}
+    assert carried[1] == manifest["dependencies"][1]
+
+
+def test_pins_cover_score_bases_archive_and_cdf_cursors(tmp_path):
+    import pyarrow as pa
+
+    from app.gold.common import atomic_json
+    from app.gold.maintenance import _pinned_publications
+    from app.gold.publications import envelope
+
+    root = tmp_path / "published"
+    root.mkdir()
+    basis = "a" * 64
+    current = "b" * 64
+    cursor = "c" * 64
+    _manifest(root, basis, None, [], [])
+    _manifest(root, cursor, basis, [], [])
+    table = root / "tables" / "quality_scores"
+    write_deltalake(table, pa.table({"basis_publication_id": [basis]}))
+    evidence = "d" * 64
+    (root / "evidence").mkdir()
+    atomic_json(
+        root / "evidence" / f"{evidence}.json",
+        {"silver_refs": {"LISTA_RECH": {"version": 4}}, "source_vector": [cursor]},
+    )
+    dependency = {
+        "kind": "independent-input",
+        "input_versions": {},
+        "evidence_id": evidence,
+        "lane": "live",
+    }
+    _manifest(
+        root,
+        current,
+        basis,
+        [{"name": "quality_scores", "uri": "tables/quality_scores", "delta_version": 0}],
+        [dependency],
+    )
+    archive = root / "live-archive"
+    archive.mkdir()
+    atomic_json(archive / "root.json", {"cursor": {"publication_id": basis, "complete": False}})
+    atomic_json(archive / "accreditation.json", {"publication_id": cursor, "equal": True})
+    _, manifest = envelope(root)
+    pinned = _pinned_publications(root, manifest)
+    assert {basis, current, cursor} <= pinned
+
+
+def test_input_keep_protects_the_active_reconciliation(tmp_path):
+    from app.gold.common import atomic_json
+    from app.gold.maintenance import _input_keep
+
+    published = tmp_path / "published"
+    published.mkdir()
+    evidence = "c" * 64
+    _manifest(
+        published,
+        "a" * 64,
+        None,
+        [],
+        [
+            {
+                "kind": "independent-input",
+                "input_versions": {},
+                "evidence_id": evidence,
+                "lane": "live",
+            }
+        ],
+    )
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    current, previous, base = "d" * 64, "e" * 64, "f" * 64
+    atomic_json(
+        inputs / "current.json",
+        {"publication_id": current, "previous_publication_id": previous},
+    )
+    for identity in (current, previous, base, evidence):
+        atomic_json(inputs / f"{identity}.json", {"silver_refs": {"LISTA_RECH": {"version": 1}}})
+    active = tmp_path / "checkpoint" / "reconciliation"
+    active.mkdir(parents=True)
+    atomic_json(active / "active.json", {"base": base, "target": "9" * 64})
+    keep = _input_keep(published, inputs)
+    assert {evidence, current, previous, base, "b" * 64} <= keep
+    assert "9" * 64 not in keep
+
+
+def test_unreadable_reconciliation_blocks_deletion(tmp_path):
+    from app.gold.maintenance import release_space
+
+    published = tmp_path / "published"
+    published.mkdir()
+    _manifest(published, "a" * 64, None, [], [])
+    orphan = tmp_path / "inputs" / "data" / "orphan.parquet"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_bytes(b"x" * 128)
+    active = tmp_path / "checkpoint" / "reconciliation" / "active.json"
+    active.parent.mkdir(parents=True)
+    active.write_text("{", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="reconciliation"):
+        release_space(published)
+    assert orphan.read_bytes() == b"x" * 128
+
+
+def test_dry_run_reports_recoverable_bytes_without_deleting(tmp_path, capsys):
+    import pyarrow as pa
+
+    from app.gold.maintenance import release_space
+
+    root = tmp_path / "published"
+    root.mkdir()
+    table = root / "tables" / "quality_scores"
+    write_deltalake(table, pa.table({"basis_publication_id": ["a" * 64], "value": [1]}))
+    write_deltalake(
+        table,
+        pa.table({"basis_publication_id": ["a" * 64], "value": [2]}),
+        mode="overwrite",
+    )
+    publication = "b" * 64
+    _manifest(
+        root,
+        "a" * 64,
+        None,
+        [],
+        [],
+    )
+    _manifest(
+        root,
+        publication,
+        "a" * 64,
+        [{"name": "quality_scores", "uri": "tables/quality_scores", "delta_version": 1}],
+        [{"table": "quality_scores", "input_versions": {}}],
+    )
+    before = sorted(path.name for path in table.glob("*.parquet"))
+    assert len(before) == 2
+    version = DeltaTable(str(table)).version()
+    assert main(["release-space", "--root", str(root), "--dry-run"]) == 0
+    reported = capsys.readouterr().out
+    assert '"status": "DRY_RUN"' in reported
+    assert '"physical_bytes_released": 0' in reported
+    result = release_space(root, dry_run=True)
+    assert result["recoverable_bytes"] > 0
+    assert result["physical_bytes_released"] == 0
+    assert DeltaTable(str(table)).version() == version
+    assert sorted(path.name for path in table.glob("*.parquet")) == before

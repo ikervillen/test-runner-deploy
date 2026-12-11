@@ -3,8 +3,10 @@
 Every commit in a Gold table must belong to a publication, or the next publication
 refuses to write. Maintenance commits carry their own operation id and the content
 hash of the version they rewrite; a maintenance publication then pins the new versions,
-whose rows are identical. VACUUM deletes a file only when neither the current
-publication nor any publication younger than the retention window pins it.
+whose rows are identical. VACUUM deletes a file only when no protected publication
+pins it: the current and previous publications, a pending operation, a reader, a
+score basis, the archive cursor chain, or a CDF cursor that names a publication here.
+Dependencies are checked before any file is removed.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 import portalocker
 from deltalake import CommitProperties, DeltaTable
@@ -53,31 +56,58 @@ def maintain(
     return result
 
 
-def release_space(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
+def release_space(
+    root: Path, *, now: datetime | None = None, dry_run: bool = False
+) -> dict[str, Any]:
     """Drop obsolete Parquet on the current Gold volume without rewriting scores.
 
     Live is included. The current publication, its previous base, a pending
-    operation and every reader pin keep their files. Business rows in the
-    current snapshot stay. FENIX_RELEASE is not required and is not enabled.
+    operation, every reader pin, score bases, the archive cursor and the CDF
+    cursor keep their files. Business rows in the current snapshot stay.
+    FENIX_RELEASE is not required and is not enabled. ``dry_run`` reports the
+    physical bytes that would be freed and deletes nothing.
     """
     published, inputs = _layout(Path(root))
-    result = maintain(published, keep_days=1, now=now, compact=False, pinned_only=True)
-    if inputs is not None:
-        from .evidence import release_unreferenced
+    _, manifest = envelope(published)
+    current = {ref["name"]: ref for ref in manifest["tables"]}
+    _require_evidence(published, _carried_dependencies(manifest, current))
+    _pinned_publications(published, manifest)
+    keep = _input_keep(published, inputs)
+    from .evidence import release_unreferenced
 
-        removed, logical, physical = release_unreferenced(
-            inputs, _input_keep(published), apply=True
-        )
+    preview = release_unreferenced(inputs, keep, apply=False) if inputs is not None else (0, 0, 0)
+    if dry_run:
+        recoverable, files = _vacuum_preview(published, manifest)
+        return {
+            "status": "DRY_RUN",
+            "recoverable_bytes": recoverable + preview[2],
+            "physical_bytes_released": 0,
+            "files_vacuumed": files,
+            "inputs_released": {
+                "files": preview[0],
+                "logical_bytes": preview[1],
+                "physical_bytes": preview[2],
+            },
+        }
+    result = maintain(published, keep_days=1, now=now, compact=False, pinned_only=True)
+    physical = sum(table.get("physical_bytes", 0) for table in result.get("tables", {}).values())
+    if inputs is not None:
+        removed, logical, input_physical = release_unreferenced(inputs, keep, apply=True)
         result["inputs_released"] = {
             "files": removed,
             "logical_bytes": logical,
-            "physical_bytes": physical,
+            "physical_bytes": input_physical,
         }
+        physical += input_physical
+    result["physical_bytes_released"] = physical
+    result["recoverable_bytes"] = physical
     return result
 
 
 def _maintain(root, keep_days, now, failpoint, *, compact, pinned_only):
     pointer, manifest = envelope(root)
+    current = {ref["name"]: ref for ref in manifest["tables"]}
+    _require_evidence(root, _carried_dependencies(manifest, current))
     path, journal = _journal(root, manifest["publication_id"], keep_days, now, compact, pinned_only)
     operation = journal["operation_id"]
     if manifest["publication_id"] == operation:
@@ -88,18 +118,25 @@ def _maintain(root, keep_days, now, failpoint, *, compact, pinned_only):
     horizon = now - timedelta(days=journal["keep_days"])
     only = _pinned_publications(root, manifest) if journal.get("pinned_only") else None
     retained = _retained_versions(root, horizon, manifest["publication_id"], only)
-    refs, tables = {}, {}
+    prepared = []
     for ref in manifest["tables"]:
-        name = ref["name"]
-        refs[name], tables[name] = _maintain_table(
-            root,
-            ref,
-            operation,
-            retained.get(name, set()),
-            compact=bool(journal.get("compact", True)),
+        prepared.append(
+            _prepare_table(
+                root,
+                ref,
+                operation,
+                compact=bool(journal.get("compact", True)),
+            )
         )
-        failpoint(f"table:{name}")
-    if all(refs[r["name"]] == r for r in manifest["tables"]):
+        failpoint(f"table:{ref['name']}")
+    refs = {item["ref"]["name"]: item["ref"] for item in prepared}
+    _carried_dependencies(manifest, refs)
+    tables = {}
+    for item in prepared:
+        name = item["ref"]["name"]
+        refs[name], tables[name] = _vacuum_table(root, item, operation, retained.get(name, set()))
+    dependencies = _carried_dependencies(manifest, refs)
+    if all(refs[row["name"]] == row for row in manifest["tables"]):
         return _acknowledge(root, path, journal, "UNCHANGED", tables)
     promote(
         root,
@@ -111,13 +148,7 @@ def _maintain(root, keep_days, now, failpoint, *, compact, pinned_only):
         generation=pointer["generation"] + 1,
         previous=pointer["publication_id"],
         coverage=manifest["coverage"],
-        dependencies=[
-            {
-                "table": d["table"],
-                "input_versions": {p: refs[p]["delta_version"] for p in d["input_versions"]},
-            }
-            for d in manifest["dependencies"]
-        ],
+        dependencies=dependencies,
         contract=manifest["contract"],
     )
     Snapshot.open(root, require_gold_contract=True)
@@ -202,6 +233,9 @@ def _pinned_publications(root: Path, manifest: dict) -> set[str]:
             if not (root / "publications" / f"{identity}.json").is_file():
                 raise IntegrityError("Gold reader pin names a missing publication")
             pinned.add(identity)
+    pinned.update(_basis_publications(root, manifest))
+    pinned.update(_archive_publications(root, manifest))
+    pinned.update(_cdf_publications(root, manifest))
     return pinned
 
 
@@ -218,23 +252,72 @@ def _layout(root: Path) -> tuple[Path, Path | None]:
     return published, inputs if (inputs / "current.json").is_file() else None
 
 
-def _input_keep(published: Path) -> set[str]:
+def _input_keep(published: Path, inputs: Path | None = None) -> set[str]:
+    """Inputs still required to publish, recover, or resume a CDF cursor."""
     keep: set[str] = set()
-    _, manifest = envelope(published)
+    try:
+        _, manifest = envelope(published)
+    except (OSError, ValueError, IntegrityError) as exc:
+        raise IntegrityError("Published input pin is unreadable") from exc
     pinned = manifest.get("input_publication_id")
     if isinstance(pinned, str):
         keep.add(pinned)
-    for path in sorted((published / "operations").glob("*.json")):
-        state = read_json(path)
-        if state.get("state") == "ACKNOWLEDGED":
+    for dependency in manifest.get("dependencies", []):
+        if dependency.get("kind") != "independent-input":
             continue
-        base = state.get("input_publication_id")
-        if isinstance(base, str):
+        evidence = dependency.get("evidence_id")
+        if not isinstance(evidence, str):
+            raise IntegrityError("Independent input dependency is incomplete")
+        if inputs is not None and (inputs / f"{evidence}.json").is_file():
+            keep.add(evidence)
+    operations = published / "operations"
+    if operations.is_dir():
+        for path in sorted(operations.glob("*.json")):
+            try:
+                state = read_json(path)
+            except (OSError, ValueError, IntegrityError) as exc:
+                raise IntegrityError("Pending operation pin is unreadable") from exc
+            if state.get("schema_id") == SCHEMA or state.get("state") == "ACKNOWLEDGED":
+                continue
+            base = state.get("input_publication_id")
+            if not isinstance(base, str):
+                raise IntegrityError("Pending operation does not name its input")
             keep.add(base)
+    active = published.parent / "checkpoint" / "reconciliation" / "active.json"
+    if active.is_file():
+        try:
+            record = read_json(active)
+        except (OSError, ValueError, IntegrityError) as exc:
+            raise IntegrityError("Active reconciliation is unreadable") from exc
+        base = record.get("base")
+        if not isinstance(base, str):
+            raise IntegrityError("Active reconciliation does not name its base")
+        keep.add(base)
+        for key in ("target", "archive"):
+            value = record.get(key)
+            if not isinstance(value, str):
+                continue
+            if inputs is None or (inputs / f"{value}.json").is_file():
+                keep.add(value)
+    if inputs is not None:
+        try:
+            pointer = read_json(inputs / "current.json")
+        except (OSError, ValueError, IntegrityError) as exc:
+            raise IntegrityError("Input cursor is unreadable") from exc
+        current = pointer.get("publication_id")
+        if not isinstance(current, str):
+            raise IntegrityError("Input cursor is unreadable")
+        keep.add(current)
+        previous = pointer.get("previous_publication_id")
+        if isinstance(previous, str):
+            keep.add(previous)
+        from .evidence import reader_pins
+
+        keep.update(reader_pins(inputs))
     return keep
 
 
-def _maintain_table(root, ref, operation, keep_versions, *, compact):
+def _prepare_table(root, ref, operation, *, compact):
     path = within(root, ref["uri"])
     table = DeltaTable(str(path))
     if (
@@ -255,23 +338,224 @@ def _maintain_table(root, ref, operation, keep_versions, *, compact):
     compacted = (
         table.optimize.compact(commit_properties=properties) if compact else {"numFilesRemoved": 0}
     )
+    table = DeltaTable(str(path))
+    prepared = (
+        ref
+        if table.version() == ref["delta_version"]
+        else reference(root, ref["name"], ref["uri"], table.version(), operation)
+    )
+    return {
+        "ref": prepared,
+        "path": path,
+        "properties": properties,
+        "before": before,
+        "compacted": compacted["numFilesRemoved"],
+    }
+
+
+def _vacuum_table(root, prepared, operation, keep_versions):
+    path = prepared["path"]
+    properties = prepared["properties"]
+    versions = sorted(keep_versions)
+    planned = DeltaTable(str(path)).vacuum(
+        retention_hours=0,
+        dry_run=True,
+        enforce_retention_duration=False,
+        keep_versions=versions,
+        commit_properties=properties,
+    )
     vacuumed = DeltaTable(str(path)).vacuum(
         retention_hours=0,
         dry_run=False,
         enforce_retention_duration=False,
-        keep_versions=sorted(keep_versions),
+        keep_versions=versions,
         commit_properties=properties,
     )
     table = DeltaTable(str(path))
+    ref = prepared["ref"]
     stats = {
-        "files_before": before,
+        "files_before": prepared["before"],
         "files_after": len(table.file_uris()),
-        "files_compacted": compacted["numFilesRemoved"],
+        "files_compacted": prepared["compacted"],
         "files_vacuumed": len(vacuumed),
+        "physical_bytes": _physical_bytes(planned, path),
     }
     if table.version() == ref["delta_version"]:
         return ref, stats
     return reference(root, ref["name"], ref["uri"], table.version(), operation), stats
+
+
+def _carried_dependencies(manifest, refs) -> list[dict]:
+    """Refresh table versions and keep independent-input dependencies intact."""
+    versions = {name: ref["delta_version"] for name, ref in refs.items()}
+    carried = []
+    for dependency in manifest.get("dependencies", []):
+        if dependency.get("kind"):
+            parents = dependency.get("input_versions", {})
+            if not isinstance(parents, dict):
+                raise IntegrityError("Gold dependency is incomplete")
+            if dependency.get("kind") == "independent-input" and (
+                not isinstance(dependency.get("evidence_id"), str) or not dependency.get("lane")
+            ):
+                raise IntegrityError("Independent input dependency is incomplete")
+            if any(versions.get(key) != value for key, value in parents.items()):
+                raise IntegrityError("Derived dependencies belong to incompatible source versions")
+            carried.append(dict(dependency))
+            continue
+        table = dependency.get("table")
+        parents = dependency.get("input_versions")
+        if not isinstance(table, str) or not isinstance(parents, dict):
+            raise IntegrityError("Table dependency is incomplete")
+        try:
+            refreshed = {parent: versions[parent] for parent in parents}
+        except KeyError as exc:
+            raise IntegrityError("Table dependency names a missing source") from exc
+        carried.append({"table": table, "input_versions": refreshed})
+    return carried
+
+
+def _require_evidence(root: Path, dependencies: list[dict]) -> None:
+    for dependency in dependencies:
+        if dependency.get("kind") != "independent-input":
+            continue
+        path = root / "evidence" / f"{dependency['evidence_id']}.json"
+        if not path.is_file():
+            raise IntegrityError("Independent input evidence is missing")
+
+
+def _basis_publications(root: Path, manifest: dict) -> set[str]:
+    ref = next((item for item in manifest["tables"] if item["name"] == "quality_scores"), None)
+    if ref is None:
+        return set()
+    table = DeltaTable(str(within(root, ref["uri"])), version=ref["delta_version"])
+    if "basis_publication_id" not in table.schema().to_arrow().names:
+        return set()
+    found: set[str] = set()
+    for batch in table.to_pyarrow_dataset().to_batches(columns=["basis_publication_id"]):
+        for value in batch.column(0).to_pylist():
+            if isinstance(value, str) and value:
+                found.add(value)
+    for identity in found:
+        if not (root / "publications" / f"{identity}.json").is_file():
+            raise IntegrityError("Score basis publication is missing")
+    return found
+
+
+def _archive_publications(root: Path, manifest: dict) -> set[str]:
+    archive = root / "live-archive"
+    pinned = _archive_markers(root, archive)
+    cursor_path = archive / "root.json"
+    if not cursor_path.is_file():
+        return pinned
+    try:
+        state = read_json(cursor_path)
+    except (OSError, ValueError, IntegrityError) as exc:
+        raise IntegrityError("Archive cursor is unreadable") from exc
+    identity = (state.get("cursor") or {}).get("publication_id")
+    if not isinstance(identity, str):
+        return pinned
+    current = manifest["publication_id"]
+    seen: set[str] = set()
+    while isinstance(current, str) and current not in seen:
+        seen.add(current)
+        if not (root / "publications" / f"{current}.json").is_file():
+            raise IntegrityError("Archive cursor publication is missing")
+        pinned.add(current)
+        if current == identity:
+            return pinned
+        _, record = envelope(root, current)
+        current = record.get("previous_publication_id")
+    raise IntegrityError("Archive cursor is outside the confirmed publication chain")
+
+
+def _archive_markers(root: Path, archive: Path) -> set[str]:
+    pinned: set[str] = set()
+    if not archive.is_dir():
+        return pinned
+    for name in ("accreditation.json", "reader.json"):
+        path = archive / name
+        if not path.is_file():
+            continue
+        try:
+            value = read_json(path)
+        except (OSError, ValueError, IntegrityError) as exc:
+            raise IntegrityError("Archive dependency is unreadable") from exc
+        identity = value.get("publication_id")
+        if not isinstance(identity, str):
+            continue
+        if not (root / "publications" / f"{identity}.json").is_file():
+            raise IntegrityError("Archive dependency names a missing publication")
+        pinned.add(identity)
+    return pinned
+
+
+def _cdf_publications(root: Path, manifest: dict) -> set[str]:
+    """Gold publications named by the evidence that stores the CDF cursor."""
+    pinned: set[str] = set()
+    for dependency in manifest.get("dependencies", []):
+        if dependency.get("kind") != "independent-input":
+            continue
+        path = root / "evidence" / f"{dependency['evidence_id']}.json"
+        if not path.is_file():
+            raise IntegrityError("CDF cursor evidence is missing")
+        try:
+            document = read_json(path)
+        except (OSError, ValueError, IntegrityError) as exc:
+            raise IntegrityError("CDF cursor is unreadable") from exc
+        cursor = document.get("silver_refs")
+        if cursor is not None and not isinstance(cursor, dict):
+            raise IntegrityError("CDF cursor is unreadable")
+        vector = document.get("source_vector") or []
+        if isinstance(vector, dict):
+            vector = list(vector.values())
+        if not isinstance(vector, list):
+            raise IntegrityError("CDF cursor is unreadable")
+        for item in vector:
+            if isinstance(item, str) and (root / "publications" / f"{item}.json").is_file():
+                pinned.add(item)
+    return pinned
+
+
+def _vacuum_preview(root: Path, manifest: dict) -> tuple[int, int]:
+    only = _pinned_publications(root, manifest)
+    retained = _retained_versions(
+        root, datetime.now(UTC) - timedelta(days=1), manifest["publication_id"], only
+    )
+    files = physical = 0
+    for ref in manifest["tables"]:
+        planned = DeltaTable(str(within(root, ref["uri"]))).vacuum(
+            retention_hours=0,
+            dry_run=True,
+            enforce_retention_duration=False,
+            keep_versions=sorted(retained.get(ref["name"], set())),
+        )
+        files += len(planned)
+        physical += _physical_bytes(planned, within(root, ref["uri"]))
+    return physical, files
+
+
+def _physical_bytes(paths, table: Path) -> int:
+    total = 0
+    for item in paths:
+        file = _local_file(item)
+        if not file.is_absolute():
+            file = table / file
+        if not file.is_file():
+            continue
+        info = file.stat()
+        if info.st_nlink == 1:
+            total += info.st_size
+    return total
+
+
+def _local_file(item) -> Path:
+    text = str(item)
+    if not text.startswith("file:"):
+        return Path(text)
+    parsed = unquote(urlparse(text).path)
+    if parsed.startswith("/") and len(parsed) > 2 and parsed[2] == ":":
+        parsed = parsed[1:]
+    return Path(parsed)
 
 
 def _commit(path, version):

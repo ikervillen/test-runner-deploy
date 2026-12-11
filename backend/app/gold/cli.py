@@ -85,6 +85,11 @@ def main(argv=None):
         required=True,
         help="Gold volume or its published directory. Removes obsolete Parquet only.",
     )
+    release.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report recoverable physical bytes without deleting files.",
+    )
     check = commands.add_parser("validate-gold")
     check.add_argument("--root", type=Path, required=True)
     check.add_argument("--max-rows", type=int, default=250_000)
@@ -135,7 +140,7 @@ def main(argv=None):
         elif args.command == "release-space":
             from .maintenance import release_space
 
-            result = release_space(args.root)
+            result = release_space(args.root, dry_run=args.dry_run)
         elif args.command == "inventory":
             from .publications import Snapshot
 
