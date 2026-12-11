@@ -158,6 +158,37 @@ def auxiliary_turn(pipelines, lane, *, encoding):
     )
 
 
+_PROGRESS_KEYS = (
+    "priority_recovery",
+    "priority_retry_scan",
+    "older_retry_before",
+    "older_retry_after",
+    "older_retry_scan",
+    "recent_retry_after",
+    "recent_retry_cutoff",
+    "silver_read",
+)
+
+
+def _progress_path(storage):
+    return storage.gold / "inputs" / "recovery-progress.json"
+
+
+def _overlay_progress(storage, evidence) -> None:
+    """Resume a cursor without treating that movement as a new score input."""
+    if evidence is None:
+        return
+    path = _progress_path(storage)
+    if not path.exists():
+        return
+    from .common import read_json
+
+    payload = read_json(path)
+    if payload.get("publication_id") != evidence.publication_id:
+        return
+    evidence.document.update({key: payload[key] for key in _PROGRESS_KEYS if key in payload})
+
+
 def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None):
     """Never reads foreign SQLite, changes a foreign pointer, or acquires its locks."""
     from ingesta_delta_lake import associations as native
@@ -710,6 +741,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         )
                     except FileNotFoundError:
                         recovery = None
+                _overlay_progress(storage, recovery)
 
                 @cache
                 def fragment_reader(root):
@@ -1215,6 +1247,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     doc["source_vector"] = vector
     for family in incremental:
         del tables[family]
+    progress = {key: doc.pop(key) for key in _PROGRESS_KEYS if key in doc} if lane == "live" else {}
     evidence = save(
         storage.gold / "inputs",
         doc,
@@ -1224,6 +1257,12 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         fact_refs=(ref for ref, _, _ in incremental.values()),
         lineage_refs=(part for _, parts, _ in incremental.values() for part in parts),
     )
+    if progress:
+        atomic_json(
+            _progress_path(storage),
+            {"publication_id": evidence.publication_id, **progress},
+        )
+        evidence.document.update(progress)
     release_stale_inputs(storage)
     return evidence
 

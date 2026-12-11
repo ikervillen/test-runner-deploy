@@ -141,7 +141,6 @@ def calculate(
     mia_coverage_ready: bool = True,
     component_coverage: dict[str, str] | None = None,
     provisional_mia: bool = False,
-    unpaired_mia: bool = False,
 ) -> ScoreResult:
     """Evaluate credited components; partial rows carry an explicit membership and status."""
     validate_config(config)
@@ -162,8 +161,6 @@ def calculate(
         incomplete.append(blockers.pop("ZC"))
     if provisional_mia and blockers.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING":
         incomplete.append(blockers.pop("MIA"))
-    if unpaired_mia:
-        incomplete.append("LISTA_RECH_BASE_MISSING")
     ar_components = ar.get("pending_by_component", {}) if independent and ar else {}
     ar_pending = [blockers["AR"]] if "AR" in blockers else []
     dar_pending, zc_pending = [], [blockers["ZC"]] if "ZC" in blockers else []

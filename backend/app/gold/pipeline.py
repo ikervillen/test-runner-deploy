@@ -866,7 +866,6 @@ def _score_production(
                     ar_pending_reason=ar_pending_reason,
                     live_mia=live_mia,
                     component_coverage=component_coverage,
-                    unpaired_mia=live_mia and _unpaired_mia(m, mia_facts[1], w),
                     provisional_mia=bool(
                         component_coverage
                         and component_coverage.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING"

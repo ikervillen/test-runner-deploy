@@ -716,13 +716,36 @@ class Publisher:
                     file_pruning_predicate=[("id_resultado", "in", select)] if select else None,
                 )
             }
+        previous_scopes = {}
+        if (
+            previous
+            and "publication_scope_status" in rows
+            and "publication_scope_status" in prior_names
+        ):
+            import pyarrow.dataset as ds
+
+            if "publication_scope_status" in getattr(rows, "spilled", ()):
+                scope_ids = [
+                    row["scope_id"] for row in rows.store.iter_rows("publication_scope_status")
+                ]
+            else:
+                scope_ids = [row["scope_id"] for row in rows["publication_scope_status"]]
+            if scope_ids:
+                previous_scopes = {
+                    row["scope_id"]: row
+                    for row in Snapshot(self.root, previous, _scoped=True).rows(
+                        "publication_scope_status",
+                        expression=ds.field("scope_id").cast("string").isin(scope_ids),
+                        file_pruning_predicate=[("scope_id", "in", scope_ids)],
+                    )
+                }
 
         live = getattr(snapshot, "document", {}).get("lane") == "live"
         journal = self.root / "operations" / f"{operation}.json"
         existing_state = read_json(journal) if journal.is_file() else None
         previous_journal = (
             self.root / "operations" / f"{previous['publication_id']}.json"
-            if live and previous and previous["input_publication_id"] == snapshot.publication_id
+            if live and previous
             else None
         )
         previous_state = (
@@ -748,6 +771,16 @@ class Publisher:
                         row.get(k) == v for k, v in accepted.items() if k != "fecha_calculo"
                     ):
                         row["fecha_calculo"] = accepted["fecha_calculo"]
+                elif name == "publication_scope_status":
+                    accepted = previous_scopes.get(row["scope_id"])
+                    volatile = {"evidence_reference", "last_successful_discovery"}
+                    if accepted and all(
+                        row.get(key) == value
+                        for key, value in accepted.items()
+                        if key not in volatile
+                    ):
+                        row["evidence_reference"] = accepted["evidence_reference"]
+                        row["last_successful_discovery"] = accepted["last_successful_discovery"]
                 yield check_row(name, row)
 
         def content_hash(name) -> str:

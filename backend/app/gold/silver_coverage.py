@@ -202,7 +202,7 @@ class SlotCoverage:
         self.coverage = {
             (row["source"], row["origin"]): row
             for row in coverage
-            if row["source"] in SLOT_FAMILIES
+            if row["source"] in SLOT_FAMILIES and row.get("estado") == "READY"
         }
         self.receipts = receipts
         for name in SLOT_FAMILIES:
@@ -250,23 +250,19 @@ class SlotCoverage:
                 if key in self.examined and slot not in prior:
                     continue
                 self.examined.add(key)
-                capture = self.receipts.entry(family, line, slot)
-                observed = self.observed(family, line, slot)
-                legacy = capture is not None and len(capture) == 3
-                modern = (
-                    capture is not None
-                    and len(capture) > 3
-                    and capture[3]
-                    and (capture[2] or observed)
+                part = (
+                    self.index.find(self.roots[family], (line, slot))
+                    if family in self.roots and self.index is not None
+                    else None
                 )
-                retained = legacy and (capture[2] or observed or slot in known or slot in prior)
-                if capture is None:
-                    if slot in prior:
-                        known.add(slot)
-                elif modern or retained:
+                if (
+                    slot in prior
+                    or slot in known
+                    or slot in self.slots[family, line]
+                    or self.receipts.confirmed(family, line, slot)
+                    or part
+                ):
                     known.add(slot)
-                else:
-                    known.discard(slot)
             row["confirmed_slots"] = sorted(known)
             row["slot_seconds"] = self.seconds
 

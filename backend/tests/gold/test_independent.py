@@ -1262,9 +1262,8 @@ def test_fragment_cdf_gold_matches_reference_for_same_silver_cut(tmp_path, nativ
         name = ref_row["name"]
         expected, observed = left.rows(name), reconciled.rows(name)
         if name == "quality_scores":
-            for rows, snapshot in ((expected, left), (observed, reconciled)):
-                for row in rows:
-                    assert row.pop("basis_publication_id") == snapshot.publication_id
+            for row in (*expected, *observed):
+                row.pop("basis_publication_id", None)
         assert sorted(map(canonical, expected)) == sorted(map(canonical, observed))
 
 

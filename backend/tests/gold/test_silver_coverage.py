@@ -158,9 +158,7 @@ def test_index_and_inline_match_without_bridging_missing_or_decoding_parquet(tmp
         projection.finalize(hour.cutoff)
         return row
 
-    assert missing_slots(project({"parts_root": tree}), hour) == [
-        START + STEP * i for i in range(1, 7)
-    ]
+    assert missing_slots(project({"parts_root": tree}), hour) == [START + 3 * STEP]
     receipts.update(delivered, dict.fromkeys(delivered))
     inline = project({"parts": parts})
     indexed = project({"parts_root": tree})
@@ -312,7 +310,7 @@ def test_event_source_accepts_silence_but_rejects_actual_intake_and_review_gaps(
     assert not _coverage_ready(evidence, prod, hour, [], {family})
 
 
-def test_legacy_slots_survive_receipt_rollover_but_not_a_pending_revision(tmp_path):
+def test_inherited_slot_survives_an_unverified_receipt(tmp_path):
     stop = START + STEP
     slot = slot_number(stop, 600)
     key = FAMILY, "AV23", slot
@@ -328,7 +326,29 @@ def test_legacy_slots_survive_receipt_rollover_but_not_a_pending_revision(tmp_pa
     receipt.update({key: (2, "revision")}, {})
     current = SlotCoverage([row], seconds=600, indexed={}, tables={}, index=None, receipts=receipt)
     current.prepare(START, stop, inherited=inherited)
-    assert not covers(row, hour)
+    assert covers(row, hour)
+
+
+def test_observed_silver_slot_stays_accredited_without_a_verified_receipt(tmp_path):
+    stop = START + STEP
+    slot = slot_number(stop, 600)
+    receipt = BlankReceipts(tmp_path, 600, persist=False)
+    receipt.update({(FAMILY, "AV23", slot): (2, "revision")}, {})
+    indexed = {
+        FAMILY: [{"parts": [{"partition": ["AV23", slot], "rows": 4, "time_bounds": [0, 1]}]}]
+    }
+    row = dict(source=FAMILY, origin="AV23", estado="READY")
+    hour = Window("p", "HOUR", START, stop, stop)
+    coverage = SlotCoverage(
+        [row], seconds=600, indexed=indexed, tables={}, index=None, receipts=receipt
+    )
+    coverage.prepare(START, stop)
+    assert covers(row, hour)
+    waiting = dict(source=FAMILY, origin="AV23", estado="WAITING_INPUT")
+    SlotCoverage(
+        [waiting], seconds=600, indexed=indexed, tables={}, index=None, receipts=receipt
+    ).prepare(START, stop)
+    assert "confirmed_slots" not in waiting
 
 
 def test_three_field_blank_receipt_still_confirms_the_slot(tmp_path):
