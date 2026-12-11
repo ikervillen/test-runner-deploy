@@ -1793,7 +1793,12 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
 
     vector = [silver.manifest["publication_id"], None, [[], 0, 0], [], None]
     old_export = {k: v for k, v in doc.items() if k != "silver_refs"}
-    old_export.update(source_vector=vector, sources=vector[:1], ar_attribution_rule="old-fixture")
+    old_export.update(
+        source_vector=vector,
+        sources=vector[:1],
+        ar_attribution_rule="old-fixture",
+        coverage_rule="ar-events-v1",
+    )
     save(source.root, old_export, dict(tables, observation_assignments=stale), window_seconds=600)
     plan = SimpleNamespace(
         live=SimpleNamespace(gold=tmp_path, exchange=stores.exchange),
@@ -1821,13 +1826,16 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
             score_config_id=doc["score_config_id"],
         )
         assert automatic.document["source_vector"] == vector
+        assert automatic.document["coverage_rule"] == exporter.COVERAGE_RULE
         assert automatic.document["ar_blocked_origins"] == []
         assert automatic.document["ar_semantic_pin"] == ar_storage.ar_silver_pin(silver.manifest)
         assert automatic.document["silver_refs"]["LISTA_AR"]["version"] == ar_ref["version"]
         assert automatic.document["ar_reference_controls"] == {
             family: silver.manifest["controls"][family]["hash"] for family in exports
         }
-        assert any(item[-1] == close.isoformat() for item in automatic.document["retry_closures"])
+        scheduled = list(map(tuple, automatic.document["retry_closures"]))
+        assert any(item[-1] == close.isoformat() for item in scheduled)
+        assert len(scheduled) == len(set(scheduled))
         recovery_stats = automatic.document["silver_read"]["hour_recovery"]
         assert recovery_stats["priority"]["selected"] > 0
         assert recovery_stats["historical"] == {

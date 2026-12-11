@@ -238,19 +238,23 @@ class SlotCoverage:
             )
         }
 
-    def prepare(self, start, cutoff, *, origin=None):
+    def prepare(self, start, cutoff, *, origin=None, inherited=None):
         slots = tuple(required_slots(start, cutoff, self.seconds))
         for (family, line), row in self.coverage.items():
             if origin is not None and line != origin:
                 continue
             known = set(row.get("confirmed_slots", ()))
+            prior = (inherited or {}).get((family, line), ())
             for slot in slots:
                 key = family, line, slot
-                if key in self.examined:
+                if key in self.examined and slot not in prior:
                     continue
                 self.examined.add(key)
                 capture = self.receipts.entry(family, line, slot)
-                if capture and capture[3] and (capture[2] or self.observed(family, line, slot)):
+                if capture is None:
+                    if slot in prior:
+                        known.add(slot)
+                elif capture[3] and (capture[2] or self.observed(family, line, slot)):
                     known.add(slot)
                 else:
                     known.discard(slot)

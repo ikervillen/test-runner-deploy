@@ -51,7 +51,14 @@ from .metrics import Window, ar_bases, live_windows, mia_bases, production_windo
 from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
 from .schemas import KEYS, SCHEMAS, check_row
-from .scoring import ScoreResult, calculate, paired_defect_keys, paired_mia, validate_config
+from .scoring import (
+    ScoreResult,
+    calculate,
+    has_official_total,
+    paired_defect_keys,
+    paired_mia,
+    validate_config,
+)
 from .spill import FactStore
 
 
@@ -65,7 +72,9 @@ def _unique(name, rows):
     return [r for _, r in sorted(result.items(), key=lambda kv: repr(kv[0]))]
 
 
-def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=None):
+def _coverage_ready(
+    snapshot, p, window, pending, required=None, *, diagnostics=None, accepted_ar=False
+):
     from .common import live_epoch
     from .silver_coverage import covers
 
@@ -98,7 +107,7 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
         if family == "LISTA_AR" and any(r.get("ar_event_source") for r in matching):
             if not any(
                 r.get("ar_event_source")
-                and not r.get("ar_absence_pending")
+                and (accepted_ar or not r.get("ar_absence_pending"))
                 and not any(
                     (left is None or context.stamp(left) < coverage_window.cutoff)
                     and (right is None or context.stamp(right) > coverage_window.start)
@@ -162,7 +171,9 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
     return True
 
 
-def _component_coverage(snapshot, production, window, pending, *, uncovered=None, only=None):
+def _component_coverage(
+    snapshot, production, window, pending, *, uncovered=None, only=None, accepted_ar=False
+):
     """Use each family's accredited zone, preserving unknown boundary states."""
     result = {}
     for component, families, zone, absent_code, coverage_code in (
@@ -186,7 +197,13 @@ def _component_coverage(snapshot, production, window, pending, *, uncovered=None
         effective = Window(window.production_id, window.kind, start, window.end, cutoff)
         diagnostics: dict[str, str] | None = {} if uncovered is not None else None
         if not _coverage_ready(
-            snapshot, production, effective, pending, families, diagnostics=diagnostics
+            snapshot,
+            production,
+            effective,
+            pending,
+            families,
+            diagnostics=diagnostics,
+            accepted_ar=accepted_ar,
         ):
             result[component] = coverage_code
             if uncovered is not None:
@@ -768,7 +785,19 @@ def _score_production(
             z = zc_bases(tables["zc_observations"], w, by_zc[p["id_produccion"]])
         tables.setdefault("zc_window_bases", []).extend(z)
         with clock.stage("coverage"):
-            component_coverage = _component_coverage(snapshot, p, w, pending) if live_mia else None
+            previous_score = previous_scores.get(w.identity)
+            accepted_ar = bool(
+                previous_score
+                and previous_score["corte"] == w.cutoff
+                and has_official_total(previous_score["formula_version"])
+                and w.cutoff < cutoff
+                and w.identity not in snapshot.manifest.get("ar_scope_changes", {})
+            )
+            component_coverage = (
+                _component_coverage(snapshot, p, w, pending, accepted_ar=accepted_ar)
+                if live_mia
+                else None
+            )
             if component_coverage is not None and w.cutoff < w.end:
                 for component, groups in (("MIA", mia_facts), ("ZC", (tables["zc_observations"],))):
                     if not component_coverage.get(component, "").endswith("NOT_APPLICABLE") and any(

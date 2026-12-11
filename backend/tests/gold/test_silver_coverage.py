@@ -292,8 +292,33 @@ def test_event_source_accepts_silence_but_rejects_actual_intake_and_review_gaps(
     next_hour = Window("p", "HOUR", end, end + 6 * STEP, end + 6 * STEP)
     assert _coverage_ready(evidence, prod, next_hour, [], {family})
     row["ar_review_intervals"] = []
+    row["ar_absence_pending"] = True
+    assert not _coverage_ready(evidence, prod, hour, [], {family})
+    assert _coverage_ready(evidence, prod, hour, [], {family}, accepted_ar=True)
+    row["ar_review_intervals"] = [(START.isoformat(), end.isoformat())]
+    assert not _coverage_ready(evidence, prod, hour, [], {family}, accepted_ar=True)
+    row["ar_review_intervals"] = []
     row.update(estado="WAITING_INPUT", reason_code="AR_INGESTION_PENDING")
     assert not _coverage_ready(evidence, prod, hour, [], {family})
+
+
+def test_legacy_slots_survive_receipt_rollover_but_not_a_pending_revision(tmp_path):
+    stop = START + STEP
+    slot = slot_number(stop, 600)
+    key = FAMILY, "AV23", slot
+    receipt = BlankReceipts(tmp_path, 600)
+    row = dict(source=FAMILY, origin="AV23", estado="READY")
+    inherited = {(FAMILY, "AV23"): {slot}}
+    hour = Window("p", "HOUR", START, stop, stop)
+    old = SlotCoverage([row], seconds=600, indexed={}, tables={}, index=None, receipts=receipt)
+    old.prepare(START, stop)
+    assert not covers(row, hour)
+    old.prepare(START, stop, inherited=inherited)
+    assert covers(row, hour)
+    receipt.update({key: (2, "revision")}, {})
+    current = SlotCoverage([row], seconds=600, indexed={}, tables={}, index=None, receipts=receipt)
+    current.prepare(START, stop, inherited=inherited)
+    assert not covers(row, hour)
 
 
 def test_legacy_range_and_exact_slots_share_the_effective_t0_start(monkeypatch):

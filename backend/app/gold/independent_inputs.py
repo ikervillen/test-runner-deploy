@@ -25,6 +25,7 @@ from .silver_coverage import (
     BlankReceipts,
     SlotCoverage,
     confirmed_blanks,
+    required_slots,
     revised_components,
     slot_receipts,
 )
@@ -664,7 +665,19 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 index=previous.index if previous else None,
                 receipts=receipts,
             )
-            observed.prepare(window[0] - timedelta(hours=1), horizon)
+            inherited = (
+                {
+                    (r["source"], r["origin"]): set(r.get("confirmed_slots", ()))
+                    for r in previous.document.get("coverage", ())
+                    if r.get("slot_seconds") == policy.window_seconds
+                    and previous.document.get("silver_refs", {}).get(r["source"]) is not None
+                    and previous.document["silver_refs"][r["source"]]
+                    == silver_refs.get(r["source"])
+                }
+                if previous
+                else {}
+            )
+            observed.prepare(window[0] - timedelta(hours=1), horizon, inherited=inherited)
             published = storage.gold / "published"
             if ar_categories is not None:
                 from .live_hours import ar_pin
@@ -719,6 +732,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             continue
                         return {
                             "coverage_rule": prior.get("coverage_rule"),
+                            "coverage": prior.get("coverage", ()),
                             "ar_pin": prior.get("ar_pin"),
                             "ar_categories": digest(prior.get("ar_categories")),
                             "ar_attribution_rule": prior.get("ar_attribution_rule"),
@@ -746,7 +760,40 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
 
                 def observed_changes(scope, production, hour):
                     identity = scope.get("evidence_reference")
-                    before = prior_input(identity) if identity and current_roots else {}
+                    before = prior_input(identity) if identity else {}
+                    origin = production["origen_fenix"]
+                    inherited = {}
+                    slots = required_slots(hour.start, hour.cutoff, policy.window_seconds)
+                    for row in before.get("coverage", ()):
+                        family = row["source"]
+                        if (
+                            row.get("origin") != origin
+                            or row.get("slot_seconds") != policy.window_seconds
+                        ):
+                            continue
+                        known = set(row.get("confirmed_slots", ())).intersection(slots)
+                        if not known:
+                            continue
+                        if (
+                            before["silver_refs"].get(family) != silver_refs.get(family)
+                            or family not in silver_refs
+                        ):
+                            old, new = before["roots"].get(family), current_roots.get(family)
+                            if not old or not new:
+                                continue
+                            unchanged = set()
+                            with suppress(OSError, ValueError, IntegrityError):
+                                for slot in known:
+                                    part = before["index"].find(old, (origin, slot))
+                                    current = previous.index.find(new, (origin, slot))
+                                    if part and current and part["hash"] == current["hash"]:
+                                        unchanged.add(slot)
+                            known = unchanged
+                        inherited[family, origin] = known
+                    if inherited:
+                        observed.prepare(
+                            hour.start, hour.cutoff, origin=origin, inherited=inherited
+                        )
                     if not before.get("roots"):
                         return set()
                     return revised_components(
