@@ -101,11 +101,11 @@ def test_live_day_replay(monkeypatch):
             users, cut = current
             if user >= users:
                 continue
-            end_hour = cut.replace(minute=0)
+            end_hour = cut.replace(minute=0) - timedelta(hours=8)
             begin = max(start, end_hour - timedelta(hours=4)).isoformat()
             finish = end_hour.isoformat()
             before = perf_counter()
-            if n % 17 == 0:
+            if end_hour > start and n % 17 == 0:
                 path = "/api/live/configuration/simulate"
                 payload = json.dumps(
                     {"start": begin, "end": finish, "mode": "interval", "changes": {}}
@@ -113,7 +113,7 @@ def test_live_day_replay(monkeypatch):
                 request = Request(
                     url + path, data=payload, headers={"Content-Type": "application/json"}
                 )
-            elif n % 7 == 0:
+            elif end_hour > start and n % 7 == 0:
                 path = "/api/live/archive/analysis"
                 request = (
                     url + path + "?" + urlencode({"after": begin, "before": finish, "hours": 4})
@@ -131,7 +131,9 @@ def test_live_day_replay(monkeypatch):
                 status = 0
             responses.append((path, status, perf_counter() - before, users))
 
-    previous = None
+    inputs = root / "inputs"
+    previous = Evidence.open(inputs) if (inputs / "current.json").is_file() else None
+    frozen = previous.wire_document["tables"] if previous else ()
     with ThreadPoolExecutor(max_workers=20) as clients:
         try:
             for n in range(1, 145):
@@ -146,7 +148,10 @@ def test_live_day_replay(monkeypatch):
                         estado="READY",
                         live_until=cut.isoformat(),
                         **(
-                            {"ar_event_source": True}
+                            {
+                                "ar_event_source": True,
+                                "ar_absence_pending": n == 62 and origin == "AV23",
+                            }
                             if family == "LISTA_AR"
                             else {
                                 "confirmed_slots": [
@@ -167,8 +172,8 @@ def test_live_day_replay(monkeypatch):
                     for origin in origins
                 ]
                 retries = []
-                if n in (31, 61):
-                    closed = cut - step
+                if n in (31, 61, 62):
+                    closed = cut - step if n != 62 else start + timedelta(hours=5)
                     retries = recover_closures(
                         Snapshot.open(out, scoped=True),
                         coverage,
@@ -176,6 +181,7 @@ def test_live_day_replay(monkeypatch):
                         100000,
                         prepare=lambda *_args, **_kwargs: None,
                         dependency_changed=lambda *_args: True,
+                        observed_changes=(lambda *_args: {"ZC"}) if n == 62 else None,
                     )
                     assert retries
                 document = dict(doc, coverage=coverage, retry_closures=retries)
