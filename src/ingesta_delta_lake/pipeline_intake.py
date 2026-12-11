@@ -112,6 +112,8 @@ class Intake:
                 state TEXT NOT NULL, published_at TEXT, result TEXT);
             CREATE INDEX IF NOT EXISTS pending_inputs ON inputs(state, family, producer_time);
             CREATE INDEX IF NOT EXISTS intake_source_paths ON inputs(source_path);
+            CREATE INDEX IF NOT EXISTS intake_coverage_period
+                ON inputs(family, origin, producer_time);
             CREATE TABLE IF NOT EXISTS receipts(
                 receipt_id TEXT PRIMARY KEY, published_at TEXT NOT NULL, result TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS failures(

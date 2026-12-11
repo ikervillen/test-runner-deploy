@@ -9,6 +9,7 @@ from test_pipeline_runtime import pipeline_config as pipeline_config
 
 from ingesta_delta_lake.common import IntegrityError
 from ingesta_delta_lake.pipeline_bronze import BronzeFeed
+from ingesta_delta_lake.pipeline_coverage import journal_rows
 from ingesta_delta_lake.pipeline_intake import Intake
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
 from ingesta_delta_lake.runtime import atomic_json
@@ -36,6 +37,9 @@ def test_slot_receipts_only_attest_exact_successful_revisions(config, pipeline_c
                 [1, first, "AV21", stamp, False]
             ]
         accepted = {"status": "APPLIED", "delta_version": 1}
+        assert journal_rows(intake, worker.storage, ids=[first], result=accepted) == [
+            (family, "AV21", "2026-11-25T08:30:00", [1, first, "empty"])
+        ]
         assert intake.slot_receipts(family, [first], accepted) == [[1, first, "AV21", stamp, 2]]
         intake.acknowledge([first], accepted, published_at="2026-11-25T07:31:00+00:00")
         assert intake.slot_receipts(family, [], {}) == [[1, first, "AV21", stamp, 2]]
@@ -43,6 +47,16 @@ def test_slot_receipts_only_attest_exact_successful_revisions(config, pipeline_c
         second = intake.remember(family, capture(worker.source, "AV21", path, stamp))
         intake.publish_captures(worker.storage.exchange, limit=8)
         assert second != first
+        assert journal_rows(intake, worker.storage, after=0, through=1) == []
+        assert journal_rows(intake, worker.storage, after=0, through=2) == [
+            (family, "AV21", "2026-11-25T08:30:00", [2, second, "pending"])
+        ]
+        assert (
+            journal_rows(intake, worker.storage, ids=[second], result={"status": "NO_CHANGE"})[0][
+                3
+            ][2]
+            == "empty"
+        )
         assert intake.slot_receipts(family, [first], accepted) == [
             [2, second, "AV21", stamp, False]
         ]

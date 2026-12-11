@@ -23,10 +23,11 @@ from .contracts import CONTRACTS
 from .live_epoch import BOOTSTRAP, epoch
 from .pipeline_archive import Archive
 from .pipeline_archive_queue import ArchiveQueue
+from .pipeline_coverage import SCAN_KEY, journal_rows
 from .pipeline_handoff import BronzeHandoff
 from .pipeline_intake import Intake, discover_lanes
 from .pipeline_policy import LANES, STORES, IndependentPipelines
-from .pipeline_publications import SilverSnapshot, publish_family
+from .pipeline_publications import SilverSnapshot, publish_coverage, publish_family
 from .pipeline_retirement_queue import RetirementQueue
 from .pipeline_view import ArchiveSnapshot
 from .reviews import pending_families
@@ -310,6 +311,7 @@ class PipelineWorker:
                 captured[key] += review_capture[key] + (priority[key] if priority else 0)
         else:
             captured = intake.capture_live(self.source, self.policy, candidates, window=window)
+        prior_head = int(intake.setting("published_capture_sequence") or 0)
         try:
             intake.publish_captures(
                 self.storage.exchange, limit=getattr(self.policy, f"{self.lane}_batch_files")
@@ -317,6 +319,26 @@ class PipelineWorker:
         except Exception as exc:
             self.event({"event": "BRONZE_PUBLICATION_FAILED", "error": str(exc)})
         if self.lane == "live":
+            if (self.storage.exchange / "silver" / "current.json").is_file():
+                head = int(intake.setting("published_capture_sequence") or 0)
+                cursor = int(intake.setting(SCAN_KEY) or 0)
+                through = min(head, cursor + 256)
+                latest = prior_head if cursor else max(0, head - 1024)
+                try:
+                    publish_coverage(
+                        self.storage,
+                        self.identity,
+                        [
+                            *journal_rows(intake, self.storage, after=cursor, through=through),
+                            *journal_rows(
+                                intake, self.storage, after=max(latest, through), through=head
+                            ),
+                        ],
+                    )
+                    if through > cursor:
+                        intake.set(SCAN_KEY, str(through))
+                except (IntegrityError, OSError, ValueError) as exc:
+                    self.event({"event": "SILVER_COVERAGE_FAILED", "error": str(exc)})
             blocked = set(captured.get("ar_capture_pending", ()))
             for failure in failures:
                 origin = failure["origin"]
@@ -346,7 +368,31 @@ class PipelineWorker:
             "newer.source_path=i.source_path AND newer.family=i.family AND newer.rowid>i.rowid)",
             times,
         )
+        unavailable = blocked | {row[0] for row in pending}
         pin, semantic_pin = self.ar_result
+        silver_pointer = self.storage.exchange / "silver" / "current.json"
+        if window is not None and silver_pointer.is_file():
+            try:
+                pinned = SilverSnapshot.open(self.storage)
+                if pinned.manifest["tables"].get("LISTA_AR") is not None:
+                    # This records discovery through the producer cut. AR
+                    # does not have scheduled CSV deliveries.
+                    cutoff = window.start.isoformat()
+                    publish_coverage(
+                        self.storage,
+                        self.identity,
+                        [
+                            (
+                                "LISTA_AR",
+                                origin,
+                                cutoff,
+                                [0, "discovery", "pending" if origin in unavailable else "swept"],
+                            )
+                            for origin, _ in self.source.sources
+                        ],
+                    )
+            except (IntegrityError, OSError, ValueError) as exc:
+                self.event({"event": "SILVER_COVERAGE_FAILED", "error": str(exc)})
         atomic_json(
             self.storage.exchange / "ar-intake.json",
             {
@@ -354,7 +400,7 @@ class PipelineWorker:
                 "pin": pin,
                 "semantic_pin": semantic_pin,
                 "discovered_at": stamp,
-                "blocked_origins": sorted(blocked | {row[0] for row in pending}),
+                "blocked_origins": sorted(unavailable),
             },
         )
 
@@ -478,9 +524,12 @@ class PipelineWorker:
                     identity=self.identity,
                     family=family,
                     captured_ids=ids,
-                    slot_receipts=intake.slot_receipts(family, ids, result)
-                    if self.lane == "live" and family in {"LISTA_DEFECTOS", "LISTA_RECH", "CONT_ZC"}
+                    slot_receipts=(lambda: intake.slot_receipts(family, ids, result))
+                    if self.lane == "live" and family in LIVE_SLOT_FAMILIES
                     else None,
+                    coverage_rows=journal_rows(intake, self.storage, ids=ids, result=result)
+                    if self.lane == "live" and family in LIVE_SLOT_FAMILIES and ids
+                    else (),
                 )
                 if family == "CONT_ZC":
                     result.setdefault("timing_zc", {})["silver_publish_seconds"] = round(
