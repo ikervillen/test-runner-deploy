@@ -85,3 +85,16 @@ Write-Output "Silver: $silver"
 Write-Output "Gold: $scores"
 docker --context $context inspect $ingest $gold $api --format '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}} {{.RestartCount}}'
 if (!$silverOk -or !$scoresOk) { throw 'No se pudo completar la verificacion operativa AR.' }
+
+$front = Worker 'frontend'
+$scoreJson = docker --context $context exec $front wget -q -O - -T 5 http://127.0.0.1:8080/api/live/scores
+if ($LASTEXITCODE -eq 0) {
+    $live = ($scoreJson -join [Environment]::NewLine) | ConvertFrom-Json
+    $rows = @($live.hours | Where-Object { $_.state -eq 'closed' } | ForEach-Object { $_.results })
+    $official = @($rows | Where-Object { $null -ne $_.total_penalty }).Count
+    $partial = @($rows | Where-Object { $null -ne $_.partial_subtotal }).Count
+    $liveState = if ($official -gt 0) { 'OFFICIAL_SCORES_VISIBLE' } else { 'RECOVERY_PENDING' }
+    Write-Output "Live scores: $liveState closed_results=$($rows.Count) official=$official provisional=$partial"
+} else {
+    Write-Output 'Live scores: LIVE_SCORE_CHECK_UNAVAILABLE'
+}
