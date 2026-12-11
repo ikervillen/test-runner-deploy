@@ -288,6 +288,8 @@ def _seven_positions(evidence, source, extra_defects=()):
 def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slots(
     tmp_path, monkeypatch
 ):
+    from deltalake import DeltaTable
+
     from app.gold.common import read_json
     from app.gold.evidence import attribution
     from app.gold.live_hours import recover_closures
@@ -515,9 +517,15 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
         if row["line"] in uncertain:
             assert promoted[row["result_id"]]["total_penalty"] == row["partial_subtotal"]
     before = Snapshot.open(output).publication_id
+    tracked = [
+        output / "tables" / name
+        for name in ("quality_scores", "publication_scope_status", "mia_reference_values")
+    ]
+    versions = [DeltaTable(str(path)).version() for path in tracked]
     replay = run(corrected.root, output, confirmed_input=corrected, cutoff=close, **options)
     assert replay["status"] == "UNCHANGED"
     assert Snapshot.open(output).publication_id == before
+    assert [DeltaTable(str(path)).version() for path in tracked] == versions
 
 
 def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path, monkeypatch):

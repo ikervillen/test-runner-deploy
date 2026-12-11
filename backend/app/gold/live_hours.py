@@ -275,7 +275,7 @@ def retry_closures(
     ar_only=False,
     ar_observed=None,
 ):
-    from .pipeline import LIVE_FAMILIES, MIA_FAMILIES, _component_coverage, _coverage_ready
+    from .pipeline import LIVE_FAMILIES, MIA_FAMILIES, _component_coverage
 
     start, _ = hour_holding(cutoff)
     lowest = start - timedelta(hours=7)
@@ -380,11 +380,7 @@ def retry_closures(
             )
         )
         if (
-            revised
-            and ar_observed is not None
-            and (
-                _coverage_ready(probe, production, window, [], {"LISTA_AR"}) or ar_observed(window)
-            )
+            revised and ar_observed is not None and ("AR" not in blocked or ar_observed(window))
         ) or ((older or ar_changed or len(result) < 12) and eligible):
             result.append([identity, left.isoformat(), right.isoformat(), chunk.cutoff.isoformat()])
         elif revised:
@@ -396,7 +392,7 @@ def retry_closures(
                 invalidate is not None
                 and row["estado"] == "READY"
                 and not row.get("reason_code")
-                and not _coverage_ready(probe, production, window, [], {"LISTA_AR"})
+                and "AR" in blocked
             ):
                 invalidate.append(
                     [
