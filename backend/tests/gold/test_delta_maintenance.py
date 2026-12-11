@@ -113,14 +113,22 @@ def test_retention_window_must_be_explicit_and_bounded(tmp_path, capsys, days):
     assert "retention" in capsys.readouterr().err
 
 
-def test_live_archive_protects_delta_versions_from_maintenance(tmp_path):
-    from app.gold.common import atomic_json
+def test_live_release_keeps_the_current_scores_and_shortens_retention(store):
+    from deltalake import DeltaTable
 
-    published = tmp_path / "gold" / "published"
-    published.mkdir(parents=True)
-    checkpoint = published.parent / "checkpoint"
+    from app.gold.common import atomic_json
+    from app.gold.maintenance import release_space
+
+    root, _, _published = store
+    checkpoint = root.parent / "checkpoint"
     checkpoint.mkdir()
     atomic_json(checkpoint / "identity.json", {"lane": "live", "identity": "test"})
-    with pytest.raises(IntegrityError, match="retained by the cumulative archive"):
-        maintain(published, keep_days=1)
-    assert not (published / "maintenance-status.json").exists()
+    current = contents(root)
+    result = release_space(root)
+    assert result["status"] == "MAINTAINED"
+    assert contents(root) == current
+    tables = Snapshot.open(root).manifest["tables"]
+    uri = next(row["uri"] for row in tables if row["name"] == "quality_scores")
+    configuration = DeltaTable(str(root / uri)).metadata().configuration
+    assert configuration["delta.deletedFileRetentionDuration"] == "interval 7 days"
+    assert configuration["delta.logRetentionDuration"] == "interval 7 days"

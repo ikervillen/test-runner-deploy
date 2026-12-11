@@ -225,8 +225,10 @@ class SlotCoverage:
     def observed(self, family, origin, slot):
         if slot in self.slots[family, origin]:
             return True
-        part = self.index.find(self.roots[family], (origin, slot)) if family in self.roots else None
-        return bool(part and part["rows"] and part.get("time_bounds"))
+        if family not in self.roots or self.index is None:
+            return False
+        part = self.index.find(self.roots[family], (origin, slot))
+        return bool(part and part.get("rows") and part.get("time_bounds"))
 
     def observable_components(self, origin, window):
         slots = required_slots(window.start, window.cutoff, self.seconds)
@@ -250,17 +252,23 @@ class SlotCoverage:
                 if key in self.examined and slot not in prior:
                     continue
                 self.examined.add(key)
-                part = (
-                    self.index.find(self.roots[family], (line, slot))
-                    if family in self.roots and self.index is not None
-                    else None
+                observed = self.observed(family, line, slot)
+                capture = self.receipts.entry(family, line, slot)
+                pending_revision = (
+                    capture is not None
+                    and len(capture) > 3
+                    and bool(capture[3])
+                    and not capture[2]
+                    and not observed
                 )
+                if pending_revision:
+                    known.discard(slot)
+                    continue
                 if (
-                    slot in prior
-                    or slot in known
-                    or slot in self.slots[family, line]
+                    observed
                     or self.receipts.confirmed(family, line, slot)
-                    or part
+                    or slot in prior
+                    or slot in known
                 ):
                     known.add(slot)
             row["confirmed_slots"] = sorted(known)

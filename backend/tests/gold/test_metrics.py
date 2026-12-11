@@ -42,7 +42,7 @@ def test_maximum_is_before_sum_and_after_machine_filter():
     )
 
 
-def test_window_rejections_count_against_the_inspection_denominator():
+def test_unpaired_branch_is_excluded_even_when_the_same_defect_has_another_pair():
     paired = {
         **inspection(1, 1000),
         "rechazos": 20,
@@ -56,9 +56,9 @@ def test_window_rejections_count_against_the_inspection_denominator():
         {
             "espacio_defecto": "fenix_mia",
             "codigo_defecto": "7",
-            "rechazos": 70,
+            "rechazos": 20,
             "inspeccionadas": 1000,
-            "percent": 70 / 1000 * 100,
+            "percent": 2.0,
         }
     ]
     both = mia_bases(
@@ -591,7 +591,7 @@ def test_one_missing_mia_reference_keeps_the_calculable_defect():
     validate(result.tables)
 
 
-def test_capacity_uses_the_machine_valid_at_the_parameter_start():
+def test_capacity_uses_both_accredited_machine_validities():
     from app.gold.context import capacity as capacity_timeline
 
     middle = START + timedelta(minutes=30)
@@ -613,26 +613,21 @@ def test_capacity_uses_the_machine_valid_at_the_parameter_start():
             "num_secciones": 12,
         }
     ]
-    drops = [{"id_gotas": i, "valor": i} for i in (2, 3)]
-    open_machine = [
-        {"id_maquina_fenix": 6, "vigente_desde": START, "vigente_hasta": None, "id_gotas": 2}
+    machines = [
+        {"id_maquina_fenix": 6, "vigente_desde": START, "vigente_hasta": middle, "id_gotas": 2},
+        {"id_maquina_fenix": 6, "vigente_desde": middle, "vigente_hasta": None, "id_gotas": 3},
     ]
-    capacities, pending = capacity_timeline([production], parameters, open_machine, drops)
+    drops = [{"id_gotas": i, "valor": i} for i in (2, 3)]
+    capacities, pending = capacity_timeline([production], parameters, machines, drops)
     assert pending == []
     assert (
         ar_bases([], capacities, window(), production=production)["exposure"][
             "tiempo_disponible_us"
         ]
-        == 24 * 60 * 60_000_000
+        == (24 * 30 + 36 * 30) * 60_000_000
     )
-    successive = [
-        {"id_maquina_fenix": 6, "vigente_desde": START, "vigente_hasta": middle, "id_gotas": 2},
-        {"id_maquina_fenix": 6, "vigente_desde": middle, "vigente_hasta": None, "id_gotas": 3},
-    ]
-    partial, pending = capacity_timeline([production], parameters, successive, drops)
-    assert pending == []
     with pytest.raises(IntegrityError, match="does not cover"):
-        ar_bases([], partial, window(), production=production)
+        ar_bases([], capacities[:1], window(), production=production)
 
 
 def test_day_of_live_cuts_keeps_numeric_subtotals_when_late_evidence_closes_the_hour():

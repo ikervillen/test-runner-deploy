@@ -170,21 +170,24 @@ _PROGRESS_KEYS = (
 )
 
 
-def _progress_path(storage):
-    return storage.gold / "inputs" / "recovery-progress.json"
+def _progress_file(storage, publication_id):
+    return storage.gold / "inputs" / "recovery-progress" / f"{publication_id}.json"
 
 
 def _overlay_progress(storage, evidence) -> None:
     """Resume a cursor without treating that movement as a new score input."""
     if evidence is None:
         return
-    path = _progress_path(storage)
+    path = _progress_file(storage, evidence.publication_id)
+    legacy = storage.gold / "inputs" / "recovery-progress.json"
+    if not path.exists():
+        path = legacy
     if not path.exists():
         return
     from .common import read_json
 
     payload = read_json(path)
-    if payload.get("publication_id") != evidence.publication_id:
+    if path == legacy and payload.get("publication_id") != evidence.publication_id:
         return
     evidence.document.update({key: payload[key] for key in _PROGRESS_KEYS if key in payload})
 
@@ -1248,6 +1251,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     for family in incremental:
         del tables[family]
     progress = {key: doc.pop(key) for key in _PROGRESS_KEYS if key in doc} if lane == "live" else {}
+
+    def publish_progress(identity):
+        if progress:
+            atomic_json(_progress_file(storage, identity), progress)
+
     evidence = save(
         storage.gold / "inputs",
         doc,
@@ -1256,12 +1264,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
         reuse=previous if lane == "live" else None,
         fact_refs=(ref for ref, _, _ in incremental.values()),
         lineage_refs=(part for _, parts, _ in incremental.values() for part in parts),
+        before_pointer=publish_progress if lane == "live" else None,
     )
     if progress:
-        atomic_json(
-            _progress_path(storage),
-            {"publication_id": evidence.publication_id, **progress},
-        )
         evidence.document.update(progress)
     release_stale_inputs(storage)
     return evidence

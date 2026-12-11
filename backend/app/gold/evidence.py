@@ -178,7 +178,17 @@ def _unpack_parts(root, ref):
     return {**{k: v for k, v in ref.items() if k != "parts_pages"}, "parts": parts}
 
 
-def save(root, document, tables, *, window_seconds=None, reuse=None, fact_refs=(), lineage_refs=()):
+def save(
+    root,
+    document,
+    tables,
+    *,
+    window_seconds=None,
+    reuse=None,
+    fact_refs=(),
+    lineage_refs=(),
+    before_pointer=None,
+):
     """Persist all bytes before making this input eligible for a Gold publication."""
     root.mkdir(parents=True, exist_ok=True)
     document, tables = dict(document), dict(tables)
@@ -260,6 +270,8 @@ def save(root, document, tables, *, window_seconds=None, reuse=None, fact_refs=(
     identity = hashlib.sha256(payload_bytes).hexdigest()
     path = root / f"{identity}.json"
     immutable_json(path, payload, max_bytes=MAX_MANIFEST_BYTES)
+    if before_pointer is not None:
+        before_pointer(identity)
     evidence = Evidence.open(root, identity)
     previous_id = None
     pointer_path = root / "current.json"

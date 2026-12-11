@@ -351,6 +351,32 @@ def test_observed_silver_slot_stays_accredited_without_a_verified_receipt(tmp_pa
     assert "confirmed_slots" not in waiting
 
 
+def test_pending_revision_drops_a_receipt_only_slot_and_an_empty_fragment_does_not_count(tmp_path):
+    stop = START + STEP
+    slot = slot_number(stop, 600)
+    hour = Window("p", "HOUR", START, stop, stop)
+    receipt = BlankReceipts(tmp_path, 600, persist=False)
+    receipt.page(slot)[1][f"{FAMILY}:AV23:{slot}"] = [2, "revision", False, True]
+    historical = dict(source=FAMILY, origin="AV23", estado="READY", confirmed_slots=[slot])
+    SlotCoverage(
+        [historical], seconds=600, indexed={}, tables={}, index=None, receipts=receipt
+    ).prepare(START, stop)
+    assert not covers(historical, hour)
+    notice = BlankReceipts(tmp_path / "notice", 600, persist=False)
+    notice.page(slot)[1][f"{FAMILY}:AV23:{slot}"] = [2, "notice", False, False]
+    kept = dict(source=FAMILY, origin="AV23", estado="READY", confirmed_slots=[slot])
+    SlotCoverage([kept], seconds=600, indexed={}, tables={}, index=None, receipts=notice).prepare(
+        START, stop
+    )
+    assert covers(kept, hour)
+    empty = {FAMILY: [{"parts": [{"partition": ["AV23", slot], "rows": 0, "time_bounds": [0, 1]}]}]}
+    blank = dict(source=FAMILY, origin="AV23", estado="READY")
+    SlotCoverage(
+        [blank], seconds=600, indexed=empty, tables={}, index=None, receipts=notice
+    ).prepare(START, stop)
+    assert not covers(blank, hour)
+
+
 def test_three_field_blank_receipt_still_confirms_the_slot(tmp_path):
     stop = START + STEP
     slot = slot_number(stop, 600)

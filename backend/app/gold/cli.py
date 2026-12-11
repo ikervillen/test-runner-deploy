@@ -78,6 +78,13 @@ def main(argv=None):
         required=True,
         help="Publications younger than this stay fully readable for rollback",
     )
+    release = commands.add_parser("release-space")
+    release.add_argument(
+        "--root",
+        type=Path,
+        required=True,
+        help="Gold volume or its published directory. Removes obsolete Parquet only.",
+    )
     check = commands.add_parser("validate-gold")
     check.add_argument("--root", type=Path, required=True)
     check.add_argument("--max-rows", type=int, default=250_000)
@@ -125,6 +132,10 @@ def main(argv=None):
             from .maintenance import maintain
 
             result = maintain(args.root, keep_days=args.keep_days)
+        elif args.command == "release-space":
+            from .maintenance import release_space
+
+            result = release_space(args.root)
         elif args.command == "inventory":
             from .publications import Snapshot
 

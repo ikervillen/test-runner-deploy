@@ -144,9 +144,17 @@ def mia_bases(
     denominator = sum(by.values())
     rejected: defaultdict[tuple[str, str], int] = defaultdict(int)
     for r in filtered(rejections, selection):
+        sample = (
+            r["id_produccion"],
+            r["linea"],
+            r["ramal"],
+            r["periodo_inicio"],
+            r["periodo_fin"],
+        )
         if (
             r["id_produccion"] == window.production_id
             and window.includes_sample(r)
+            and sample in by
             and (defect_codes is None or r["codigo_defecto"] in defect_codes)
         ):
             rejected[(r["espacio_defecto"], r["codigo_defecto"])] += r["rechazos"]

@@ -50,10 +50,27 @@ from .write_telemetry import (
 MANIFEST_SCHEMA = "quality-publication-v1"
 POINTER_SCHEMA = "quality-pointer-v1"
 RETENTION = {
-    "delta.enableExpiredLogCleanup": "false",
-    "delta.logRetentionDuration": "interval 36500 days",
-    "delta.deletedFileRetentionDuration": "interval 36500 days",
+    "delta.enableExpiredLogCleanup": "true",
+    "delta.logRetentionDuration": "interval 7 days",
+    "delta.deletedFileRetentionDuration": "interval 7 days",
 }
+_SCOPE_FIELDS = (
+    "scope_id",
+    "id_produccion",
+    "source",
+    "origin",
+    "period_start",
+    "period_end",
+    "estado",
+    "reason_code",
+)
+
+
+def _same_scope(row, accepted) -> bool:
+    def instant(value):
+        return value.isoformat() if hasattr(value, "isoformat") else value
+
+    return all(instant(row.get(key)) == instant(accepted.get(key)) for key in _SCOPE_FIELDS)
 
 
 def envelope(root: Path, publication_id: str | None = None) -> tuple[dict, dict]:
@@ -773,12 +790,7 @@ class Publisher:
                         row["fecha_calculo"] = accepted["fecha_calculo"]
                 elif name == "publication_scope_status":
                     accepted = previous_scopes.get(row["scope_id"])
-                    volatile = {"evidence_reference", "last_successful_discovery"}
-                    if accepted and all(
-                        row.get(key) == value
-                        for key, value in accepted.items()
-                        if key not in volatile
-                    ):
+                    if accepted and _same_scope(row, accepted):
                         row["evidence_reference"] = accepted["evidence_reference"]
                         row["last_successful_discovery"] = accepted["last_successful_discovery"]
                 yield check_row(name, row)
