@@ -5,6 +5,7 @@ from app.gold.metrics import Window
 from app.gold.silver_coverage import (
     BlankReceipts,
     SlotCoverage,
+    confirmed_blanks,
     covers,
     missing_slots,
     revised_components,
@@ -14,6 +15,24 @@ from app.gold.silver_coverage import (
 START = datetime(2026, 11, 25, 8)
 STEP = timedelta(minutes=10)
 FAMILY = "LISTA_DEFECTOS"
+
+
+def test_silver_exact_empty_attestation_survives_without_bronze(tmp_path):
+    from types import SimpleNamespace
+
+    stamp = (START + STEP).isoformat()
+    snapshot = SimpleNamespace(
+        manifest={
+            "identity": "worker",
+            "tables": {FAMILY: {"slot_receipts": [[1, "empty", "AV23", stamp, 2]]}},
+        }
+    )
+    storage = SimpleNamespace(exchange=tmp_path)
+    policy = SimpleNamespace(window_seconds=600, live_batch_files=32)
+    key = FAMILY, "AV23", slot_number(START + STEP, 600)
+    assert confirmed_blanks(storage, snapshot, policy) == ({key: (1, "empty")}, {key: "empty"})
+    snapshot.manifest["tables"][FAMILY]["slot_receipts"] = [[2, "pending", "AV23", stamp, False]]
+    assert confirmed_blanks(storage, snapshot, policy) == ({key: (2, "pending")}, {})
 
 
 def test_window_fingerprint_ignores_other_hours_and_origins(tmp_path):
@@ -119,6 +138,9 @@ def test_index_and_inline_match_without_bridging_missing_or_decoding_parquet(tmp
     hour = Window("production", "HOUR", START, START + 6 * STEP, START + 6 * STEP)
     receipts = BlankReceipts(tmp_path / "slots", 600)
     blank = (FAMILY, "AV32", slots[2])
+    delivered = {
+        (FAMILY, "AV32", slot): (10 + i, f"capture-{i}") for i, slot in enumerate(slots) if i != 2
+    }
 
     def project(ref):
         row = dict(source=FAMILY, origin="AV32", estado="READY", live_until="11:10")
@@ -134,6 +156,10 @@ def test_index_and_inline_match_without_bridging_missing_or_decoding_parquet(tmp
         projection.finalize(hour.cutoff)
         return row
 
+    assert missing_slots(project({"parts_root": tree}), hour) == [
+        START + STEP * i for i in range(1, 7)
+    ]
+    receipts.update(delivered, dict.fromkeys(delivered))
     inline = project({"parts": parts})
     indexed = project({"parts_root": tree})
     assert inline == indexed
@@ -341,12 +367,12 @@ def test_event_intake_health_uses_discovery_age_and_silver_pin_not_csv_age(tmp_p
     }
     atomic_json(tmp_path / "ar-intake.json", status)
     assert ar_blocked_origins(storage, manifest, config, 300, now=clock) == ["AV23"]
-    assert ar_blocked_origins(storage, manifest, config, 300, now=clock + STEP) == ["AV21", "AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 300, now=clock + STEP) is None
     manifest["tables"]["LISTA_AR"]["version"] = 231
-    assert ar_blocked_origins(storage, manifest, config, 300, now=clock) == ["AV21", "AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 300, now=clock) == ["AV23"]
 
 
-def test_semantic_intake_requires_exact_reference_state_and_keeps_discovery_guard(tmp_path):
+def test_silver_reference_changes_invalidate_ar_input_but_not_discovery(tmp_path):
     from copy import deepcopy
     from datetime import UTC
     from types import SimpleNamespace
@@ -394,19 +420,22 @@ def test_semantic_intake_requires_exact_reference_state_and_keeps_discovery_guar
     doc["ar_reference_controls"] = ar_reference_controls(manifest)
     doc["ar_semantic_pin"] = ar.ar_silver_pin(manifest)
     assert ar_pin(doc, {}) == previous_pin
-    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV21", "AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
     atomic_json(source, semantic)
     assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
-    assert ar_blocked_origins(storage, manifest, config, 600, now=clock + STEP) == ["AV21", "AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock + STEP) is None
 
     for field in ("version", "schema_id", "table_id"):
         revised = deepcopy(manifest)
         revised["tables"]["SIP_DEFECTO_STATUS"][field] = "changed"
-        assert ar_blocked_origins(storage, revised, config, 600, now=clock) == ["AV21", "AV23"]
+        assert ar_blocked_origins(storage, revised, config, 600, now=clock) == ["AV23"]
+        assert ar_pin(dict(doc, ar_semantic_pin=ar.ar_silver_pin(revised)), {}) != previous_pin
 
     status_ref["ar_semantic_hash"] = "reference-review"
     atomic_json(source, dict(semantic, pin=ar.ar_document_pin(manifest)))
-    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV21", "AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
+    assert ar_pin(dict(doc, ar_semantic_pin=ar.ar_silver_pin(manifest)), {}) != previous_pin
     status_ref["ar_semantic_hash"] = "accepted-control"
     manifest["controls"]["LISTA_AR"]["hash"] = "consecutive-event-scope"
-    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV21", "AV23"]
+    assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
+    assert ar_pin(dict(doc, ar_semantic_pin=ar.ar_silver_pin(manifest)), {}) != previous_pin

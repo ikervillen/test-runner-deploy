@@ -16,6 +16,7 @@ from app.domain.score_math import _ScoreConfig, _status
 from app.infrastructure.query_work import query_checkpoint
 
 from .common import IntegrityError, digest, live_epoch
+from .contracts import _score_components
 from .live_archive import eligible_cutoff
 from .live_view import (
     _by_key,
@@ -30,7 +31,7 @@ from .live_view import (
 from .metrics import Window
 from .scenarios import rates_from_amounts
 from .score_policy import EDITABLE, Changes, amend, configuration, conflict
-from .scoring import SCORE_COMPONENTS, calculate
+from .scoring import APPLICABLE_FORMULA_PREFIX, SCORE_COMPONENTS, calculate
 
 PAGE_SIZE = 16
 HOUR = timedelta(hours=1)
@@ -559,15 +560,23 @@ def _simulate(
 ):
     if (
         scope["estado"] != "READY"
-        or scope["reason_code"]
-        or score["formula_version"] != "shared-score-math-v1"
+        or any(
+            not reason.endswith("_NOT_APPLICABLE")
+            for reason in (scope["reason_code"] or "").split(";")
+            if reason
+        )
+        or (
+            score["formula_version"] != "shared-score-math-v1"
+            and not score["formula_version"].startswith(APPLICABLE_FORMULA_PREFIX)
+        )
     ):
         raise conflict("El cierre no tiene un score completo acreditado.")
     if official is None:
         official = _by_key(q, "quality_score_components", "id_resultado", result)
     by_name = {row["componente"]: row for row in official}
-    if set(by_name) != SCORE_COMPONENTS or len(by_name) != len(official):
-        raise conflict("El cierre no conserva los ocho componentes acreditados.")
+    expected = _score_components(score["formula_version"], score.get("reference_id"))
+    if set(by_name) != expected or len(by_name) != len(official):
+        raise conflict("El cierre no conserva todos los componentes aplicables acreditados.")
     try:
         original = config(score["config_id"])
     except (OSError, ValueError, IntegrityError, KeyError) as exc:
@@ -587,9 +596,9 @@ def _simulate(
     baseline = _totals(by_name, original["score"])
     if allow_reweight and any(baseline[key] != score[key] for key in FIELDS):
         raise conflict("Los componentes disponibles no reproducen exactamente el score oficial.")
-    if set(retained) == SCORE_COMPONENTS:
+    if set(retained) == expected:
         return _comparison(q, score, official, _totals(retained, proposal), list(retained.values()))
-    missing = SCORE_COMPONENTS - retained.keys()
+    missing = expected - retained.keys()
     arguments = dict(
         mia={"exposure": {}, "rates": []},
         ar=None,

@@ -320,7 +320,12 @@ def _iter_table(tables, name):
 
 
 def _score_components(formula, reference):
-    from .scoring import LIVE_PARTIAL_MIA_FORMULA, PARTIAL_FORMULA_PREFIX, SCORE_COMPONENTS
+    from .scoring import (
+        APPLICABLE_FORMULA_PREFIX,
+        LIVE_PARTIAL_MIA_FORMULA,
+        PARTIAL_FORMULA_PREFIX,
+        SCORE_COMPONENTS,
+    )
 
     components = {"MIA", "Critico", "Grave", "Mayor", "Menor", "Leve", "DAR", "ZC"}
     if formula == LIVE_PARTIAL_MIA_FORMULA:
@@ -336,6 +341,14 @@ def _score_components(formula, reference):
             or ("MIA" not in components and reference is not None)
         ):
             raise IntegrityError("Invalid partial score component membership")
+    elif formula.startswith(APPLICABLE_FORMULA_PREFIX):
+        members = formula.removeprefix(APPLICABLE_FORMULA_PREFIX).split(",")
+        components = set(members)
+        if (
+            sorted(components) != members
+            or not (SCORE_COMPONENTS - {"MIA", "ZC"}) <= components < SCORE_COMPONENTS
+        ):
+            raise IntegrityError("Invalid applicable score component membership")
     return components
 
 

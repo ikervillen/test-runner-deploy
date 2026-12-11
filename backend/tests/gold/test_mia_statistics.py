@@ -47,6 +47,32 @@ def test_first_sample_second_sample_and_same_cut_correction():
     assert effective["A"]["values"] == []
 
 
+def test_late_cut_replaces_only_the_reconstructed_model():
+    earlier, _ = cycle({"A": {DEFECT: 1.0}, "B": {DEFECT: 2.0}}, -10)
+    same, _ = cycle({"A": {DEFECT: 3.0}, "B": {DEFECT: 4.0}}, 0)
+    future, _ = cycle({"A": {DEFECT: 90.0}}, 10)
+    stored, effective = live_statistics(
+        {"A": {DEFECT: 5.0}},
+        CUT,
+        previous_sets=earlier["sets"] + same["sets"] + future["sets"],
+        previous_values=earlier["values"] + same["values"] + future["values"],
+        historical={},
+        segments=SEGMENTS,
+        catalog="catalog",
+        requested={"B": {DEFECT}},
+        reuse_cut_sample=True,
+        replace_models={"A"},
+    )
+    for model, expected in (("A", 3.0), ("B", 3.0)):
+        row = effective[model]["values"][0]
+        assert row["muestras"] == 2 and row["media_percent"] == expected
+    by_id = {row["reference_id"]: row["media_percent"] for row in stored["values"]}
+    assert {row["valor"]: by_id[row["reference_id"]] for row in stored["sets"]} == {
+        "A": 5.0,
+        "B": 4.0,
+    }
+
+
 def test_historical_model_then_segment_then_live_per_defect():
     productions = [
         {

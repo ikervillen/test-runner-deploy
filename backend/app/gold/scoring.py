@@ -26,6 +26,7 @@ from .mia_statistics import ready_reference
 class ScoreResult:
     tables: dict[str, list[dict]]
     pending: tuple[str, ...]
+    not_applicable: tuple[str, ...] = ()
 
 
 def validate_config(raw: dict) -> None:
@@ -49,6 +50,7 @@ def validate_config(raw: dict) -> None:
 
 LIVE_PARTIAL_MIA_FORMULA = "live-score-mia-pending-v1"
 PARTIAL_FORMULA_PREFIX = "shared-score-partial-v2:"
+APPLICABLE_FORMULA_PREFIX = "shared-score-math-v1-applicable:"
 SCORE_COMPONENTS = frozenset(("MIA", *SEVERITIES, "DAR", "ZC"))
 
 
@@ -139,23 +141,29 @@ def calculate(
     mia_coverage_ready: bool = True,
     component_coverage: dict[str, str] | None = None,
     provisional_mia: bool = False,
+    unpaired_mia: bool = False,
 ) -> ScoreResult:
     """Evaluate credited components; partial rows carry an explicit membership and status."""
     validate_config(config)
     independent = component_coverage is not None
     blockers = dict(component_coverage or {})
-    warnings = []
+    not_applicable = tuple(
+        sorted(code for code in blockers.values() if code.endswith("_NOT_APPLICABLE"))
+    )
+    incomplete = []
     ar_provisional = blockers.get("AR") == "AR_SOURCE_COVERAGE_PENDING"
     if ar_provisional:
-        warnings.append(blockers.pop("AR"))
+        incomplete.append(blockers.pop("AR"))
     if (
         blockers.get("ZC") == "ZC_SOURCE_COVERAGE_PENDING"
         and zc
         and all(row["teoricos"] > 0 for row in zc)
     ):
-        warnings.append(blockers.pop("ZC"))
+        incomplete.append(blockers.pop("ZC"))
     if provisional_mia and blockers.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING":
-        warnings.append(blockers.pop("MIA"))
+        incomplete.append(blockers.pop("MIA"))
+    if unpaired_mia:
+        incomplete.append("LISTA_RECH_BASE_MISSING")
     ar_components = ar.get("pending_by_component", {}) if independent and ar else {}
     ar_pending = [blockers["AR"]] if "AR" in blockers else []
     dar_pending, zc_pending = [], [blockers["ZC"]] if "ZC" in blockers else []
@@ -190,7 +198,7 @@ def calculate(
     pending = ar_pending + dar_pending + zc_pending + list(ar_components.values())
     if not coverage_ready:
         pending.append("SOURCE_COVERAGE_PENDING")
-    reasons = tuple(sorted(set(pending + mia_pending + warnings)))
+    reasons = tuple(sorted(set(pending + mia_pending + incomplete) - set(not_applicable)))
     if not independent and (pending or (mia_pending and not live_mia)):
         return ScoreResult({}, reasons)
     # A missing reference omits that defect. It does not discard defects that already have one.
@@ -346,18 +354,20 @@ def calculate(
     total = round(sum(r["contribucion"] for r in tables["quality_score_components"]), 4)
     weight = round(sum(r["peso"] for r in tables["quality_score_components"]), 4)
     if not tables["quality_score_components"]:
-        return ScoreResult({}, reasons or ("NO_EVALUABLE_WEIGHT",))
+        return ScoreResult({}, reasons or ("NO_EVALUABLE_WEIGHT",), not_applicable)
     if weight <= 0 and not (independent and reasons):
         return ScoreResult({}, ("NO_EVALUABLE_WEIGHT",))
     partial = independent and bool(reasons)
-    formula = (
-        PARTIAL_FORMULA_PREFIX
-        + ",".join(sorted(r["componente"] for r in tables["quality_score_components"]))
-        if partial
-        else "shared-score-math-v1"
-        if evaluate_mia
-        else LIVE_PARTIAL_MIA_FORMULA
-    )
+    formula = "shared-score-math-v1" if evaluate_mia else LIVE_PARTIAL_MIA_FORMULA
+    if independent:
+        members = ",".join(sorted(r["componente"] for r in tables["quality_score_components"]))
+        formula = (
+            PARTIAL_FORMULA_PREFIX + members
+            if partial
+            else APPLICABLE_FORMULA_PREFIX + members
+            if not_applicable
+            else "shared-score-math-v1"
+        )
     tables["quality_scores"].append(
         {
             "id_resultado": identity,
@@ -375,4 +385,4 @@ def calculate(
             "configuration_status": configuration_status,
         }
     )
-    return ScoreResult(tables, reasons)
+    return ScoreResult(tables, reasons, not_applicable)

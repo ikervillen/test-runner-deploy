@@ -8,7 +8,7 @@ from .evidence import OPERATIONS
 from .fragment_delta import EPOCH
 
 SLOT_FAMILIES = OPERATIONS - {"LISTA_AR"}
-COVERAGE_RULE = "ar-events-v1"
+COVERAGE_RULE = "silver-component-evidence-v2"
 OBSERVATION_FAMILIES = {
     "MIA": ("LISTA_DEFECTOS", "LISTA_RECH"),
     "ZC": ("CONT_ZC",),
@@ -83,23 +83,27 @@ def revised_components(
 
 
 def confirmed_blanks(storage, snapshot, policy, *, receipts=None, after=None, through=None):
-    """Verify exact Bronze bytes against owner outcomes carried by the Silver pin."""
+    """Use Silver's verified empty captures, retaining the legacy small-file reader."""
     from ingesta_delta_lake.common import blank_input
     from ingesta_delta_lake.pipeline_bronze import BronzeFeed
 
-    try:
-        feed = BronzeFeed(storage)
-    except FileNotFoundError:
-        return {}, {}
-    if feed.identity != snapshot.manifest["identity"] or not feed.sequence:
-        return {}, {}
-    latest, accepted, captures = {}, {}, {}
+    latest, accepted, captures, verified = {}, {}, {}, {}
     for family in SLOT_FAMILIES:
         for seq, identity, origin, stamp, confirmed in slot_receipts(snapshot, family):
             key = family, origin, slot_number(datetime.fromisoformat(stamp), policy.window_seconds)
             latest[key] = seq, identity
             if confirmed:
-                accepted[key] = seq, identity, stamp
+                if confirmed == 2:
+                    verified[key] = identity
+                else:
+                    accepted[key] = seq, identity, stamp
+
+    try:
+        feed = BronzeFeed(storage)
+    except FileNotFoundError:
+        return latest, verified
+    if feed.identity != snapshot.manifest["identity"] or not feed.sequence:
+        return latest, verified
 
     # Bronze may already contain a newer, still unconfirmed revision.
     through = min(feed.sequence, through) if through is not None else feed.sequence
@@ -113,9 +117,10 @@ def confirmed_blanks(storage, snapshot, policy, *, receipts=None, after=None, th
         slot = slot_number(datetime.fromisoformat(item.producer_time), policy.window_seconds)
         key = captured.family, item.origin, slot
         if key not in latest or latest[key][0] <= captured.sequence:
+            if latest.get(key) != (captured.sequence, captured.input_id):
+                verified.pop(key, None)
             latest[key] = captured.sequence, captured.input_id
             captures[key] = captured
-    verified = {}
     for key, (seq, identity, stamp) in accepted.items():
         if latest[key] != (seq, identity) or seq > through:
             continue
@@ -133,10 +138,12 @@ def confirmed_blanks(storage, snapshot, policy, *, receipts=None, after=None, th
                 and captured.family == key[0]
                 and captured.snapshot.origin == key[1]
                 and captured.snapshot.producer_time == stamp
-                and captured.snapshot.size <= 4096
             ):
                 verified[key] = (
-                    identity if blank_input(feed.read(captured, max_file_bytes=4096)) else None
+                    identity
+                    if captured.snapshot.size <= 4096
+                    and blank_input(feed.read(captured, max_file_bytes=4096))
+                    else None
                 )
         except FileNotFoundError:
             continue
@@ -195,7 +202,7 @@ class SlotCoverage:
         self.coverage = {
             (row["source"], row["origin"]): row
             for row in coverage
-            if row["source"] in SLOT_FAMILIES and row["estado"] == "READY"
+            if row["source"] in SLOT_FAMILIES
         }
         self.receipts = receipts
         for name in SLOT_FAMILIES:
@@ -242,8 +249,11 @@ class SlotCoverage:
                 if key in self.examined:
                     continue
                 self.examined.add(key)
-                if self.receipts.confirmed(family, line, slot) or self.observed(family, line, slot):
+                capture = self.receipts.entry(family, line, slot)
+                if capture and capture[3] and (capture[2] or self.observed(family, line, slot)):
                     known.add(slot)
+                else:
+                    known.discard(slot)
             row["confirmed_slots"] = sorted(known)
             row["slot_seconds"] = self.seconds
 

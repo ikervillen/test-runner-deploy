@@ -334,7 +334,11 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     )
     client = TestClient(create_app(settings))
     absent = {"Critico", "Mayor", "Menor", "Leve"}
-    for slot in slots:
+    from statistics import mean, stdev
+
+    for index, slot in enumerate(slots):
+        population = [4.0] if not index else [1.0, *([4.0] * (index + 1))]
+        expected_mia = round((4.0 - mean(population)) / stdev(population), 4) if index else 0.0
         Clock.stamp = (slot - timedelta(minutes=59)).replace(tzinfo=UTC)
         coverage = []
         for row in coverage_rows:
@@ -401,7 +405,7 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
                 if row["id_resultado"] == score["id_resultado"]
             ]
             assert {row["componente"]: row["score"] for row in parts} == {
-                "MIA": 0.0,
+                "MIA": expected_mia,
                 "Grave": 10.0,
                 "DAR": 10.0,
                 "ZC": 0.0,
@@ -418,7 +422,8 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
         assert len(delivered) == 7
         assert {row["production"] for row in delivered} == {row["id_produccion"] for row in scores}
         for row in delivered:
-            assert row["partial_subtotal"] == 130.0 and row["total_penalty"] is None
+            assert row["partial_subtotal"] == round(130.0 + expected_mia, 4)
+            assert row["total_penalty"] is None
             assert set(row["contributions"]) == {"MIA", "Grave", "DAR", "ZC"}
             assert row["contributions"]["Grave"] == 50.0
             assert row["contributions"]["DAR"] == 80.0
@@ -505,6 +510,14 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     run(corrected.root, output, confirmed_input=corrected, cutoff=close, **options)
     rows = client.get("/api/live/scores").json()["hours"][-2]["results"]
     assert len(rows) == 7 and all(row["state"] == "complete" for row in rows)
+    promoted = {row["result_id"]: row for row in rows}
+    for row in delivered:
+        if row["line"] in uncertain:
+            assert promoted[row["result_id"]]["total_penalty"] == row["partial_subtotal"]
+    before = Snapshot.open(output).publication_id
+    replay = run(corrected.root, output, confirmed_input=corrected, cutoff=close, **options)
+    assert replay["status"] == "UNCHANGED"
+    assert Snapshot.open(output).publication_id == before
 
 
 def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path, monkeypatch):
@@ -612,7 +625,7 @@ def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path,
             if row["estado"] == "READY" and row["codigo_defecto"] in {"1", "9"}
         ]
         assert {row["codigo_defecto"] for row in ready_values} == {"1"}
-        assert 4.0 in {row["media_percent"] for row in ready_values}
+        assert 4.0 not in {row["media_percent"] for row in ready_values}
         assert 4.4 not in {row["media_percent"] for row in ready_values}
         for score in scores:
             details = [
@@ -620,11 +633,12 @@ def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path,
                 for row in published.rows("mia_score_details")
                 if row["id_resultado"] == score["id_resultado"]
             ]
-            assert [row["codigo_defecto"] for row in details] == ["1"]
-            assert details[0]["rechazos"] == 40
-            assert details[0]["inspeccionadas"] == 1000
-            assert details[0]["current_percent"] == 4.0
-            assert details[0]["score"] == 0.0
+            for detail in details:
+                assert detail["codigo_defecto"] == "1"
+                assert detail["rechazos"] == 40
+                assert detail["inspeccionadas"] == 1000
+                assert detail["current_percent"] == 4.0
+                assert detail["historical_mean_percent"] == 1.0
         body = client.get("/api/live/scores").json()
         delivered = [
             row
@@ -634,5 +648,7 @@ def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path,
         ]
         assert len(delivered) == 7
         for row in delivered:
-            assert row["contributions"]["MIA"] == 0.0
-            assert row["component_states"]["MIA"] == "READY"
+            assert row["total_penalty"] is None
+            assert "LISTA_RECH_BASE_MISSING" in row["reason"]
+            if "MIA" not in row["contributions"]:
+                assert row["component_states"]["MIA"] == "WAITING_DEPENDENCY"

@@ -52,7 +52,7 @@ class FixtureSnapshot:
         )
 
 
-def test_only_accredited_missing_closures_are_retried():
+def test_retry_keeps_independent_components_when_zc_is_unavailable():
     early = START + timedelta(minutes=25)
     snapshot = FixtureSnapshot(
         {
@@ -75,9 +75,12 @@ def test_only_accredited_missing_closures_are_retried():
         )
         for name in sources
     ]
-    assert retry_closures(snapshot, coverage[:-1], LATER, 100) == []
+    assert retry_closures(snapshot, [], LATER, 100) == []
     recovered = {item[0]: item[3] for item in retry_closures(snapshot, coverage, LATER, 100)}
     assert recovered == {"outgoing": early.isoformat(), "waiting": END.isoformat()}
+    assert retry_closures(snapshot, coverage[:-1], LATER, 100) == retry_closures(
+        snapshot, coverage, LATER, 100
+    )
 
 
 def test_older_published_partial_with_coverage_reason_is_retried_once():

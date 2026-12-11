@@ -107,7 +107,16 @@ def presented_result(
         start=max(left, began or left, floor or left),
         cutoff=cutoff,
         state=(
-            ("partial" if reason or not official else "complete")
+            (
+                "partial"
+                if not official
+                or any(
+                    not code.endswith("_NOT_APPLICABLE")
+                    for code in (reason or "").split(";")
+                    if code
+                )
+                else "complete"
+            )
             if matched
             else "unavailable"
             if (scope or {}).get("estado") == "READY" and archive

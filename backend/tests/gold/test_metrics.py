@@ -379,9 +379,14 @@ def test_independent_components_have_an_unclassified_partial_result(blocked, exp
         calculation_time=END,
         component_coverage=blocked,
     )
-    assert set(blocked.values()) <= set(result.pending)
+    if "ZC_NOT_APPLICABLE" in blocked.values():
+        assert result.pending == ()
+        assert result.not_applicable == ("ZC_NOT_APPLICABLE",)
+        assert result.tables["quality_scores"][0]["estado_interpretacion"] == "good"
+    else:
+        assert set(blocked.values()) <= set(result.pending)
+        assert result.tables["quality_scores"][0]["estado_interpretacion"] == "partial"
     assert {r["componente"] for r in result.tables["quality_score_components"]} == expected
-    assert result.tables["quality_scores"][0]["estado_interpretacion"] == "partial"
     validate(result.tables)
 
 
@@ -584,3 +589,101 @@ def test_one_missing_mia_reference_keeps_the_calculable_defect():
     )
     assert "MIA" in result.tables["quality_scores"][0]["formula_version"]
     validate(result.tables)
+
+
+def test_capacity_uses_both_accredited_machine_validities():
+    from app.gold.context import capacity as capacity_timeline
+
+    middle = START + timedelta(minutes=30)
+    production = {
+        "id_produccion": "p",
+        "origen_fenix": "AV23",
+        "id_zc_raiz": 1633,
+        "id_maquina_fenix": 6,
+        "fecha_inicio_operativo_zc": START,
+        "fecha_fin_zf": END,
+    }
+    parameters = [
+        {
+            "id": "MP9",
+            "origen_fenix": "AV23",
+            "id_cambio_modelo": 1633,
+            "fecha_on": START,
+            "fecha_off": None,
+            "num_secciones": 12,
+        }
+    ]
+    machines = [
+        {"id_maquina_fenix": 6, "vigente_desde": START, "vigente_hasta": middle, "id_gotas": 2},
+        {"id_maquina_fenix": 6, "vigente_desde": middle, "vigente_hasta": None, "id_gotas": 3},
+    ]
+    drops = [{"id_gotas": i, "valor": i} for i in (2, 3)]
+    capacities, pending = capacity_timeline([production], parameters, machines, drops)
+    assert pending == []
+    assert (
+        ar_bases([], capacities, window(), production=production)["exposure"][
+            "tiempo_disponible_us"
+        ]
+        == (24 * 30 + 36 * 30) * 60_000_000
+    )
+    with pytest.raises(IntegrityError, match="does not cover"):
+        ar_bases([], capacities[:1], window(), production=production)
+
+
+def test_day_of_live_cuts_keeps_numeric_subtotals_when_late_evidence_closes_the_hour():
+    from app.gold.scoring import has_official_total
+
+    config = json.loads(
+        (Path(__file__).resolve().parents[3] / "config/customer_score.json").read_text()
+    )
+    expected = {
+        "MIA": 0.0,
+        "Critico": 0.0,
+        "Grave": 0.0,
+        "Mayor": 0.0,
+        "Menor": 0.0,
+        "Leve": 0.0,
+        "DAR": 0.0,
+        "ZC": 5.0,
+    }
+    for hour in range(24):
+        start = START + timedelta(hours=hour)
+        end = start + timedelta(hours=1)
+        for step in range(1, 7):
+            cut = start + timedelta(minutes=10 * step)
+            for position in range(7):
+                production = str(position)
+                w = Window(production, "HOUR", start, end, cut)
+                inspected = dict(
+                    inspection(1, 1_000),
+                    id_produccion=production,
+                    periodo_inicio=start,
+                    periodo_fin=cut,
+                )
+                assigned = dict(capacity()[0], id_produccion=production, vigente_desde=start)
+                arguments = dict(
+                    mia=mia_bases([], [inspected], w),
+                    ar=ar_bases([], [assigned], w),
+                    zc=[dict(rueda=90, teoricos=100, muestras=1, id_base_zc="wheel")],
+                    reference={"values": [], "sets": []},
+                    config=config,
+                    config_id="c",
+                    profile_confirmed=True,
+                    coverage_ready=True,
+                    calculation_time=cut,
+                )
+                for missing in (True, False) if step == 6 else (False,):
+                    result = calculate(
+                        w,
+                        component_coverage=(
+                            {"ZC": "ZC_SOURCE_COVERAGE_PENDING"} if missing else {}
+                        ),
+                        **arguments,
+                    )
+                    score = result.tables["quality_scores"][0]
+                    assert {
+                        row["componente"]: row["contribucion"]
+                        for row in result.tables["quality_score_components"]
+                    } == expected
+                    assert score["total_penalty"] == 5.0
+                    assert has_official_total(score["formula_version"]) is not missing

@@ -158,7 +158,9 @@ def recover_closures(
             revised = (
                 observed_changes(scope, production, window) if scope and observed_changes else set()
             )
-            complete = result == (chunk.cutoff, True) and reasons == {""}
+            complete = result == (chunk.cutoff, True) and all(
+                not reason or reason.endswith("_NOT_APPLICABLE") for reason in reasons
+            )
             if complete and not revised:
                 if telemetry is not None:
                     discarded["ALREADY_CLOSED"] += 1
@@ -199,7 +201,7 @@ def recover_closures(
                 if has_observations and (scope is None or scope["period_end"] != chunk.cutoff)
                 else set()
             )
-            if not (targets.difference(blocked) or revised or targets & observable):
+            if not ((targets - blocked.keys()) or revised or targets & observable):
                 if telemetry is not None:
                     discarded.update({blocked[c] for c in targets})
                 continue
@@ -273,7 +275,7 @@ def retry_closures(
     ar_only=False,
     ar_observed=None,
 ):
-    from .pipeline import LIVE_FAMILIES, _coverage_ready
+    from .pipeline import LIVE_FAMILIES, MIA_FAMILIES, _component_coverage, _coverage_ready
 
     start, _ = hour_holding(cutoff)
     lowest = start - timedelta(hours=7)
@@ -360,20 +362,30 @@ def retry_closures(
         if prepare is not None:
             prepare(window.start, window.cutoff, origin=production["origen_fenix"])
         required = LIVE_FAMILIES
-        if coverage_reasons and not reasons & RETRY_REASONS:
-            required = set().union(*(COMPONENT_COVERAGE_REASONS[r] for r in coverage_reasons))
+        if coverage_reasons and "SOURCE_COVERAGE_PENDING" not in coverage_reasons:
+            required = set().union(
+                *(COMPONENT_COVERAGE_REASONS.get(r, MIA_FAMILIES) for r in coverage_reasons)
+            )
         elif revised and not coverage_reasons:
             required = {"LISTA_AR"}
+        # A retry runs the same independent evaluator as Live. A pending
+        # family must not veto an eligible component of the same closure.
+        blocked = _component_coverage(probe, production, window, [])
+        eligible = any(
+            required & families and component not in blocked
+            for component, families in (
+                ("MIA", MIA_FAMILIES),
+                ("AR", {"LISTA_AR"}),
+                ("ZC", {"CONT_ZC"}),
+            )
+        )
         if (
             revised
             and ar_observed is not None
             and (
                 _coverage_ready(probe, production, window, [], {"LISTA_AR"}) or ar_observed(window)
             )
-        ) or (
-            (older or ar_changed or len(result) < 12)
-            and _coverage_ready(probe, production, window, [], required)
-        ):
+        ) or ((older or ar_changed or len(result) < 12) and eligible):
             result.append([identity, left.isoformat(), right.isoformat(), chunk.cutoff.isoformat()])
         elif revised:
             if waiting is not None:
@@ -424,7 +436,6 @@ def ar_pin(document, silver_refs):
                 family: document["bundle"]["cases"].get(family, [])
                 for family in ("LISTA_AR", "SIP_DEFECTO", "SIP_DEFECTO_STATUS", "SIP_DEFECTO_AR")
             },
-            document.get("ar_blocked_origins"),
             document.get("ar_attribution_rule"),
             document.get("ar_semantic_pin") or document.get("ar_reference_controls"),
         ]

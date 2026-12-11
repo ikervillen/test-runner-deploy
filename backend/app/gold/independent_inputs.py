@@ -63,29 +63,17 @@ def ar_reference_controls(manifest):
     }
 
 
-def ar_blocked_origins(storage, manifest, config, latency, semantic_pin=None, *, now=None):
-    from ingesta_delta_lake import ar_storage
-
+def ar_blocked_origins(storage, manifest, config, latency, *, now=None):
+    """Discovery health qualifies absence; Silver owns accepted AR and its references."""
     from .common import read_json
 
     origins = sorted(dict(config.sources))
     try:
         status = read_json(storage.exchange / "ar-intake.json")
-        if "semantic_pin" in status:
-            expected = (
-                semantic_pin if semantic_pin is not None else ar_storage.ar_silver_pin(manifest)
-            )
-            pin_matches = status["semantic_pin"] == expected
-        else:
-            # An in-flight status from the previous Ingesta revision must still
-            # match the exact documentary pin. A semantic mismatch never falls back.
-            document_pin = getattr(ar_storage, "ar_document_pin", ar_storage.ar_silver_pin)
-            pin_matches = status["pin"] == document_pin(manifest)
         age = (now or datetime.now(UTC)) - datetime.fromisoformat(status["discovered_at"])
         blocked = status["blocked_origins"]
         if (
             status["identity"] == manifest["identity"]
-            and pin_matches
             and isinstance(blocked, list)
             and all(origin in origins for origin in blocked)
             and 0 <= age.total_seconds() < latency
@@ -93,7 +81,7 @@ def ar_blocked_origins(storage, manifest, config, latency, semantic_pin=None, *,
             return sorted(set(blocked))
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    return origins
+    return None
 
 
 def auxiliary_turn(pipelines, lane, *, encoding):
@@ -238,7 +226,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     if active is not None:
         historical_gold = active["history"]
     ar_blocked = (
-        ar_blocked_origins(storage, own.manifest, config, policy.latency_seconds, semantic_ar_pin)
+        ar_blocked_origins(storage, own.manifest, config, policy.latency_seconds)
         if lane == "live"
         else None
     )
@@ -523,10 +511,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     family, {}
                 ).get("control_id"):
                     _apply_live(row, family, origin, control["meta"].get("live_until"))
-            if family == "LISTA_AR" and lane == "live" and origin in ar_blocked:
-                # Stored notices stay in the table. The missing capture is not an accredited zero.
-                row["estado"] = "WAITING_INPUT"
-                row["reason_code"] = "AR_INGESTION_PENDING"
+            if family == "LISTA_AR" and lane == "live":
+                row["ar_absence_pending"] = ar_blocked is None or origin in ar_blocked
             coverage.append(portable(row))
     assoc = [
         confirmed_control(s, "ASIGNACION_PRODUCCION_RAMAL")
@@ -732,6 +718,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         except (FileNotFoundError, IntegrityError):
                             continue
                         return {
+                            "coverage_rule": prior.get("coverage_rule"),
                             "ar_pin": prior.get("ar_pin"),
                             "ar_categories": digest(prior.get("ar_categories")),
                             "ar_attribution_rule": prior.get("ar_attribution_rule"),
@@ -790,6 +777,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         return True  # recover_closures also checks current component coverage.
                     identity = scope.get("evidence_reference")
                     before = prior_input(identity) if identity else {}
+                    if before and before["coverage_rule"] != COVERAGE_RULE:
+                        return True
                     prior_vector = before.get("source_vector") or []
                     prior_auxiliary = (
                         prior_vector[2][0]
@@ -953,7 +942,10 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         doc["priority_retry_scan"] = state["before"] > state["start"]
                     else:
                         # Keep the ordinary recent reconciliation once the outage is caught up.
-                        different_pin = acknowledged.get("source_vector") != vector
+                        different_pin = (
+                            acknowledged.get("source_vector") != vector
+                            or acknowledged.get("coverage_rule") != COVERAGE_RULE
+                        )
                         recent_after = (
                             acknowledged.get("recent_retry_after")
                             if not different_pin

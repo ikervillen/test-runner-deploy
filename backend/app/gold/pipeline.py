@@ -51,7 +51,7 @@ from .metrics import Window, ar_bases, live_windows, mia_bases, production_windo
 from .mia_moments import LiveMoments, index_lock, index_path
 from .publications import CommitConflict, Publisher, Snapshot, commit_scope
 from .schemas import KEYS, SCHEMAS, check_row
-from .scoring import ScoreResult, calculate, paired_defect_keys, validate_config
+from .scoring import ScoreResult, calculate, paired_defect_keys, paired_mia, validate_config
 from .spill import FactStore
 
 
@@ -83,22 +83,22 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
         if r.get("origin") in {None, p["origen_fenix"]}
         and r.get("id_produccion") in {None, p["id_produccion"]}
     ]
-    if not required.issubset({r["source"] for r in scopes if r["estado"] == "READY"}):
-        if diagnostics is not None:
-            for family in required - {r["source"] for r in scopes if r["estado"] == "READY"}:
-                diagnostic = next((r for r in scopes if r["source"] == family), None)
-                diagnostics[family] = (
-                    diagnostic.get("reason_code") or diagnostic["estado"]
-                    if diagnostic is not None
-                    else "NO_PINNED_SCOPE"
-                )
-        return False
     missing = False
     for family in required:
-        matching = [r for r in scopes if r["source"] == family and r["estado"] == "READY"]
+        rows = [r for r in scopes if r["source"] == family]
+        matching = [r for r in rows if r["estado"] == "READY" or "confirmed_slots" in r]
+        if not matching:
+            if diagnostics is None:
+                return False
+            diagnostics[family] = (
+                (rows[0].get("reason_code") or rows[0]["estado"]) if rows else "NO_PINNED_SCOPE"
+            )
+            missing = True
+            continue
         if family == "LISTA_AR" and any(r.get("ar_event_source") for r in matching):
             if not any(
                 r.get("ar_event_source")
+                and not r.get("ar_absence_pending")
                 and not any(
                     (left is None or context.stamp(left) < coverage_window.cutoff)
                     and (right is None or context.stamp(right) > coverage_window.start)
@@ -108,7 +108,11 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
             ):
                 if diagnostics is None:
                     return False
-                diagnostics[family] = "AR_REVIEW_INTERVAL"
+                diagnostics[family] = (
+                    "AR_DISCOVERY_UNCONFIRMED"
+                    if all(r.get("ar_absence_pending") for r in matching)
+                    else "AR_REVIEW_INTERVAL"
+                )
                 missing = True
             continue
         if not any(
@@ -158,7 +162,7 @@ def _coverage_ready(snapshot, p, window, pending, required=None, *, diagnostics=
     return True
 
 
-def _component_coverage(snapshot, production, window, pending, *, uncovered=None):
+def _component_coverage(snapshot, production, window, pending, *, uncovered=None, only=None):
     """Use each family's accredited zone, preserving unknown boundary states."""
     result = {}
     for component, families, zone, absent_code, coverage_code in (
@@ -166,6 +170,8 @@ def _component_coverage(snapshot, production, window, pending, *, uncovered=None
         ("ZC", {"CONT_ZC"}, "zc", "ZC_NOT_APPLICABLE", "ZC_SOURCE_COVERAGE_PENDING"),
         ("AR", {"LISTA_AR"}, None, None, "AR_SOURCE_COVERAGE_PENDING"),
     ):
+        if only is not None and component != only:
+            continue
         start, cutoff = window.start, window.cutoff
         if zone:
             began = production.get(f"fecha_inicio_{zone}")
@@ -817,6 +823,7 @@ def _score_production(
                     ar_pending_reason=ar_pending_reason,
                     live_mia=live_mia,
                     component_coverage=component_coverage,
+                    unpaired_mia=live_mia and _unpaired_mia(m, mia_facts[1], w),
                     provisional_mia=bool(
                         component_coverage
                         and component_coverage.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING"
@@ -849,7 +856,7 @@ def _score_production(
                 w.start,
                 w.cutoff,
                 "WAITING_DEPENDENCY" if result.pending else "READY",
-                ";".join(result.pending) if result.pending else None,
+                ";".join((*result.pending, *result.not_applicable)) or None,
                 snapshot.publication_id,
                 last_discovery,
             )
@@ -1111,9 +1118,15 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
                 reuse_cut_sample=reuse,
                 prefix=prefix,
                 requested=requested,
+                replace_models=publish if isinstance(publish, set) else (),
             )
-            if publish:
-                stored = rows
+            if publish is True:
+                for name, items in rows.items():
+                    stored[name].extend(items)
+            elif publish:
+                chosen = {row["reference_id"] for row in rows["sets"] if row["valor"] in publish}
+                for name, items in rows.items():
+                    stored[name].extend(row for row in items if row["reference_id"] in chosen)
         return stored, effective
 
     if not requests:
@@ -1156,10 +1169,21 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
     return calculate(lambda _: (sets, values))
 
 
+def _unpaired_mia(basis, rejections, window):
+    return any(
+        row["id_produccion"] == window.production_id
+        and row["rechazos"] > 0
+        and window.includes_sample(row)
+        for row in rejections
+    ) and not paired_mia(basis, rejections, window)
+
+
 def _live_mia_samples(snapshot, store, selected, windows, pending):
     denominators = defaultdict(int)
     counts = defaultdict(lambda: defaultdict(int))
     requested = defaultdict(set)
+    admitted = defaultdict(set)
+    incomplete_models = set()
     for p in selected:
         model = p["codigo_modelo_botella"]
         if not model:
@@ -1172,15 +1196,16 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
             if window.identity in seen:
                 continue
             seen.add(window.identity)
-            accredited = _coverage_ready(snapshot, p, window, pending, MIA_FAMILIES)
-            if not accredited and not (rejections and inspections):
-                continue
             basis = mia_bases(rejections, inspections, window)
             keys = {(row["espacio_defecto"], row["codigo_defecto"]) for row in basis["rates"]}
-            if not accredited:
-                # An incomplete cut is not a statistical sample. Known references can still score.
-                requested[model].update(keys)
+            blocked = _component_coverage(snapshot, p, window, pending, only="MIA").get("MIA")
+            if blocked == "MIA_NOT_APPLICABLE":
                 continue
+            if blocked or _unpaired_mia(basis, rejections, window):
+                requested[model].update(keys)
+                incomplete_models.add(model)
+                continue
+            admitted[model].add(pid)
             inspected = basis["exposure"]["inspeccionadas"]
             if inspected <= 0:
                 continue
@@ -1191,8 +1216,10 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
         {
             model: {key: 100 * rejected / inspected for key, rejected in counts[model].items()}
             for model, inspected in denominators.items()
+            if model not in incomplete_models
         },
         requested,
+        admitted,
     )
 
 
@@ -1788,11 +1815,11 @@ def build(
                             if window.cutoff < cutoff:
                                 prior_windows[window.cutoff][identity].append(window)
                     with clock.stage("reference_samples"):
-                        samples, requested = _live_mia_samples(
+                        samples, requested, _ = _live_mia_samples(
                             snapshot, store, selected, current_windows, pending
                         )
                     with clock.stage("reference_statistics"):
-                        requests = []
+                        requests: list[tuple[datetime, Any, Any, dict, bool, bool | set[str]]] = []
                         if current_windows:
                             requests.append(
                                 (
@@ -1806,10 +1833,31 @@ def build(
                             )
                         for when, review_windows in sorted(prior_windows.items()):
                             earlier = [p for p in selected if p["id_produccion"] in review_windows]
-                            measurements, requested = _live_mia_samples(
+                            measurements, requested, admitted = _live_mia_samples(
                                 snapshot, store, earlier, review_windows, pending
                             )
-                            requests.append((when, measurements, requested, {}, True, False))
+                            replace_models: set[str] = set()
+                            if when == when.replace(minute=0, second=0, microsecond=0):
+                                owners, ambiguous = lanes.canonical_hour(
+                                    prods, when - timedelta(hours=1), when
+                                )
+                                expected = defaultdict(set)
+                                for identity, owner in owners.items():
+                                    expected[owner["codigo_modelo_botella"]].add(identity)
+                                unresolved = {
+                                    row["codigo_modelo_botella"]
+                                    for candidates in ambiguous.values()
+                                    for row in candidates
+                                }
+                                replace_models = {
+                                    model
+                                    for model in measurements
+                                    if model not in unresolved
+                                    and expected[model] == admitted[model]
+                                }
+                            requests.append(
+                                (when, measurements, requested, {}, True, replace_models)
+                            )
                         published_refs, effective = _live_mia_references(
                             previous,
                             requests,

@@ -179,6 +179,7 @@ def live_statistics(
     reuse_cut_sample=False,
     prefix=None,
     requested=None,
+    replace_models=(),
 ):
     """One sample per model and calculation cut. Replaying a cut replaces its measurements."""
     series = defaultdict(lambda: defaultdict(Moments))
@@ -220,7 +221,8 @@ def live_statistics(
         for key in sorted(current.keys() | replaced[model]):
             rate = (
                 original_rates[model].get(key, current.get(key))
-                if reuse_cut_sample
+                if (model not in samples and model in requested)
+                or (reuse_cut_sample and model not in replace_models)
                 else current.get(key)
             )
             stored["values"].extend(_values(identity, {key: [] if rate is None else [rate]}, 1))
