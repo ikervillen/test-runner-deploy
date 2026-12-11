@@ -105,9 +105,21 @@ def _coverage_ready(
             missing = True
             continue
         if family == "LISTA_AR" and any(r.get("ar_event_source") for r in matching):
+
+            def absence_pending(row):
+                if accepted_ar or not row.get("ar_absence_pending"):
+                    return False
+                horizon = row.get("live_until") or row.get("covered_until")
+                closed = coverage_window.cutoff == coverage_window.end
+                return not (
+                    closed
+                    and horizon is not None
+                    and coverage_window.end < context.stamp(horizon)
+                )
+
             if not any(
                 r.get("ar_event_source")
-                and (accepted_ar or not r.get("ar_absence_pending"))
+                and not absence_pending(r)
                 and not any(
                     (left is None or context.stamp(left) < coverage_window.cutoff)
                     and (right is None or context.stamp(right) > coverage_window.start)
@@ -1216,7 +1228,6 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
     counts = defaultdict(lambda: defaultdict(int))
     requested = defaultdict(set)
     admitted = defaultdict(set)
-    incomplete_models = set()
     for p in selected:
         model = p["codigo_modelo_botella"]
         if not model:
@@ -1236,7 +1247,6 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
                 continue
             if blocked or _unpaired_mia(basis, rejections, window):
                 requested[model].update(keys)
-                incomplete_models.add(model)
                 continue
             admitted[model].add(pid)
             inspected = basis["exposure"]["inspeccionadas"]
@@ -1249,7 +1259,6 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
         {
             model: {key: 100 * rejected / inspected for key, rejected in counts[model].items()}
             for model, inspected in denominators.items()
-            if model not in incomplete_models
         },
         requested,
         admitted,

@@ -251,10 +251,19 @@ class SlotCoverage:
                     continue
                 self.examined.add(key)
                 capture = self.receipts.entry(family, line, slot)
+                observed = self.observed(family, line, slot)
+                legacy = capture is not None and len(capture) == 3
+                modern = (
+                    capture is not None
+                    and len(capture) > 3
+                    and capture[3]
+                    and (capture[2] or observed)
+                )
+                retained = legacy and (capture[2] or observed or slot in known or slot in prior)
                 if capture is None:
                     if slot in prior:
                         known.add(slot)
-                elif capture[3] and (capture[2] or self.observed(family, line, slot)):
+                elif modern or retained:
                     known.add(slot)
                 else:
                     known.discard(slot)

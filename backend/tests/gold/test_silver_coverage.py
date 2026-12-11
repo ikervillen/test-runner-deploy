@@ -1,7 +1,9 @@
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from app.gold.fragment_index import DEPTH, FragmentIndex
 from app.gold.metrics import Window
+from app.gold.pipeline import _live_mia_samples
 from app.gold.silver_coverage import (
     BlankReceipts,
     SlotCoverage,
@@ -295,6 +297,16 @@ def test_event_source_accepts_silence_but_rejects_actual_intake_and_review_gaps(
     row["ar_absence_pending"] = True
     assert not _coverage_ready(evidence, prod, hour, [], {family})
     assert _coverage_ready(evidence, prod, hour, [], {family}, accepted_ar=True)
+    row["live_until"] = (end + 6 * STEP).isoformat()
+    assert _coverage_ready(evidence, prod, hour, [], {family})
+    open_hour = Window("p", "HOUR", end, end + 6 * STEP, end + STEP)
+    assert not _coverage_ready(evidence, prod, open_hour, [], {family})
+    other = dict(row, origin="AV23", ar_absence_pending=False)
+    evidence.manifest["coverage"] = [row, other]
+    assert not _coverage_ready(evidence, prod, open_hour, [], {family})
+    assert _coverage_ready(
+        evidence, dict(prod, origen_fenix="AV23"), open_hour, [], {family}
+    )
     row["ar_review_intervals"] = [(START.isoformat(), end.isoformat())]
     assert not _coverage_ready(evidence, prod, hour, [], {family}, accepted_ar=True)
     row["ar_review_intervals"] = []
@@ -319,6 +331,35 @@ def test_legacy_slots_survive_receipt_rollover_but_not_a_pending_revision(tmp_pa
     current = SlotCoverage([row], seconds=600, indexed={}, tables={}, index=None, receipts=receipt)
     current.prepare(START, stop, inherited=inherited)
     assert not covers(row, hour)
+
+
+def test_three_field_blank_receipt_still_confirms_the_slot(tmp_path):
+    stop = START + STEP
+    slot = slot_number(stop, 600)
+    receipt = BlankReceipts(tmp_path, 600, persist=False)
+    receipt.page(slot)[1][f"{FAMILY}:AV23:{slot}"] = [1, "old-empty", True]
+    row = dict(source=FAMILY, origin="AV23", estado="READY")
+    hour = Window("p", "HOUR", START, stop, stop)
+    coverage = SlotCoverage([row], seconds=600, indexed={}, tables={}, index=None, receipts=receipt)
+    coverage.prepare(START, stop)
+    assert covers(row, hour)
+
+
+def test_three_field_receipt_keeps_an_accreditation_without_the_new_proof(tmp_path):
+    stop = START + STEP
+    slot = slot_number(stop, 600)
+    receipt = BlankReceipts(tmp_path, 600, persist=False)
+    receipt.page(slot)[1][f"{FAMILY}:AV23:{slot}"] = [1, "legacy-file", False]
+    row = dict(source=FAMILY, origin="AV23", estado="READY", confirmed_slots=[slot])
+    hour = Window("p", "HOUR", START, stop, stop)
+    coverage = SlotCoverage([row], seconds=600, indexed={}, tables={}, index=None, receipts=receipt)
+    coverage.prepare(START, stop)
+    assert covers(row, hour)
+    fresh = dict(source=FAMILY, origin="AV23", estado="READY")
+    SlotCoverage(
+        [fresh], seconds=600, indexed={}, tables={}, index=None, receipts=receipt
+    ).prepare(START, stop)
+    assert not covers(fresh, hour)
 
 
 def test_legacy_range_and_exact_slots_share_the_effective_t0_start(monkeypatch):
@@ -464,3 +505,74 @@ def test_silver_reference_changes_invalidate_ar_input_but_not_discovery(tmp_path
     manifest["controls"]["LISTA_AR"]["hash"] = "consecutive-event-scope"
     assert ar_blocked_origins(storage, manifest, config, 600, now=clock) == ["AV23"]
     assert ar_pin(dict(doc, ar_semantic_pin=ar.ar_silver_pin(manifest)), {}) != previous_pin
+
+
+class _Rows:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def load(self, name, production):
+        return self.rows.get((name, production), [])
+
+
+def test_one_uncovered_position_does_not_drop_the_model_sample():
+    start = datetime(2026, 12, 11, 8)
+    end = start + timedelta(hours=1)
+    sample = start + timedelta(minutes=10)
+
+    def inspection(production, origin):
+        return {
+            "id_produccion": production,
+            "linea": origin,
+            "ramal": 1,
+            "periodo_inicio": start,
+            "periodo_fin": sample,
+            "inspeccionadas": 1000,
+        }
+
+    def rejection(production, origin, rejects=40):
+        return dict(
+            inspection(production, origin),
+            rechazos=rejects,
+            espacio_defecto="fenix_mia",
+            codigo_defecto="1",
+        )
+
+    ready = {
+        "estado": "READY",
+        "covered_from": start.isoformat(),
+        "covered_until": end.isoformat(),
+    }
+    coverage = [
+        dict(ready, source=family, origin="AV23") for family in ("LISTA_RECH", "LISTA_DEFECTOS")
+    ]
+    snapshot = SimpleNamespace(manifest={"coverage": coverage})
+    first = {
+        "id_produccion": "a",
+        "origen_fenix": "AV23",
+        "codigo_modelo_botella": "M",
+        "fecha_inicio_zf": start,
+        "fecha_fin_zf": end,
+    }
+    second = dict(first, id_produccion="b", origen_fenix="AV24")
+    third = dict(first, id_produccion="c")
+    windows = {name: [Window(name, "HOUR", start, end, end)] for name in ("a", "b", "c")}
+    store = _Rows(
+        {
+            ("mia_rejections", "a"): [rejection("a", "AV23")],
+            ("mia_inspections", "a"): [inspection("a", "AV23")],
+            ("mia_rejections", "b"): [rejection("b", "AV24", 10)],
+            ("mia_inspections", "b"): [inspection("b", "AV24")],
+            ("mia_rejections", "c"): [
+                rejection("c", "AV23", 10),
+                dict(rejection("c", "AV23", 50), ramal=2),
+            ],
+            ("mia_inspections", "c"): [inspection("c", "AV23")],
+        }
+    )
+    samples, requested, admitted = _live_mia_samples(
+        snapshot, store, [first, second, third], windows, []
+    )
+    assert samples["M"] == {("fenix_mia", "1"): 4.0}
+    assert admitted["M"] == {"a"}
+    assert ("fenix_mia", "1") in requested["M"]

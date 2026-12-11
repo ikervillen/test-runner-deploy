@@ -451,3 +451,73 @@ def test_live_model_uses_pin_presences_for_tandem_and_model_change():
     )
     assert revised.active_productions[1].state == "ambiguous"
     assert revised.active_productions[1].model is None
+
+
+def test_provisional_reference_retries_once_and_an_official_hour_stays_closed():
+    official = Window("mia", "HOUR", START, END, END)
+    later = END + timedelta(hours=1)
+    provisional = Window("mia", "HOUR", END, later, later)
+    production = dict(
+        prod("mia", later),
+        fecha_inicio_operativo_zc=START,
+        fecha_inicio_zf=START,
+        fecha_inicio_zc=START,
+    )
+    snapshot = FixtureSnapshot(
+        {
+            "productions": [production],
+            "publication_scope_status": [
+                dict(
+                    scope_id=official.identity,
+                    id_produccion="mia",
+                    period_start=START,
+                    period_end=END,
+                    reason_code="ZC_NOT_APPLICABLE",
+                    estado="READY",
+                    source="quality_scores",
+                ),
+                dict(
+                    scope_id=provisional.identity,
+                    id_produccion="mia",
+                    period_start=END,
+                    period_end=later,
+                    reason_code="MIA_REFERENCE_PENDING:9",
+                    estado="WAITING_DEPENDENCY",
+                    source="quality_scores",
+                ),
+            ],
+            "quality_scores": [
+                dict(id_resultado=official.identity, **official.key, formula_version="shared"),
+                dict(
+                    id_resultado=provisional.identity,
+                    **provisional.key,
+                    formula_version="shared-score-partial-v2:AR,ZC",
+                ),
+            ],
+        }
+    )
+    coverage = [
+        dict(
+            source=family,
+            origin="AV31",
+            estado="READY",
+            covered_from=START.isoformat(),
+            covered_until=later.isoformat(),
+        )
+        for family in ("LISTA_RECH", "LISTA_DEFECTOS", "LISTA_AR", "CONT_ZC")
+    ]
+
+    def changed(_scope, component):
+        return component == "MIA"
+
+    options = dict(prepare=lambda *_args, **_kwargs: None, dependency_changed=changed)
+    found = recover_closures(snapshot, coverage, (START, later), 100, **options)
+    assert found == [["mia", END.isoformat(), later.isoformat(), later.isoformat()]]
+    assert not recover_closures(
+        snapshot,
+        coverage,
+        (START, later),
+        100,
+        after=[END.isoformat(), "mia"],
+        **options,
+    )
