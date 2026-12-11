@@ -481,7 +481,7 @@ def test_late_slot_receipt_survives_the_recent_capture_ring(config, pipeline_con
         intake.set("published_capture_sequence", "4096")
         assert intake.slot_receipts("LISTA_DEFECTOS", (), {}) == []
         (receipt,) = intake.slot_receipts("LISTA_DEFECTOS", (old_id,), {"status": "APPLIED"})
-        assert receipt[1:] == [old_id, "AV21", "2026-11-18T09:20:00", True]
+        assert receipt[1:] == [old_id, "AV21", "2026-11-18T09:20:00", 2]
         assert _carry_slot_receipts([], [receipt]) == [receipt]
         pending_review = [4096, "new-revision", "AV21", "2026-11-18T09:20:01", False]
         assert _carry_slot_receipts([pending_review], [receipt]) == [pending_review]
