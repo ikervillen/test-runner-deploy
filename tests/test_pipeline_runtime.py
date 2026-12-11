@@ -3,6 +3,7 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import portalocker
@@ -12,7 +13,7 @@ from deltalake import DeltaTable
 from ingesta_delta_lake.common import IntegrityError
 from ingesta_delta_lake.contracts import CONTRACTS
 from ingesta_delta_lake.pipeline_intake import Intake, discover_lanes
-from ingesta_delta_lake.pipeline_policy import STORES, IndependentPipelines
+from ingesta_delta_lake.pipeline_policy import STORES, IndependentPipelines, Window
 from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 from ingesta_delta_lake.pipeline_runtime import PipelineWorker
 
@@ -70,6 +71,35 @@ def test_worker_restart_preserves_lane_checkpoint_and_does_not_republish(config,
         worker.prepare()
     assert DeltaTable(str(worker.source.table_path)).version() == 0
     assert worker.health()["lane"] == "live"
+
+
+def test_ar_discovery_frontier_survives_restart_without_scheduled_csv(config, pipeline_config):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    origin = config.sources[0][0]
+    cut = datetime.fromisoformat("2026-11-25T10:00:00")
+    step = timedelta(minutes=10)
+    path = worker.storage.exchange / "ar-intake.json"
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        worker.ar_discovery = (cut.replace(tzinfo=UTC).isoformat(), set(), Window(cut, cut + step))
+        worker.publish_ar_intake(intake)
+        assert json.loads(path.read_text())["discovered_through"][origin] == cut.isoformat()
+
+        restarted = PipelineWorker(pipeline_config, "live", config)
+        next_cut = cut + step
+        restarted.ar_discovery = (
+            next_cut.replace(tzinfo=UTC).isoformat(),
+            {origin},
+            Window(next_cut, next_cut + step),
+        )
+        restarted.publish_ar_intake(intake)
+        state = json.loads(path.read_text())
+        assert state["discovered_through"][origin] == cut.isoformat()
+        assert state["producer_cut"] == next_cut.isoformat()
+        assert origin in state["blocked_origins"]
+        assert not (worker.storage.exchange / "silver" / "coverage").exists()
 
 
 def test_mia_contract_upgrade_publishes_on_existing_live_generation(

@@ -311,7 +311,6 @@ class PipelineWorker:
                 captured[key] += review_capture[key] + (priority[key] if priority else 0)
         else:
             captured = intake.capture_live(self.source, self.policy, candidates, window=window)
-        prior_head = int(intake.setting("published_capture_sequence") or 0)
         try:
             intake.publish_captures(
                 self.storage.exchange, limit=getattr(self.policy, f"{self.lane}_batch_files")
@@ -323,7 +322,7 @@ class PipelineWorker:
                 head = int(intake.setting("published_capture_sequence") or 0)
                 cursor = int(intake.setting(SCAN_KEY) or 0)
                 through = min(head, cursor + 256)
-                latest = prior_head if cursor else max(0, head - 1024)
+                latest = max(0, head - self.policy.live_batch_files)
                 try:
                     publish_coverage(
                         self.storage,
@@ -370,36 +369,30 @@ class PipelineWorker:
         )
         unavailable = blocked | {row[0] for row in pending}
         pin, semantic_pin = self.ar_result
-        silver_pointer = self.storage.exchange / "silver" / "current.json"
-        if window is not None and silver_pointer.is_file():
-            try:
-                pinned = SilverSnapshot.open(self.storage)
-                if pinned.manifest["tables"].get("LISTA_AR") is not None:
-                    # This records discovery through the producer cut. AR
-                    # does not have scheduled CSV deliveries.
-                    cutoff = window.start.isoformat()
-                    publish_coverage(
-                        self.storage,
-                        self.identity,
-                        [
-                            (
-                                "LISTA_AR",
-                                origin,
-                                cutoff,
-                                [0, "discovery", "pending" if origin in unavailable else "swept"],
-                            )
-                            for origin, _ in self.source.sources
-                        ],
-                    )
-            except (IntegrityError, OSError, ValueError) as exc:
-                self.event({"event": "SILVER_COVERAGE_FAILED", "error": str(exc)})
+        path = self.storage.exchange / "ar-intake.json"
+        through = {}
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            if previous.get("identity") == self.identity and isinstance(
+                previous.get("discovered_through"), dict
+            ):
+                through = previous.get("discovered_through", {})
+        except (OSError, ValueError):
+            pass
+        if window is not None:
+            cutoff = window.start.isoformat()
+            for origin, _ in self.source.sources:
+                if origin not in unavailable:
+                    through[origin] = max(cutoff, through.get(origin, cutoff))
         atomic_json(
-            self.storage.exchange / "ar-intake.json",
+            path,
             {
                 "identity": self.identity,
                 "pin": pin,
                 "semantic_pin": semantic_pin,
                 "discovered_at": stamp,
+                "producer_cut": window.start.isoformat() if window is not None else None,
+                "discovered_through": through,
                 "blocked_origins": sorted(unavailable),
             },
         )
