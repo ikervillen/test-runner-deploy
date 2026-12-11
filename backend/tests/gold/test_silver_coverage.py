@@ -304,9 +304,7 @@ def test_event_source_accepts_silence_but_rejects_actual_intake_and_review_gaps(
     other = dict(row, origin="AV23", ar_absence_pending=False)
     evidence.manifest["coverage"] = [row, other]
     assert not _coverage_ready(evidence, prod, open_hour, [], {family})
-    assert _coverage_ready(
-        evidence, dict(prod, origen_fenix="AV23"), open_hour, [], {family}
-    )
+    assert _coverage_ready(evidence, dict(prod, origen_fenix="AV23"), open_hour, [], {family})
     row["ar_review_intervals"] = [(START.isoformat(), end.isoformat())]
     assert not _coverage_ready(evidence, prod, hour, [], {family}, accepted_ar=True)
     row["ar_review_intervals"] = []
@@ -356,9 +354,9 @@ def test_three_field_receipt_keeps_an_accreditation_without_the_new_proof(tmp_pa
     coverage.prepare(START, stop)
     assert covers(row, hour)
     fresh = dict(source=FAMILY, origin="AV23", estado="READY")
-    SlotCoverage(
-        [fresh], seconds=600, indexed={}, tables={}, index=None, receipts=receipt
-    ).prepare(START, stop)
+    SlotCoverage([fresh], seconds=600, indexed={}, tables={}, index=None, receipts=receipt).prepare(
+        START, stop
+    )
     assert not covers(fresh, hour)
 
 

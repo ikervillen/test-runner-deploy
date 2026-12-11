@@ -112,9 +112,7 @@ def _coverage_ready(
                 horizon = row.get("live_until") or row.get("covered_until")
                 closed = coverage_window.cutoff == coverage_window.end
                 return not (
-                    closed
-                    and horizon is not None
-                    and coverage_window.end < context.stamp(horizon)
+                    closed and horizon is not None and coverage_window.end < context.stamp(horizon)
                 )
 
             if not any(
