@@ -67,6 +67,16 @@ class LotIndex:
             groups[lot_id[depth]][lot_id] = entry
         return groups
 
+    def find(self, root, key):
+        depth = 0
+        while root is not None:
+            page = self._open(root)
+            if "records" in page:
+                return page["records"].get(key)
+            root = page["children"].get(key[depth])
+            depth += 1
+        return None
+
     def _build(self, entries, depth):
         if len(entries) <= PAGE_SIZE:
             return self._store("records", entries)

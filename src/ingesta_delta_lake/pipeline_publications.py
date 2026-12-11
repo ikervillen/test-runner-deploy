@@ -113,7 +113,17 @@ def _carry_slot_receipts(recent, previous):
     return [*carried[-128:], *recent]
 
 
-def publish_family(config, storage, *, lane, identity, family, captured_ids=(), slot_receipts=None):
+def publish_family(
+    config,
+    storage,
+    *,
+    lane,
+    identity,
+    family,
+    captured_ids=(),
+    slot_receipts=None,
+    coverage_rows=(),
+):
     lock = storage.silver / f".writer-{config.plant}-{family}.lock"
     with portalocker.Lock(str(lock), mode="a", timeout=0):
         return _publish_family(
@@ -124,11 +134,20 @@ def publish_family(config, storage, *, lane, identity, family, captured_ids=(), 
             family=family,
             captured_ids=captured_ids,
             slot_receipts=slot_receipts,
+            coverage_rows=coverage_rows,
         )
 
 
 def _publish_family(
-    config, storage, *, lane, identity, family, captured_ids=(), slot_receipts=None
+    config,
+    storage,
+    *,
+    lane,
+    identity,
+    family,
+    captured_ids=(),
+    slot_receipts=None,
+    coverage_rows=(),
 ):
     """Called by the owner only after this family's confirmed transformation."""
     cfg = replace(config, family=family)
@@ -199,7 +218,7 @@ def _publish_family(
         }
     root = storage.exchange / "silver"
     root.mkdir(parents=True, exist_ok=True)
-    refs, controls, parent = {}, {}, None
+    refs, controls, parent, coverage_root = {}, {}, None, None
     if (root / "current.json").exists():
         previous = SilverSnapshot.open(storage)
         if previous.manifest["identity"] != identity or previous.manifest["lane"] != lane:
@@ -207,6 +226,7 @@ def _publish_family(
         refs = dict(previous.manifest["tables"])
         controls = dict(previous.manifest.get("controls", {}))
         parent = previous.manifest["publication_id"]
+        coverage_root = previous.manifest.get("coverage_root")
     proof = digest(control_payload)
     (root / "controls").mkdir(exist_ok=True)
     immutable_json(root / "controls" / (proof + ".json"), control_payload)
@@ -238,16 +258,24 @@ def _publish_family(
             "rejected_hashes": rejected,
             **horizons,
         }
-        if slot_receipts is not None:
+        if callable(slot_receipts):
+            slot_receipts = slot_receipts() if coverage_root is None else None
+        if slot_receipts is not None and coverage_root is None:
             refs[family]["slot_receipts"] = _carry_slot_receipts(
                 slot_receipts, previous_ref.get("slot_receipts", ())
             )
         elif "slot_receipts" in previous_ref:
             refs[family]["slot_receipts"] = previous_ref["slot_receipts"]
+    old_root = coverage_root
+    if coverage_rows:
+        from .pipeline_coverage import Coverage
+
+        coverage_root = Coverage(root, old_root).updated(coverage_rows)
     if (
         parent
         and refs == previous.manifest["tables"]
         and controls == previous.manifest.get("controls", {})
+        and coverage_root == old_root
     ):
         return previous.manifest
     payload = {
@@ -258,6 +286,30 @@ def _publish_family(
         "controls": controls,
         "parent": parent,
     }
+    if coverage_root is not None:
+        payload["coverage_root"] = coverage_root
+    return _promote_silver(root, payload)
+
+
+def publish_coverage(storage, identity, records):
+    """Reconcile the historical input journal without copying Silver facts."""
+    root = storage.exchange / "silver"
+    if not records or not (root / "current.json").is_file():
+        return
+    from .pipeline_coverage import Coverage
+
+    previous = SilverSnapshot.open(storage).manifest
+    if previous["identity"] != identity or previous["lane"] != "live":
+        raise IntegrityError("Silver coverage belongs to another lane")
+    old = previous.get("coverage_root")
+    updated = Coverage(root, old).updated(records)
+    if updated != old:
+        payload = {key: value for key, value in previous.items() if key != "publication_id"}
+        payload.update(coverage_root=updated, parent=previous["publication_id"])
+        _promote_silver(root, payload)
+
+
+def _promote_silver(root, payload):
     publication_id = digest(payload)
     manifest = {**payload, "publication_id": publication_id}
     publications = root / "publications"
