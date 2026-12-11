@@ -19,15 +19,8 @@ def test_write_metrics_at_scope_merge_boundary(tmp_path, monkeypatch, changes):
     corrected = [
         {
             **row,
-            "evidence_reference": "new",
-            **(
-                {
-                    "reason_code": "LATE_CORRECTION",
-                    "last_successful_discovery": datetime(2026, 1, 1),
-                }
-                if i == 0
-                else {}
-            ),
+            "reason_code": "LATE_CORRECTION",
+            "last_successful_discovery": datetime(2026, 1, 1),
         }
         if i < changes
         else row

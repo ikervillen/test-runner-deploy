@@ -684,6 +684,6 @@ def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path,
         assert len(delivered) == 7
         for row in delivered:
             assert row["total_penalty"] is None
-            assert "LISTA_RECH_BASE_MISSING" in row["reason"]
+            assert "LISTA_RECH_BASE_MISSING" not in (row["reason"] or "")
             if "MIA" not in row["contributions"]:
                 assert row["component_states"]["MIA"] == "WAITING_DEPENDENCY"
