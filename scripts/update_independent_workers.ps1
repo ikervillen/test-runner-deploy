@@ -14,6 +14,7 @@ param(
     [switch]$AuditArCatalog,
     [switch]$IncludeGoldHistory,
     [switch]$IncludeBackend,
+    [switch]$GuardWindowsDisk,
     [switch]$Immediate
 )
 $ErrorActionPreference = 'Stop'
@@ -63,6 +64,13 @@ if ($FrontendOnly -or $ApplicationOnly) {
 function Invoke-Docker {
     & docker --context $context @args
     if ($LASTEXITCODE -ne 0) { throw "Docker falló al ejecutar $($args[0])." }
+}
+
+function Assert-WindowsDiskReserve {
+    if (!$GuardWindowsDisk) { return }
+    $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
+    Write-Output "Windows C: free_bytes=$free"
+    if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
 }
 
 function Get-FrontendBinding($Backend) {
@@ -341,7 +349,9 @@ if ($proof.registry_ref -cne $Image -or $proof.local_tag -cne $tag -or
     (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof.archive_sha256) {
     throw 'El artefacto de imagen no coincide con su comprobante.'
 }
+Assert-WindowsDiskReserve
 Invoke-Docker image load --input $archive
+Assert-WindowsDiskReserve
 $loaded = @(((Invoke-Docker image inspect $tag) -join "`n") | ConvertFrom-Json)[0]
 if ($loaded.Id -cne $proof.image_id -or
     $loaded.Config.Labels.'org.opencontainers.image.revision' -cne $Revision -or
@@ -661,6 +671,7 @@ if ($LiveFlowOnly) {
             Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
                 --wait --wait-timeout 360 --timeout ([int]$site.drain_seconds) ingesta-live
         }
+        Assert-WindowsDiskReserve
         $rollback.writer_activation_attempted = $true
         [IO.File]::WriteAllText($rollbackFile, ($rollback | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
         $writerCutover = $true
