@@ -648,7 +648,7 @@ def _project(
                 right=chosen["corte"] if chosen is not None else right,
                 manifest=q.snapshot.manifest,
                 archive=archive_start is not None,
-                provisional=is_open or (chosen is not None and chosen["corte"] < cutoff),
+                provisional=not is_open and chosen is not None and chosen["corte"] < cutoff,
             )
             if analysis:
                 invalidated = (chosen is None and key in withdrawn_ids) or (

@@ -334,7 +334,7 @@ class Snapshot:
                 expression=kind if expression is None else kind & expression,
                 batch_size=batch_size,
                 max_rows=max_rows,
-                file_pruning_predicate=None,
+                file_pruning_predicate=file_pruning_predicate,
                 on_scan=on_scan,
                 on_decode=on_decode,
                 on_candidates=on_candidates,
