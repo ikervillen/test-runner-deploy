@@ -8,7 +8,7 @@ from .evidence import OPERATIONS
 from .fragment_delta import EPOCH
 
 SLOT_FAMILIES = OPERATIONS - {"LISTA_AR"}
-COVERAGE_RULE = "silver-owner-coverage-v4"
+COVERAGE_RULE = "silver-owner-coverage-v5"
 OBSERVATION_FAMILIES = {
     "MIA": ("LISTA_DEFECTOS", "LISTA_RECH"),
     "ZC": ("CONT_ZC",),
@@ -276,9 +276,10 @@ class SlotCoverage:
                     stamp = EPOCH + timedelta(seconds=self.seconds * slot)
                     proof = self.owner.lookup(family, line, stamp)
                     if proof is not None:
-                        if proof[2] == "empty" or (
-                            proof[2] == "data" and self.observed(family, line, slot)
-                        ):
+                        # An accredited data or empty certificate stands even when the
+                        # fragment index has not caught up. Visible rows also stand.
+                        observed = self.observed(family, line, slot)
+                        if proof[2] in {"empty", "data"} or observed:
                             known.add(slot)
                         else:
                             known.discard(slot)

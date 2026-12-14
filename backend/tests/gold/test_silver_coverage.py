@@ -695,3 +695,21 @@ def test_one_uncovered_position_does_not_drop_the_model_sample():
     assert samples["M"] == {("fenix_mia", "1"): 4.0}
     assert admitted["M"] == {"a"}
     assert ("fenix_mia", "1") in requested["M"]
+
+
+def test_owner_data_certificate_covers_a_slot_the_index_has_not_seen(tmp_path):
+    stop = START + STEP
+    row = dict(source=FAMILY, origin="AV23", estado="READY")
+    hour = Window("p", "HOUR", START, stop, stop)
+    owner = SimpleNamespace(lookup=lambda *_args: (1, "certificate", "data"))
+    coverage = SlotCoverage(
+        [row],
+        seconds=600,
+        indexed={},
+        tables={},
+        index=None,
+        receipts=BlankReceipts(tmp_path, 600, persist=False),
+        owner=owner,
+    )
+    coverage.prepare(START, stop)
+    assert covers(row, hour)

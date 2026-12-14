@@ -838,7 +838,7 @@ def _score_production(
                 ]
                 for component, groups in (("MIA", mia_facts), ("ZC", (zc_facts,))):
                     if not component_coverage.get(component, "").endswith("NOT_APPLICABLE") and any(
-                        row["periodo_inicio"] < w.cutoff < row["periodo_fin"]
+                        w.start <= row["periodo_inicio"] < w.cutoff < row["periodo_fin"]
                         for rows in groups
                         for row in rows
                     ):

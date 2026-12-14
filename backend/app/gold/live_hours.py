@@ -36,6 +36,12 @@ MIA_DEPENDENCIES = {
     "MIA_TRANSITION_SAMPLE_UNRESOLVED",
 }
 ZC_DEPENDENCIES = {"ZC_THEORETICAL_BASE_MISSING", "ZC_TRANSITION_SAMPLE_UNRESOLVED"}
+RECOVERY_BATCH = 24
+
+
+def reason_names(reason_code) -> set[str]:
+    """Drop defect suffixes so `MIA_REFERENCE_PENDING:9` is the same dependency."""
+    return {part.split(":", 1)[0] for part in (reason_code or "").split(";") if part}
 
 
 def priority_band(state, *, first_hour, current_hour, previous_cut, cutoff, slot_seconds, changed):
@@ -151,9 +157,7 @@ def recover_closures(
                 continue
             window = Window(identity, "HOUR", start, end, chunk.cutoff)
             scope = scopes.get(window.identity)
-            reasons = {
-                r.split(":", 1)[0] for r in ((scope or {}).get("reason_code") or "").split(";")
-            }
+            reasons = reason_names((scope or {}).get("reason_code"))
             result = results.get(window.identity)
             revised = (
                 observed_changes(scope, production, window) if scope and observed_changes else set()
@@ -166,7 +170,7 @@ def recover_closures(
                     discarded["ALREADY_CLOSED"] += 1
                 continue
             targets = revised or {"MIA", "AR", "ZC"}
-            if scope is not None and scope["period_end"] == chunk.cutoff and reasons != {""}:
+            if scope is not None and scope["period_end"] == chunk.cutoff and reasons:
                 targets = set()
                 if reasons & (MIA_DEPENDENCIES | {"MIA_SOURCE_COVERAGE_PENDING"}):
                     targets.add("MIA")
@@ -179,9 +183,27 @@ def recover_closures(
                 if "SOURCE_COVERAGE_PENDING" in reasons or window.identity not in results:
                     targets.update(("MIA", "AR", "ZC"))
                 if not targets:
-                    if telemetry is not None:
-                        discarded["NO_RETRYABLE_DEPENDENCY"] += 1
-                    continue
+                    actionable = {
+                        name for name in reasons if name and not name.endswith("_NOT_APPLICABLE")
+                    }
+                    if any(
+                        name == "LISTA_RECH_BASE_MISSING" or name.startswith("MIA")
+                        for name in actionable
+                    ):
+                        targets.add("MIA")
+                    if any(
+                        name.startswith(("AR", "CAPACITY", "ASSIGNED", "MODEL_SEGMENT"))
+                        for name in actionable
+                    ):
+                        targets.add("AR")
+                    if any(name.startswith("ZC") for name in actionable):
+                        targets.add("ZC")
+                    if actionable and not targets:
+                        targets.update(("MIA", "AR", "ZC"))
+                    if not targets:
+                        if telemetry is not None:
+                            discarded["NO_RETRYABLE_DEPENDENCY"] += 1
+                        continue
                 targets = revised | {c for c in targets if dependency_changed(scope, c)}
             if not targets:
                 if telemetry is not None:

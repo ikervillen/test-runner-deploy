@@ -5,7 +5,13 @@ from zoneinfo import ZoneInfo
 import pyarrow as pa
 import pyarrow.dataset as ds
 
-from app.gold.live_hours import priority_band, recover_closures, resolved_ar_reviews, retry_closures
+from app.gold.live_hours import (
+    priority_band,
+    reason_names,
+    recover_closures,
+    resolved_ar_reviews,
+    retry_closures,
+)
 from app.gold.live_view import _project
 from app.gold.metrics import Window
 
@@ -521,3 +527,46 @@ def test_provisional_reference_retries_once_and_an_official_hour_stays_closed():
         after=[END.isoformat(), "mia"],
         **options,
     )
+
+
+def test_coded_reference_and_an_unmapped_blocker_stay_retryable():
+    assert reason_names("MIA_REFERENCE_PENDING:9;ZC_NOT_APPLICABLE") == {
+        "MIA_REFERENCE_PENDING",
+        "ZC_NOT_APPLICABLE",
+    }
+    window = Window("blocked", "HOUR", START, END, END)
+    snapshot = FixtureSnapshot(
+        {
+            "productions": [
+                dict(
+                    prod("blocked"),
+                    fecha_inicio_operativo_zc=START - timedelta(hours=1),
+                    fecha_inicio_zf=START - timedelta(hours=1),
+                )
+            ],
+            "publication_scope_status": [scope("blocked", END, "CUSTOM_BLOCK")],
+            "quality_scores": [
+                dict(
+                    id_resultado=window.identity,
+                    **window.key,
+                    formula_version="shared-score-partial-v2:MIA",
+                )
+            ],
+        }
+    )
+    coverage = [
+        dict(source=family, origin="AV31", estado="READY")
+        for family in ("LISTA_RECH", "LISTA_DEFECTOS", "CONT_ZC", "LISTA_AR")
+    ]
+    telemetry = {}
+    found = recover_closures(
+        snapshot,
+        coverage,
+        (START, END),
+        100,
+        prepare=lambda *_args, **_kwargs: None,
+        dependency_changed=lambda *_args: True,
+        telemetry=telemetry,
+    )
+    assert found == [["blocked", START.isoformat(), END.isoformat(), END.isoformat()]]
+    assert "NO_RETRYABLE_DEPENDENCY" not in telemetry["discarded"]

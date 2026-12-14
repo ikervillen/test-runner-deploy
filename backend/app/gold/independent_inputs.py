@@ -773,8 +773,10 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 doc["ar_pin"] = ar_pin(doc, silver_refs)
             if has_publication(published):
                 from .live_hours import (
+                    RECOVERY_BATCH,
                     ar_revisions,
                     priority_band,
+                    reason_names,
                     recover_closures,
                     retry_closures,
                 )
@@ -910,7 +912,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 }
 
                 def dependency_changed(scope, component):
-                    reasons = set((scope.get("reason_code") or "").split(";"))
+                    reasons = reason_names(scope.get("reason_code"))
                     needs_coverage = reasons & {
                         "SOURCE_COVERAGE_PENDING",
                         f"{component}_SOURCE_COVERAGE_PENDING",
@@ -932,14 +934,15 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             {},
                         )
                         current = ar_coverage.get(origin, {})
-                        return any(
+                        if any(
                             old.get(key) != current.get(key)
                             for key in (
                                 "ar_absence_pending",
                                 "ar_discovered_through",
                                 "ar_review_intervals",
                             )
-                        ) or before.get("ar_pin") != doc.get("ar_pin")
+                        ) or before.get("ar_pin") != doc.get("ar_pin"):
+                            return True
                     if needs_coverage and coverage_owner is not None:
                         old_root = before.get("silver_coverage_root")
                         if old_root != coverage_owner.ref:
@@ -975,6 +978,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     if component in {"AR", "ZC"} and composition_changed:
                         return True
                     if component == "AR":
+                        if scope["period_end"] <= horizon and reasons & {
+                            "CAPACITY_COVERAGE_GAP",
+                            "ASSIGNED_CAPACITY_PENDING",
+                        }:
+                            return True
                         return (
                             before.get("ar_pin") != doc.get("ar_pin")
                             or before.get("ar_categories") != categories_hash
@@ -992,7 +1000,12 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         or before.get("registry") != registry_hash
                         or (
                             component == "MIA"
-                            and "MIA_REFERENCE_PENDING" in reasons
+                            and scope["period_end"] <= horizon
+                            and reasons & {"MIA_REFERENCE_PENDING", "LISTA_RECH_BASE_MISSING"}
+                        )
+                        or (
+                            component == "ZC"
+                            and "ZC_TRANSITION_SAMPLE_UNRESOLVED" in reasons
                             and scope["period_end"] <= horizon
                         )
                     )
@@ -1104,7 +1117,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             after=state.get("after"),
                             telemetry=diagnostic,
                         )
-                        priority = candidates[:2]
+                        priority = candidates[:RECOVERY_BATCH]
                         diagnostic["selected"] = len(priority)
                         diagnostic["deferred"] = len(candidates) - len(priority)
                         blocked = diagnostic["discarded"]
@@ -1148,7 +1161,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                                 after=recent_after,
                                 telemetry=recent,
                             )
-                            priority = candidates[:2]
+                            priority = candidates[:RECOVERY_BATCH]
                             recent["selected"] = len(priority)
                             recent["deferred"] = len(candidates) - len(priority)
                             if recent["deferred"]:
@@ -1259,19 +1272,22 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                                 and (after is None or (r[1], r[0]) > tuple(after))
                             }.items()
                         )
-                        doc["retry_closures"].extend(r for _, r in selected[:2])
-                        doc["ar_invalidations"].extend(old_invalidations[:2])
-                        more_old = len(selected) > 2 or len(old_invalidations) > 2
+                        doc["retry_closures"].extend(r for _, r in selected[:RECOVERY_BATCH])
+                        doc["ar_invalidations"].extend(old_invalidations[:RECOVERY_BATCH])
+                        more_old = (
+                            len(selected) > RECOVERY_BATCH
+                            or len(old_invalidations) > RECOVERY_BATCH
+                        )
                         doc["older_retry_before"] = (upper if more_old else lower).isoformat()
                         historical.update(
                             eligible=len(selected),
-                            selected=min(2, len(selected)),
-                            deferred=max(0, len(selected) - 2),
-                            ar_invalidations=min(2, len(old_invalidations)),
+                            selected=min(RECOVERY_BATCH, len(selected)),
+                            deferred=max(0, len(selected) - RECOVERY_BATCH),
+                            ar_invalidations=min(RECOVERY_BATCH, len(old_invalidations)),
                             next_cursor=doc["older_retry_before"],
                         )
                         if len(selected) > 2:
-                            doc["older_retry_after"] = list(selected[1][0])
+                            doc["older_retry_after"] = list(selected[RECOVERY_BATCH - 1][0])
                         doc["older_retry_scan"] = more_old or lower > first_hour
                         if more_old:
                             doc["more_hourly_revisions"] = True
