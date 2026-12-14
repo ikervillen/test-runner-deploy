@@ -2471,7 +2471,7 @@ def _run(
                 from .industrial import is_industrial, migrate
 
                 if not is_industrial(previous.manifest):
-                    migrate(output_root)
+                    migrate(output_root, cleanup=False)
                     previous = Snapshot.open(
                         output_root, table_cache_size=2 if lane == "live" else None
                     )

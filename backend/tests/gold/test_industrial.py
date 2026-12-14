@@ -306,6 +306,7 @@ def test_upgrade_from_176_store_reads_resumes_protects_leases_and_migrates_in_pl
     # 3. Verify 6-table contract, equivalence on baseline + weight override, and follow-up cycles.
     migrated = Snapshot.open(gold_root, require_gold_contract=True)
     assert migrated.manifest["contract"]["id"] == industrial_id()
+    assert migrated.manifest["previous_publication_id"] == legacy_manifest["publication_id"]
     assert read_json(gold_root / "lanes" / "live.json")["publication_id"] == migrated.publication_id
     assert client.get("/api/live/scores").status_code == 200
     assert {ref["name"] for ref in migrated.manifest["tables"]} == set(INDUSTRIAL)

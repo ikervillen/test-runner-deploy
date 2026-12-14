@@ -383,7 +383,6 @@ def _stream_quality_scores(current, batch_size: int) -> Iterator[pa.RecordBatch]
                             "motivo": scope[1] or row.get("motivo"),
                             "revision": row.get("revision") or row["id_resultado"],
                             "vigente": row.get("vigente") is not False,
-                            "basis_publication_id": None,
                         },
                     )
                 )
@@ -423,6 +422,7 @@ def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_s
         "config_id",
         "formula_version",
         "reference_id",
+        "basis_publication_id",
         "corte",
         "estado_interpretacion",
     ]
@@ -431,7 +431,7 @@ def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_s
     if "quality_scores" in source_names:
         source_schema = pa.schema(current.table("quality_scores").schema().to_arrow())
         read_cols = [
-            *score_fields,
+            *(name for name in score_fields if name in source_schema.names),
             *(["vigente"] if "vigente" in source_schema.names else []),
         ]
         for batch in current.batches(
@@ -442,9 +442,10 @@ def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_s
             _physical=True,
         ):
             for row in batch.to_pylist():
-                if row.get("vigente") is False:
-                    continue
-                before[row["id_resultado"]] = tuple(row[k] for k in score_fields[1:])
+                before[row["id_resultado"]] = (
+                    row.get("vigente") is not False,
+                    *(row.get(k) for k in score_fields[1:]),
+                )
 
     after_ref = completed["quality_scores"]
     after_dt = DeltaTable(str(within(root, after_ref["uri"])), version=after_ref["delta_version"])
@@ -456,9 +457,10 @@ def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_s
     )
     for batch in scanner.to_batches():
         for row in batch.to_pylist():
-            if row.get("vigente") is False:
-                continue
-            after[row["id_resultado"]] = tuple(row[k] for k in score_fields[1:])
+            after[row["id_resultado"]] = (
+                row["vigente"],
+                *(row[k] for k in score_fields[1:]),
+            )
     if before != after:
         raise IntegrityError("Migrated scores differ from the Delta source")
 
@@ -655,7 +657,7 @@ def migrate(
             input_id=current.manifest["input_publication_id"],
             operation_id=operation_id,
             generation=pointer["generation"] + 1,
-            previous=None,
+            previous=current.publication_id,
             coverage=list(current.manifest.get("coverage") or []),
             dependencies=[],
             contract={"version": CONTRACT_VERSION, "id": industrial_id()},
