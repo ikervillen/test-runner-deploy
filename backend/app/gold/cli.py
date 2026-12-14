@@ -77,6 +77,12 @@ def main(argv=None):
     compact.add_argument("--until", type=datetime.fromisoformat)
     compact.add_argument("--max-bytes", type=int, default=1_000_000_000)
     compact.add_argument("--until-complete", action="store_true")
+    follow = commands.add_parser("compact-results-follow")
+    follow.add_argument("--root", type=Path, required=True)
+    follow.add_argument("--target", type=Path, required=True)
+    follow.add_argument("--publications", type=int, default=4)
+    follow.add_argument("--max-bytes", type=int, default=1_000_000_000)
+    follow.add_argument("--until-caught-up", action="store_true")
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--root", type=Path, required=True)
     maintain.add_argument(
@@ -152,6 +158,16 @@ def main(argv=None):
                     until=args.until,
                 )
                 if not args.until_complete or result["status"] != "PARTIAL":
+                    break
+                print(json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
+        elif args.command == "compact-results-follow":
+            from .compact_results import catch_up
+
+            while True:
+                result = catch_up(
+                    args.root, args.target, publications=args.publications, max_bytes=args.max_bytes
+                )
+                if not args.until_caught_up or result["status"] != "PARTIAL":
                     break
                 print(json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
         elif args.command == "maintain":
