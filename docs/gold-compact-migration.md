@@ -1,5 +1,15 @@
 # Migración de Gold a resultados compactos
 
+## Preparación del escritor SQLite desde Gold detenido
+
+El procedimiento prepara una base reanudable a partir del último pin Delta confirmado. Conserva el T0 del contenedor detenido, monta el origen en solo lectura y crea un volumen SQLite separado. Requiere que la imagen candidata esté disponible en el contexto Docker de producción.
+
+```powershell
+.\scripts\Stage-GoldSQLite.ps1 -Image '<imagen-candidata-local>'
+```
+
+El estado `STAGED` acredita la copia del pin informado. El informe indica cuántos resultados solo existen en el archivo Parquet y cuántas revisiones archivadas quedan por acreditar. La conmutación requiere verificar esas revisiones, retiradas y las bases de simulación ligadas a publicaciones anteriores. Esta fase deja el volumen como destino de preparación y conserva el almacenamiento de origen.
+
 ## 1. Copia acreditada
 
 `compact-results` fija la publicación confirmada de Gold y el T0 del entorno. Lee por horas, con poda de archivos, y guarda cada resultado, su estado, sus componentes, detalles y bases en SQLite WAL. Las configuraciones y referencias iguales se comparten por huella. Los datos se importan también si el cierre es provisional o aún tiene un estado sin score.
