@@ -326,6 +326,7 @@ def referenced_files(root, identity: str) -> set[Path]:
     for ref in document["tables"]:
         if not isinstance(ref, dict):
             raise IntegrityError("Gold input pin is incomplete")
+        _remember(root, ref, files)
         for part in ref.get("parts", []):
             _remember(root, part, files)
         for page in ref.get("parts_pages", []):

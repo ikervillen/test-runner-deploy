@@ -312,7 +312,7 @@ def test_long_simulation_uses_bounded_slices_and_retains_the_original_pin(gold_a
                     "publication_id": "b" * 64,
                     "tables": [
                         ref | {"operation_id": "c" * 64}
-                        if changed_refs and ref["name"] == "publication_scope_status"
+                        if changed_refs and ref["name"] == "processing_state"
                         else ref
                         for ref in result.snapshot.manifest["tables"]
                     ],

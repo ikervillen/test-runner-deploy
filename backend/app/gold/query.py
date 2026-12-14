@@ -64,7 +64,8 @@ class Query:
                     "La selección excede el presupuesto o sus datos no son legibles.",
                     status_code=413 if "budget" in str(exc) else 503,
                 ) from exc
-            if self.snapshot.manifest.get("storage") != "sqlite":
+            physical = any(row["name"] == name for row in self.snapshot.manifest["tables"])
+            if self.snapshot.manifest.get("storage") != "sqlite" and physical:
                 self.files.update(
                     self.snapshot.table(name)
                     .to_pyarrow_dataset(file_pruning_predicate=pruning)

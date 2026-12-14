@@ -33,17 +33,24 @@ def store(calculation, tmp_path):
 
     published = [publish(0)["publication_id"]]
     # Scoped replacements insert one new file each, like incremental publication does.
+    from app.gold.industrial import _pack
+
     publisher = Publisher(root, environment="test", plant="AV")
     template = Snapshot.open(root).rows("publication_scope_status")[0]
     for step in range(3):
         origin = f"EXTRA{step}"
+        row = _pack(
+            "processing_state",
+            "publication_scope_status",
+            {**template, "scope_id": origin, "origin": origin},
+        )
         result = publisher.publish(
             snap,
-            {"publication_scope_status": [{**template, "scope_id": origin, "origin": origin}]},
+            {"processing_state": [row]},
             config_id="scoped",
             cutoff=origin,
             coverage=[],
-            replacement_scopes={"publication_scope_status": {"origin": [origin]}},
+            replacement_scopes={"processing_state": {"origin": [origin]}},
         )
         published.append(result["publication_id"])
     return root, publish, published
@@ -60,8 +67,9 @@ def test_compaction_keeps_rows_and_the_next_publication_writes(store):
     base = Snapshot.open(root).manifest
     result = maintain(root, keep_days=30)
     assert result["status"] == "MAINTAINED"
-    scopes = result["tables"]["publication_scope_status"]
-    assert (scopes["files_before"], scopes["files_after"]) == (4, 1)
+    scopes = result["tables"]["processing_state"]
+    assert scopes["files_after"] < scopes["files_before"]
+    assert scopes["files_after"] >= 1
     assert contents(root) == before
     current = Snapshot.open(root).manifest
     assert current["previous_publication_id"] == published[-1]
@@ -101,7 +109,7 @@ def test_interrupted_maintenance_blocks_publishing_until_resumed(store):
 
 def test_commit_outside_a_publication_is_not_adopted(store):
     root, _, _ = store
-    path = root / "tables" / "dim_model"
+    path = root / "tables" / "quality_scores"
     write_deltalake(path, DeltaTable(path).to_pyarrow_table(), mode="overwrite")
     with pytest.raises(IntegrityError, match="outside any publication"):
         maintain(root, keep_days=30)

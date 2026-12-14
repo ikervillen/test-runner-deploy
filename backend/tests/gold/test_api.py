@@ -588,8 +588,10 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
     live = live_view.live_scores(settings, LruCache(1), moment=moment)
     result = next(row for hour in live.hours for row in hour.results if "ZC" in row.contributions)
     assert result.result_id
+    from app.gold.industrial import _pack
+
     snap = Snapshot.open(root, scoped=True)
-    ref = snap.ref("zc_window_bases")
+    ref = snap.ref("calculation_bases")
     location = root / ref["uri"]
     delta = DeltaTable(location)
     original_basis = snap.rows("zc_window_bases")[0]
@@ -606,8 +608,15 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
         path = location / f"historical-{i:04}.parquet"
         pq.write_table(
             pa.Table.from_pylist(
-                [dict(original_basis, **times, id_base_zc=identity) for identity in (first, last)],
-                schema=SCHEMAS["zc_window_bases"],
+                [
+                    _pack(
+                        "calculation_bases",
+                        "zc_window_bases",
+                        dict(original_basis, **times, id_base_zc=identity),
+                    )
+                    for identity in (first, last)
+                ],
+                schema=SCHEMAS["calculation_bases"],
             ),
             path,
         )
@@ -632,7 +641,7 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
         commit_properties=CommitProperties(custom_metadata={"gold_operation_id": operation}),
     )
     delta.update_incremental()
-    changed = reference(root, "zc_window_bases", ref["uri"], delta.version(), operation)
+    changed = reference(root, "calculation_bases", ref["uri"], delta.version(), operation)
     promote_cas(
         root,
         [changed],

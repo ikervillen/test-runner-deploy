@@ -192,9 +192,35 @@ class GoldService:
                 )
                 continue
             view_config = config if custom else None
-            row = project(scenario, full, p, local, config=view_config)
+            view_catalogs = None
+            if custom:
+                view_catalogs = stored.get("catalogs") or {}
+                current_id = states[identity]["config_id"]
+                published_id = next(
+                    (
+                        r["config_id"]
+                        for r in selected.get(identity, [])
+                        if r["tipo_ventana"] == "PRODUCTION"
+                    ),
+                    None,
+                )
+                if current_id != published_id:
+                    current = q.config(current_id).get("catalogs") or {}
+                    view_catalogs = {
+                        **view_catalogs,
+                        "profiles": [
+                            *view_catalogs.get("profiles", []),
+                            *current.get("profiles", []),
+                        ],
+                    }
+            row = project(scenario, full, p, local, config=view_config, catalogs=view_catalogs)
             shifts = [
-                {**shift_context(shift), **project(scenario, shift, p, local, config=view_config)}
+                {
+                    **shift_context(shift),
+                    **project(
+                        scenario, shift, p, local, config=view_config, catalogs=view_catalogs
+                    ),
+                }
                 for shift in own
                 if shift["tipo_ventana"] == "SHIFT"
             ]

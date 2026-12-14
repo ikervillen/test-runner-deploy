@@ -84,22 +84,19 @@ def test_restore_drill_fails_on_a_corrupt_backup_without_leftovers(gold_api, tmp
 
 
 def test_history_tables_are_partitioned_by_production_and_pruned_on_read(gold_api):
+    from app.gold.industrial import INDUSTRIAL
     from app.gold.query import Query
-    from app.gold.schemas import PARTITION_COLUMN, PARTITIONED_TABLES
 
     _, root = gold_api
     snapshot = Snapshot.open(root, require_gold_contract=True)
-    for name in PARTITIONED_TABLES:
-        assert snapshot.table(name).metadata().partition_columns == [PARTITION_COLUMN]
-    assert snapshot.table("quality_scores").metadata().partition_columns == [PARTITION_COLUMN]
+    assert {row["name"] for row in snapshot.manifest["tables"]} == set(INDUSTRIAL)
+    for name in INDUSTRIAL:
+        assert snapshot.table(name).metadata().partition_columns == []
+    assert "mia_inspections" not in {row["name"] for row in snapshot.manifest["tables"]}
     query = Query(root)
     productions = [p["id_produccion"] for p in query.rows("productions")]
-    everything = set(snapshot.table("mia_inspections").to_pyarrow_dataset().files)
-    assert len(everything) == len(productions)
-    query.rows("mia_inspections", productions[:1])
-    pruned = query.files & everything
-    assert len(pruned) == 1
-    assert all(f"{PARTITION_COLUMN}={productions[0]}/" in f for f in pruned)
+    selected = query.rows("quality_scores", productions[:1])
+    assert selected and {row["id_produccion"] for row in selected} == {productions[0]}
 
 
 def test_publisher_health_preserves_last_success_on_failure(tmp_path):

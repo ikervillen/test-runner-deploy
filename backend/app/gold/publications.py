@@ -54,6 +54,56 @@ RETENTION = {
     "delta.logRetentionDuration": "interval 7 days",
     "delta.deletedFileRetentionDuration": "interval 7 days",
 }
+
+
+def _packed_update(tables, legacy, industrial, pack):
+    """Map a partial legacy publish onto the six physical tables."""
+    packed: dict = {}
+    for name, values in tables.items():
+        if name in industrial:
+            packed.setdefault(name, []).extend(values)
+            continue
+        parent = legacy.get(name)
+        if parent is None:
+            continue
+        packed.setdefault(parent, []).extend(pack(parent, name, row) for row in values)
+    for name in tables:
+        parent = legacy.get(name)
+        if parent is not None:
+            packed.setdefault(parent, [])
+    if not hasattr(tables, "withdrawn_scores"):
+        return packed
+
+    class _Update(dict):
+        pass
+
+    out = _Update(packed)
+    out.withdrawn_scores = tables.withdrawn_scores
+    out.spilled = frozenset()
+    return out
+
+
+def _expected_contract(rows, previous) -> dict[str, str]:
+    from .contracts import CONTRACT_VERSION, contract_id
+    from .industrial import INDUSTRIAL, industrial_id
+
+    previous_id = (previous or {}).get("contract", {}).get("id")
+    industrial = set(rows) == set(INDUSTRIAL) or (
+        previous_id == industrial_id() and set(rows) <= set(INDUSTRIAL)
+    )
+    return {"version": CONTRACT_VERSION, "id": industrial_id() if industrial else contract_id()}
+
+
+def _writer(name: str):
+    from deltalake import WriterProperties
+
+    from .industrial import INDUSTRIAL
+
+    if name not in INDUSTRIAL:
+        return None
+    return WriterProperties(compression="ZSTD")
+
+
 _SCOPE_FIELDS = (
     "scope_id",
     "id_produccion",
@@ -73,25 +123,11 @@ def _same_scope(row, accepted) -> bool:
     return all(instant(row.get(key)) == instant(accepted.get(key)) for key in _SCOPE_FIELDS)
 
 
-def native_active(root: Path) -> bool:
-    return (root / "native-sqlite.json").is_file()
-
-
 def has_publication(root: Path) -> bool:
-    if not native_active(root):
-        return (root / "current.json").is_file()
-    try:
-        envelope(root)
-    except FileNotFoundError:
-        return False
-    return True
+    return (root / "current.json").is_file()
 
 
 def envelope(root: Path, publication_id: str | None = None) -> tuple[dict, dict]:
-    if native_active(root):
-        from .sqlite_publications import sqlite_envelope
-
-        return sqlite_envelope(root, publication_id)
     pointer = read_json(root / "current.json")
     if pointer.get("schema_id") != POINTER_SCHEMA:
         raise IntegrityError("Unsupported publication pointer")
@@ -118,8 +154,6 @@ def _delta_open(path, *, table, **kwargs):
 
 def table_revisions(snapshot, *names):
     refs = (snapshot.ref(name) for name in names)
-    if getattr(snapshot, "manifest", {}).get("storage") == "sqlite":
-        return tuple((ref["name"], ref["operation_id"]) for ref in refs)
     return tuple((ref["table_id"], ref["delta_version"], ref["operation_id"]) for ref in refs)
 
 
@@ -144,19 +178,24 @@ class Snapshot:
     ) -> Snapshot:
         root = root.resolve(strict=True)
         _, manifest = envelope(root, publication_id)
-        snapshot: Snapshot
-        if manifest.get("storage") == "sqlite":
-            from .sqlite_publications import SQLiteSnapshot
-
-            snapshot = SQLiteSnapshot(root, manifest, _scoped=True)
-        else:
-            snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
+        snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
+            from .industrial import INDUSTRIAL, industrial_id
 
-            if manifest.get("contract") != {"version": CONTRACT_VERSION, "id": contract_id()}:
+            accepted = {
+                contract_id(): set(CONTRACTS),
+                industrial_id(): set(INDUSTRIAL),
+            }
+            names = {r["name"] for r in manifest["tables"]}
+            identity = (manifest.get("contract") or {}).get("id")
+            if manifest.get("contract", {}).get("version") != CONTRACT_VERSION or (
+                identity not in accepted
+            ):
                 raise IntegrityError("Gold contract version/fingerprint is incompatible")
-            if {r["name"] for r in manifest["tables"]} != set(CONTRACTS):
+            if identity == industrial_id() and names != accepted[identity]:
+                raise IntegrityError("Gold contract requires every declared table")
+            if identity == contract_id() and names != accepted[identity]:
                 raise IntegrityError("Gold contract requires every declared table")
         if len({r["name"] for r in manifest["tables"]}) != len(manifest["tables"]):
             raise IntegrityError("Duplicate table name in publication")
@@ -175,6 +214,24 @@ class Snapshot:
 
     def ref(self, name: str) -> dict:
         result = next((r for r in self.manifest["tables"] if r["name"] == name), None)
+        if result is None:
+            from .industrial import LEGACY, OMITTED
+
+            parent = LEGACY.get(name)
+            if parent is not None:
+                result = next((r for r in self.manifest["tables"] if r["name"] == parent), None)
+                if result is not None:
+                    return {**result, "name": name}
+            if name in OMITTED and any(
+                row["name"] == "calculation_bases" for row in self.manifest["tables"]
+            ):
+                return {
+                    "name": name,
+                    "table_id": name,
+                    "delta_version": 0,
+                    "operation_id": self.publication_id,
+                    "uri": "",
+                }
         if result is None:
             raise IntegrityError(f"Missing confirmed source: {name}")
         return result
@@ -254,9 +311,38 @@ class Snapshot:
         on_candidates=None,
         on_files=None,
         pushdown: bool | ds.Expression = False,
+        _physical: bool = False,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         query_checkpoint(table=name)
+        from .industrial import LEGACY, OMITTED
+
+        physical = {row["name"] for row in self.manifest["tables"]}
+        six = "calculation_bases" in physical
+        if not _physical and six and name not in physical and name in {*LEGACY, *OMITTED}:
+            if name in OMITTED:
+                return
+            from .schemas import SCHEMAS
+
+            kind = ds.field("base_kind").cast("string") == name
+            wanted = columns or [field.name for field in SCHEMAS[name]]
+            # The kind test is a string. Pushing it fails on the string_view
+            # values Delta MERGE writes, so only the caller's predicate is pushed.
+            yield from self.batches(
+                LEGACY[name],
+                columns=wanted,
+                expression=kind if expression is None else kind & expression,
+                batch_size=batch_size,
+                max_rows=max_rows,
+                file_pruning_predicate=None,
+                on_scan=on_scan,
+                on_decode=on_decode,
+                on_candidates=on_candidates,
+                on_files=on_files,
+                pushdown=expression if pushdown is True else pushdown,
+                _physical=True,
+            )
+            return
         # The predicate prunes by partition value and by file statistics before decoding.
         # Timestamp pushdown skips the rest of a table. String filters stay after the
         # read: Arrow 23 has no kernel for string_view comparisons written by Delta MERGE.
@@ -315,6 +401,14 @@ class Snapshot:
                 batch = batch.filter(expression)
                 if columns is not None:
                     batch = batch.select(columns)
+            if (
+                six
+                and not _physical
+                and name in LEGACY
+                and LEGACY[name] == name
+                and "base_kind" in batch.schema.names
+            ):
+                batch = batch.filter(ds.field("base_kind").cast("string") == name)
             if batch.num_rows == 0:
                 continue
             count += batch.num_rows
@@ -677,6 +771,18 @@ class Publisher:
         fact_bounds: tuple[tuple[str, datetime, datetime], ...] | None = None,
         lock_timeout: float = 0,
     ) -> dict:
+        from .contracts import CONTRACTS, validate
+        from .industrial import INDUSTRIAL, LEGACY, _pack, fold, industrial_id
+
+        if set(tables) == set(CONTRACTS):
+            validate(tables, complete=True)
+            tables = fold(tables)
+        elif (self.root / "current.json").exists():
+            _, previous = envelope(self.root)
+            if (previous.get("contract") or {}).get("id") == industrial_id() and not set(
+                tables
+            ) <= set(INDUSTRIAL):
+                tables = _packed_update(tables, LEGACY, INDUSTRIAL, _pack)
         if (
             self.root == snapshot.root
             or self.root.is_relative_to(snapshot.root)
@@ -716,7 +822,7 @@ class Publisher:
         fact_bounds=None,
     ):
         """Publish from the spill file, one batch of 1000 rows at a time."""
-        from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id, ordered, validate
+        from .contracts import CONTRACTS, ordered, validate
 
         began = time.perf_counter()
         validate(rows, complete=set(rows) == set(CONTRACTS))
@@ -729,7 +835,7 @@ class Publisher:
             previous["environment"] != self.environment or previous["plant"] != self.plant
         ):
             raise IntegrityError("Existing Gold store belongs to a different environment/plant")
-        expected_contract = {"version": CONTRACT_VERSION, "id": contract_id()}
+        expected_contract = _expected_contract(rows, previous)
         if previous and previous.get("contract") != expected_contract:
             raise IntegrityError(
                 "Existing Gold contract differs; use an isolated output and validate migration"
@@ -808,8 +914,12 @@ class Publisher:
             for raw in source:
                 row = dict(raw)
                 if name == "quality_scores":
+                    from .industrial import INDUSTRIAL
+
                     accepted = previous_scores.get(row["id_resultado"])
-                    if row.get("basis_publication_id") is None:
+                    if set(rows) == set(INDUSTRIAL):
+                        row["basis_publication_id"] = None
+                    elif row.get("basis_publication_id") is None:
                         row["basis_publication_id"] = (
                             accepted["basis_publication_id"]
                             if reuse_basis and accepted
@@ -995,6 +1105,8 @@ class Publisher:
                             mode="error",
                             partition_by=partition_columns(name),
                             configuration=RETENTION,
+                            writer_properties=_writer(name),
+                            target_file_size=48 * 1024 * 1024,
                             commit_properties=properties,
                         )
                     elif changed_keys and timings.get("compared_inserted") == len(changed_keys):
@@ -1200,7 +1312,7 @@ class Publisher:
         result_ids=None,
         fact_bounds=None,
     ):
-        from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id, ordered, validate
+        from .contracts import CONTRACTS, ordered, validate
 
         if getattr(rows, "spilled", None) or (fact_bounds is not None and hasattr(rows, "spilled")):
             if scopes:
@@ -1227,7 +1339,7 @@ class Publisher:
             previous["environment"] != self.environment or previous["plant"] != self.plant
         ):
             raise IntegrityError("Existing Gold store belongs to a different environment/plant")
-        expected_contract = {"version": CONTRACT_VERSION, "id": contract_id()}
+        expected_contract = _expected_contract(rows, previous)
         if previous and previous.get("contract") != expected_contract:
             raise IntegrityError(
                 "Existing Gold contract differs; use an isolated output and validate migration"
@@ -1269,6 +1381,18 @@ class Publisher:
                         row.get(k) == v for k, v in accepted.items() if k != "fecha_calculo"
                     ):
                         row["fecha_calculo"] = accepted["fecha_calculo"]
+            if "processing_state" in rows and "processing_state" in prior_by_name:
+                old_scopes = {
+                    r["scope_id"]: r
+                    for r in Snapshot(self.root, previous).rows("publication_scope_status")
+                }
+                for row in rows["processing_state"]:
+                    if row.get("base_kind") != "publication_scope_status":
+                        continue
+                    accepted = old_scopes.get(row.get("scope_id"))
+                    if accepted and _same_scope(row, accepted):
+                        row["evidence_reference"] = accepted["evidence_reference"]
+                        row["last_successful_discovery"] = accepted["last_successful_discovery"]
         # Validate all tables before allowing the first write.
         tables = {name: make_table(name, values) for name, values in rows.items()}
         hashes = {name: digest(values) for name, values in rows.items()}
@@ -1312,6 +1436,7 @@ class Publisher:
         self.failpoint("prepared")
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
+        withdrawn_scores = getattr(rows, "withdrawn_scores", ())
         for name in ordered(tables):
             table_start = time.perf_counter()
             strategy = "recovered"
@@ -1335,11 +1460,24 @@ class Publisher:
                             return "'" + value.replace("'", "''") + "'"
                         raise IntegrityError("Scope values must be exact strings or integers")
 
-                    parts.append(f'"{column}" IN ({", ".join(literal(v) for v in values)})')
+                    parts.append(f't."{column}" IN ({", ".join(literal(v) for v in values)})')
                 predicate = " AND ".join(parts)
-                if any(any(r[k] not in v for k, v in scope.items()) for r in rows[name]):
-                    raise IntegrityError("Output row falls outside its declared replacement scope")
-            scoped_hash = digest([hashes[name], scope])
+            elif hours is not None or fact_bounds is not None or replace_ids:
+                predicate = chunk_delete_predicate(
+                    name, replace_ids, hours, result_ids, fact_bounds
+                )
+            else:
+                predicate = ""
+            withdrawals = withdrawn_scores if "id_resultado" in SCHEMAS[name].names else ()
+            if withdrawals:
+                withdrawn = _sql_in("id_resultado", list(withdrawals))
+                if predicate is None:
+                    predicate = withdrawn
+                elif predicate:
+                    predicate = f"({predicate}) OR ({withdrawn})"
+            scoped_hash = digest(
+                [hashes[name], scope, withdrawals] if withdrawals else [hashes[name], scope]
+            )
             ref = state["receipts"].get(name)
             if ref is None:
                 current = (
@@ -1387,17 +1525,19 @@ class Publisher:
                             mode="error",
                             partition_by=partition_columns(name),
                             configuration=RETENTION,
+                            writer_properties=_writer(name),
+                            target_file_size=48 * 1024 * 1024,
                             commit_properties=properties,
                         )
                     else:
                         strategy = "merge"
-                        join = " AND ".join(f't."{k}" = s."{k}"' for k in KEYS[name])
-                        changed = " OR ".join(
-                            f'(t."{k}" IS DISTINCT FROM s."{k}")' for k in SCHEMAS[name].names
-                        )
+                        names = table.schema.names
+                        keys = ("base_id",) if "base_id" in names else KEYS[name]
+                        join = " AND ".join(f't."{k}" = s."{k}"' for k in keys)
+                        changed = " OR ".join(f'(t."{k}" IS DISTINCT FROM s."{k}")' for k in names)
                         delete_scope = predicate
-                        # Full accepted source within this explicit scope. Equal rows are
-                        # not updated; obsolete derived rows are withdrawn in the same commit.
+                        # Equal rows are not updated. Unmatched rows stay unless this
+                        # commit owns their hour or an explicit replacement scope.
                         before_version = current.version()
                         merger = (
                             current.merge(
@@ -1410,14 +1550,14 @@ class Publisher:
                             .when_matched_update_all(predicate=changed)
                             .when_not_matched_insert_all()
                         )
-                        if delete_scope:
-                            for column in scope:
-                                delete_scope = delete_scope.replace(f'"{column}"', f't."{column}"')
                         merge_start = time.perf_counter()
                         with memory_stage("delta_merge", table=name):
-                            merger.when_not_matched_by_source_delete(
-                                predicate=delete_scope
-                            ).execute()
+                            if delete_scope is None:
+                                merger.execute()
+                            else:
+                                merger.when_not_matched_by_source_delete(
+                                    predicate=delete_scope or None
+                                ).execute()
                         del merger
                         timings["merge_wall_ms"] = round(
                             (time.perf_counter() - merge_start) * 1000, 2

@@ -88,7 +88,8 @@ SPECS = {
     "media_percent:F? sigma_percent:F? estado:S",
     "quality_scores": "id_resultado:S " + WINDOW + "config_id:S formula_version:S "
     "reference_id:S? total_penalty:F normalized_score:F evaluated_weight:F "
-    "estado_interpretacion:S fecha_calculo:T",
+    "estado_interpretacion:S fecha_calculo:T linea:S? id_maquina_fenix:I? "
+    "codigo_modelo_botella:S? estado:S? motivo:S? revision:S? vigente:B?",
     "quality_score_components": "id_resultado:S componente:S score:F peso:F "
     "contribucion:F basis_reference:S",
     "mia_score_details": "id_resultado:S espacio_defecto:S codigo_defecto:S rechazos:I "
@@ -202,9 +203,6 @@ PARTITIONED_TABLES = frozenset(
         "mia_window_exposures",
         "mia_window_bases",
         # A click asks for one production. These are the tables that click opens.
-        "quality_scores",
-        "production_calculation_state",
-        "production_assignments",
         "ar_window_exposures",
         "ar_window_bases",
     }
@@ -221,7 +219,17 @@ def schema_id(value: pa.Schema) -> str:
 
 _ROW_ADDITIONS = {
     "model_segment_catalog": ("estado_modelo", "estado_dar", "referencia_clasificacion"),
-    "quality_scores": ("configuration_status", "basis_publication_id"),
+    "quality_scores": (
+        "configuration_status",
+        "basis_publication_id",
+        "linea",
+        "id_maquina_fenix",
+        "codigo_modelo_botella",
+        "estado",
+        "motivo",
+        "revision",
+        "vigente",
+    ),
 }
 _DIMENSION_COLUMNS = ("plant_key", "machine_key", "model_key", "defect_key", "date_key")
 
@@ -299,6 +307,17 @@ def check_row(name: str, row: dict) -> dict:
 
 
 def make_table(name: str, rows: list[dict]) -> pa.Table:
+    from .industrial import packed_schema
+
+    packed = packed_schema(name)
+    if rows and "base_kind" in rows[0] and packed is not None:
+        if any(set(row) != set(packed.names) for row in rows):
+            raise IntegrityError(f"{name}: columns differ")
+        table = pa.Table.from_pylist(rows, schema=packed)
+        keys = [row["base_id"] for row in rows]
+        if len(set(keys)) != len(keys):
+            raise IntegrityError(f"{name}: duplicate logical key")
+        return table
     prepared = [check_row(name, row) for row in rows]
     table = pa.Table.from_pylist(prepared, schema=SCHEMAS[name])
     keys = [tuple(row[k] for k in KEYS[name]) for row in prepared]

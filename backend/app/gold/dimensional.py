@@ -279,7 +279,12 @@ def validate_links(tables, *, include_spilled=True):
         "model_key": ("dim_model", "dimension_key"),
         "defect_key": ("dim_defect", "dimension_key"),
     }
+    from .industrial import INDUSTRIAL
+
+    folded = "calculation_bases" in tables and set(tables) <= set(INDUSTRIAL)
     for field, (name, key) in dimensions.items():
+        if folded and name not in tables:
+            continue
         identities = {r[key] for r in tables.get(name, [])}
         for fact in DIMENSIONAL_FACTS:
             if not include_spilled and getattr(tables, "spilled", None) and fact in tables.spilled:

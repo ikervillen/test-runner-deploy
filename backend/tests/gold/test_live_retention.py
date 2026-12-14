@@ -751,9 +751,9 @@ def test_crossing_hour_and_original_presentation(tmp_path):
         manifest={"tables": []},
         archive=True,
     )
-    assert shown.state == "partial"
+    assert shown.state == "pending"
     assert shown.total_penalty is None
-    assert shown.partial_subtotal == 4.0
+    assert shown.partial_subtotal is None
     detail = presented_detail("pub-1", score, scope, {}, {}, None)
     assert detail["score"]["total_penalty"] is None
     assert detail["missing"] == ["configuration", "quality_score_components"]

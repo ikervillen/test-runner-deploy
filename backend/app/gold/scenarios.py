@@ -54,7 +54,7 @@ def _reference_rates(q, members, need_detail, filters, codes, rejections, inspec
         exposure = production_exposures.get(identity)
         if exposure is None or exposure["inspeccionadas"] <= 0:
             continue
-        if need_detail:
+        if need_detail and (rejections or inspections):
             window = Window(
                 identity,
                 exposure["tipo_ventana"],
@@ -97,6 +97,14 @@ def recalculate(q, production, payload, config, bundle, mappings, scopes, branch
         minimum=config["mia"]["historical_scope"]["min_samples"],
     )
     capacity = q.rows("production_capacity", [identity])
+    stored_ar_exposures = q.rows("ar_window_exposures", [identity])
+    stored_ar_amounts = q.rows("ar_window_bases", [identity])
+    stored_zc = [
+        row
+        for row in q.rows("zc_window_bases")
+        if (row["tipo_ventana"], row["inicio"], row["corte"])
+        in {(item["tipo_ventana"], item["inicio"], item["corte"]) for item in exposures}
+    ]
     same_origin = {
         p["id_produccion"]: p
         for p in candidates
@@ -120,6 +128,8 @@ def recalculate(q, production, payload, config, bundle, mappings, scopes, branch
     cutoff = max((r["corte"] for r in exposures), default=None)
     if cutoff is None:
         return [], result_tables, ["NO_OPERATIVE_WINDOW"]
+    if not mappings and bundle.get("model_segments"):
+        mappings = {r["codigo_modelo_botella"]: r for r in bundle["model_segments"]}
     mapping = mappings.get(production["codigo_modelo_botella"], {})
     selection_id = digest(payload.selection.model_dump(mode="json"))
     exposure_index = {(r["tipo_ventana"], r["inicio"], r["corte"]): r for r in exposures}
@@ -138,25 +148,49 @@ def recalculate(q, production, payload, config, bundle, mappings, scopes, branch
         if e is None:
             reasons.append("WINDOW_NOT_PUBLISHED")
             continue
-        if need_detail:
+        if need_detail and (rejections or inspections):
             mia = mia_bases(
                 rejections, inspections, w, selection=selected_filters, defect_codes=codes
             )
         else:
             mia = {"exposure": {**e, **w.key}, "rates": rates_from_amounts(amounts, e, codes)}
         ar_reason = "ASSIGNED_CAPACITY_PENDING"
-        try:
-            ar = ar_bases(events, capacity, w, production=production, conflicts=ar_conflicts)
-        except PendingBasis as exc:
-            ar, ar_reason = None, exc.code
+        window_key = (w.kind, w.start, w.cutoff)
+        stored_exposure = next(
+            (
+                row
+                for row in stored_ar_exposures
+                if (row["tipo_ventana"], row["inicio"], row["corte"]) == window_key
+            ),
+            None,
+        )
+        if stored_exposure is not None and not events:
+            ar = {
+                "exposure": stored_exposure,
+                "amounts": [
+                    row
+                    for row in stored_ar_amounts
+                    if (row["tipo_ventana"], row["inicio"], row["corte"]) == window_key
+                ],
+            }
+        else:
+            try:
+                ar = ar_bases(events, capacity, w, production=production, conflicts=ar_conflicts)
+            except PendingBasis as exc:
+                ar, ar_reason = None, exc.code
         if ar:
             result_tables["ar_window_exposures"].append(ar["exposure"])
             result_tables["ar_window_bases"].extend(ar["amounts"])
+        stored_counters = [
+            row
+            for row in stored_zc
+            if (row["tipo_ventana"], row["inicio"], row["corte"]) == window_key
+        ]
         result = calculate(
             w,
             mia=mia,
             ar=ar,
-            zc=zc_bases(counters, w, zc_ids),
+            zc=stored_counters or zc_bases(counters, w, zc_ids),
             reference=ref,
             config=config,
             config_id=digest([config, bundle]),

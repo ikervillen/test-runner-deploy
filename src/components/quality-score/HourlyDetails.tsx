@@ -235,7 +235,9 @@ export function HourlyDetails({
           {shown.row.normalized_score == null
             ? "—"
             : number.format(shown.row.normalized_score)}
-          {shown.row.state === "partial" && " · Resultado parcial"}
+          {shown.row.state === "pending" && shown.row.reason
+            ? ` · Pendiente: ${shown.row.reason}`
+            : ""}
         </p>
         {groups.map((group) => {
           const raw = data?.[group.key];

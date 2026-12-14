@@ -83,10 +83,8 @@ def main(argv=None):
     follow.add_argument("--publications", type=int, default=4)
     follow.add_argument("--max-bytes", type=int, default=1_000_000_000)
     follow.add_argument("--until-caught-up", action="store_true")
-    native = commands.add_parser("stage-native-sqlite")
-    native.add_argument("--root", type=Path, required=True)
-    native.add_argument("--destination", type=Path, required=True)
-    native.add_argument("--max-bytes", type=int, default=1_000_000_000)
+    industrial = commands.add_parser("migrate-industrial")
+    industrial.add_argument("--root", type=Path, required=True)
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--root", type=Path, required=True)
     maintain.add_argument(
@@ -174,10 +172,10 @@ def main(argv=None):
                 if not args.until_caught_up or result["status"] != "PARTIAL":
                     break
                 print(json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
-        elif args.command == "stage-native-sqlite":
-            from .sqlite_migration import stage
+        elif args.command == "migrate-industrial":
+            from .industrial import migrate
 
-            result = stage(args.root, args.destination, max_bytes=args.max_bytes)
+            result = migrate(args.root)
         elif args.command == "maintain":
             from .maintenance import maintain
 
@@ -202,17 +200,22 @@ def main(argv=None):
                 }
         elif args.command == "validate-gold":
             from .contracts import CONTRACTS, contract_id, validate
+            from .industrial import INDUSTRIAL, industrial_id
             from .publications import Snapshot
 
             if not 1 <= args.max_rows <= 1_000_000:
                 raise IntegrityError("Invalid explicit row budget")
             snap = Snapshot.open(args.root, require_gold_contract=True)
-            tables = {name: snap.rows(name, max_rows=args.max_rows) for name in CONTRACTS}
-            validate(tables, complete=True)
+            identity = (snap.manifest.get("contract") or {}).get("id")
+            names = INDUSTRIAL if identity == industrial_id() else CONTRACTS
+            tables = {
+                name: snap.rows(name, max_rows=args.max_rows, _physical=True) for name in names
+            }
+            validate(tables, complete=identity != industrial_id())
             result = {
                 "status": "VALID",
                 "publication_id": snap.publication_id,
-                "contract_id": contract_id(),
+                "contract_id": identity or contract_id(),
                 "rows": {k: len(v) for k, v in tables.items()},
             }
         elif args.command == "import-segments":

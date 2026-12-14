@@ -257,7 +257,7 @@ def _turn(root, snapshot, floor, lower, upper):
 
 
 def _records(root, snapshot, floor, scores, scopes):
-    scores = {row["id_resultado"]: row for row in scores if row["fin"] > floor}
+    scores = {row["id_resultado"]: row for row in scores if row["corte"] > floor}
     scopes = {
         row["scope_id"]: row
         for row in scopes

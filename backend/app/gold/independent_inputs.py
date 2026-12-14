@@ -794,9 +794,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     # Only the published input can advance the recovery cursor.
                     try:
                         recovery = Evidence.open(
-                            storage.gold / "inputs"
-                            if visible.manifest.get("storage") == "sqlite"
-                            else published / "evidence",
+                            published / "evidence",
                             visible.manifest["input_publication_id"],
                         )
                     except FileNotFoundError:

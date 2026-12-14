@@ -55,7 +55,6 @@ from .publications import (
     Snapshot,
     commit_scope,
     has_publication,
-    native_active,
 )
 from .schemas import KEYS, SCHEMAS, check_row
 from .scoring import (
@@ -248,6 +247,14 @@ SCORE_TABLES = (
     "dar_score_details",
     "zc_score_details",
 )
+
+
+def _readable(snapshot) -> set[str]:
+    from .industrial import readable
+
+    return readable(snapshot.manifest)
+
+
 REUSED_TABLES = (
     *SCORE_TABLES,
     "production_calculation_state",
@@ -370,7 +377,7 @@ def _context_tables(snapshot, reader, bundle, previous, recalculate_closed_ids):
         reader.rows("gobs_dictionary", True),
     )
     pending.extend(issues)
-    if previous and "production_capacity" in {r["name"] for r in previous.manifest["tables"]}:
+    if previous and "production_capacity" in _readable(previous):
         capacities = context.capacity_revisions(capacities, previous.rows("production_capacity"))
     catalog_bundle = {k: v for k, v in bundle.items() if k != "physical_links"}
     mia_source = None
@@ -541,7 +548,7 @@ def _zc_links(decisions, tables):
 def _previous_tables(previous, max_rows_per_source, names):
     if previous is None:
         return {}
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     return {
         name: previous.rows(name, max_rows=max_rows_per_source)
         for name in names
@@ -1012,7 +1019,7 @@ def _history(previous, production_id: str, max_rows: int, *, clock=None, prune=F
         return {}, {}, {}
     import pyarrow.dataset as ds
 
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
 
     def load(name, field, keys):
         with clock.stage(name) if clock else nullcontext():
@@ -1048,7 +1055,7 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_be
     import pyarrow.dataset as ds
 
     old: dict[str, dict[str, list[dict]]] = {identity: {} for identity in windows}
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     remaining = max_rows
     batch_size = 8192
 
@@ -1118,7 +1125,7 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_be
             basis_owners[basis] = identity
             exposures[identity].append(wanted[window_key(row)])
     load("mia_window_bases", "inspected_basis_id", basis_owners)
-    if exposures and previous.manifest.get("storage") != "sqlite":
+    if exposures:
         start = min(w.start for group in exposures.values() for w in group)
         end = max(w.cutoff for group in exposures.values() for w in group)
         load(
@@ -1146,7 +1153,7 @@ def _carry_references(previous, store: FactStore, max_rows: int, *, exclude=()) 
     """Keep reference rows a preserved score still points at."""
     if previous is None:
         return
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     for name in REFERENCE_TABLES:
         if name not in available:
             continue
@@ -1156,7 +1163,7 @@ def _carry_references(previous, store: FactStore, max_rows: int, *, exclude=()) 
 
 
 def _reference_rows(snapshot, name, max_rows):
-    if snapshot is None or name not in {ref["name"] for ref in snapshot.manifest["tables"]}:
+    if snapshot is None or name not in _readable(snapshot):
         return []
     return snapshot.rows(name, max_rows=max_rows)
 
@@ -1196,23 +1203,6 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
 
     if not requests:
         return calculate(lambda _: ([], []))
-    if previous is not None and previous.manifest.get("storage") == "sqlite":
-        from .sqlite_publications import DATABASE, _manifest, _open_database
-
-        with closing(_open_database(previous.root / DATABASE)) as db:
-            db.execute("BEGIN")
-            if _manifest(db)["publication_id"] != previous.publication_id:
-                raise CommitConflict("The native MIA reference pin changed during calculation")
-            native_index = LiveMoments(connection=db)
-            native_index.snapshot = previous
-            result = calculate(native_index.at_cut, native_index.before_cut)
-            telemetry["mia_reference_index"] = {
-                "mode": "native-sqlite",
-                "rows_decoded": native_index.decoded,
-                "parquet_candidates": 0,
-                "moment_nodes_read": native_index.nodes_read,
-            }
-            return result
     if path is not None:
         try:
             with index_lock(path), closing(LiveMoments(path)) as index:
@@ -1307,7 +1297,7 @@ def _previous_coverage(previous, max_rows: int) -> dict:
         return {}
     import pyarrow.dataset as ds
 
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     if "publication_scope_status" not in available:
         return {}
     return coverage.published_until(
@@ -1325,7 +1315,7 @@ def _stored_rates(previous, production_id: str, max_rows: int) -> list[dict] | N
         return None
     import pyarrow.dataset as ds
 
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     if "mia_window_exposures" not in available or "mia_window_bases" not in available:
         return None
     exposures = previous.rows(
@@ -1466,7 +1456,7 @@ def _stored_hours(previous, max_rows: int) -> dict[str, dict[datetime, datetime]
         return {}
     import pyarrow.dataset as ds
 
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     if "quality_scores" not in available:
         return {}
     stored: dict[str, dict[datetime, datetime]] = {}
@@ -1498,7 +1488,7 @@ def _reference_rates(previous, production: dict, max_rows: int) -> list[dict] | 
         return None
     import pyarrow.dataset as ds
 
-    available = {r["name"] for r in previous.manifest["tables"]}
+    available = _readable(previous)
     if "mia_window_exposures" not in available or "mia_window_bases" not in available:
         return None
     exposures = previous.rows(
@@ -2338,9 +2328,6 @@ def _run(
     ):
         raise IntegrityError("Gold and its input store must be independent directories")
     output_root.mkdir(parents=True, exist_ok=True)
-    sqlite = native_active(output_root)
-    if sqlite and recovery is not None:
-        raise IntegrityError("Native Gold cannot replay a pending legacy Delta operation")
     recalculation = {
         "productions": sorted(recalculate_closed_ids or []),
         "reason": recalculation_reason,
@@ -2437,8 +2424,7 @@ def _run(
                         "lane": lane,
                         "mia_reference_mode": mia_reference_mode,
                     }
-                    if not sqlite:
-                        atomic_json(state_path, state)
+                    atomic_json(state_path, state)
             else:
                 state = {
                     "work_id": digest([snap.publication_id, cutoff.isoformat(), lane, utc_now()]),
@@ -2455,8 +2441,7 @@ def _run(
                     "mia_reference_mode": mia_reference_mode,
                 }
                 state_path = output_root / "runs" / f"{state['work_id']}.json"
-                if not sqlite:
-                    atomic_json(state_path, state)
+                atomic_json(state_path, state)
             source = source_freshness(snap.manifest, LIVE_FAMILIES)
             if lane == "all" and state["status"] == "ACKNOWLEDGED":
                 Snapshot.open(
@@ -2516,8 +2501,7 @@ def _run(
                 if recovery is not None:
                     raise IntegrityError("Recovery did not reproduce the prepared publication")
                 state.update(status="IDLE", lane=lane)
-                if not sqlite:
-                    atomic_json(state_path, state)
+                atomic_json(state_path, state)
                 _remember_ar(output_root, statistics)
                 _remember_copied(output_root, statistics)
                 published_id = previous.publication_id if previous is not None else None
@@ -2560,7 +2544,7 @@ def _run(
                     )
                     if recovery is not None and recovery[0] != publication_id:
                         raise IntegrityError("Recovery did not reproduce the prepared operation ID")
-                    if confirmed_input is not None and not sqlite:
+                    if confirmed_input is not None:
                         state.update(
                             operation_id=publication_id,
                             cutoff=cutoff.isoformat(),
@@ -2576,28 +2560,19 @@ def _run(
                                 row["basis_publication_id"] = publication_id
                     for _attempt in range(5):
                         try:
-                            publisher: Publisher | SQLitePublisher
-                            if sqlite:
-                                from .sqlite_publications import SQLitePublisher
+                            publisher = Publisher(
+                                output_root,
+                                environment=environment,
+                                plant=plant,
+                                failpoint=failpoint,
+                                verified_base=previous,
+                            )
+                            from .industrial import fold
 
-                                publisher = SQLitePublisher(
-                                    output_root,
-                                    environment=environment,
-                                    plant=plant,
-                                    failpoint=failpoint,
-                                    verified_base=previous,
-                                )
-                            else:
-                                publisher = Publisher(
-                                    output_root,
-                                    environment=environment,
-                                    plant=plant,
-                                    failpoint=failpoint,
-                                    verified_base=previous,
-                                )
+                            published_tables = fold(tables)
                             result = publisher.publish(
                                 snap,
-                                tables,
+                                published_tables,
                                 config_id=publication_config,
                                 cutoff=cutoff.isoformat(),
                                 replace_ids=replace_ids,
@@ -2629,8 +2604,7 @@ def _run(
                                 raise
                     state.update(status="ACKNOWLEDGED", publication_id=result["publication_id"])
                     state["incremental"] = statistics
-                    if not sqlite:
-                        atomic_json(state_path, state)
+                    atomic_json(state_path, state)
                     _remember_ar(output_root, statistics)
                     _remember_copied(output_root, statistics)
                     if lane == "live" and statistics.get("horizon_complete"):

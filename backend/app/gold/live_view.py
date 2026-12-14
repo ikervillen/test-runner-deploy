@@ -18,7 +18,7 @@ from .common import IntegrityError, canonical, digest, live_epoch, read_json
 from .lanes import canonical_hour
 from .live_hours import AR_COVERAGE_PENDING
 from .metrics import Window
-from .publications import POINTER_SCHEMA, Snapshot, native_active
+from .publications import POINTER_SCHEMA, Snapshot
 from .query import Query
 from .scoring import SCORE_COMPONENTS, has_official_total
 
@@ -107,17 +107,10 @@ def presented_result(
         start=max(left, began or left, floor or left),
         cutoff=cutoff,
         state=(
-            (
-                "partial"
-                if not official
-                or any(
-                    not code.endswith("_NOT_APPLICABLE")
-                    for code in (reason or "").split(";")
-                    if code
-                )
-                else "complete"
-            )
-            if matched
+            "complete"
+            if official
+            else "pending"
+            if matched or reason
             else "unavailable"
             if (scope or {}).get("estado") == "READY" and archive
             else "pending"
@@ -128,7 +121,7 @@ def presented_result(
         detail_revision=revision,
         total_penalty=matched["total_penalty"] if matched and official else None,
         normalized_score=matched["normalized_score"] if matched and official else None,
-        partial_subtotal=matched["total_penalty"] if matched and not official else None,
+        partial_subtotal=None,
         evaluated_weight=matched.get("evaluated_weight") if matched else None,
         classification=matched["estado_interpretacion"] if matched and official else None,
     )
@@ -228,10 +221,6 @@ class LiveReadCache:
 
     def snapshot(self, root, publication):
         try:
-            if native_active(root):
-                return Snapshot.open(
-                    root, require_gold_contract=True, publication_id=publication, scoped=True
-                )
             pointer = read_json(root / "current.json") if publication is None else None
             try:
                 return self._open(root, publication, pointer)
@@ -986,11 +975,18 @@ def result_details(q, result, score, *, reads=None, components=None):
     if tables["mia_score_details"] or any(
         row["top_defect_code"] for row in tables["aql_score_details"]
     ):
+        manifest = getattr(q.snapshot, "manifest", None)
+        catalog = (
+            next(
+                (row for row in manifest["tables"] if row["name"] == "defect_catalog"),
+                None,
+            )
+            if manifest
+            else None
+        )
         known = (
-            reads.labels.get_or_compute(
-                (q.snapshot.root, q.snapshot.ref("defect_catalog")["operation_id"]), labels
-            )[0]
-            if reads
+            reads.labels.get_or_compute((q.snapshot.root, catalog["operation_id"]), labels)[0]
+            if reads and catalog is not None
             else labels()
         )
         for name, namespace, key in (

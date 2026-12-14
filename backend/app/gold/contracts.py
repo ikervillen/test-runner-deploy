@@ -407,8 +407,15 @@ def _validate_spilled(tables, *, complete=False):
                 key = tuple(row.get(k) for k in columns)
                 if None not in key and key not in identities:
                     raise IntegrityError(f"{name}: missing {parent} reference {columns}")
-            if {"inicio", "corte", "fin"}.issubset(row) and not (
-                row["inicio"] < row["corte"] <= row["fin"]
+            if (
+                {"inicio", "corte", "fin"}.issubset(row)
+                and None
+                not in (
+                    row["inicio"],
+                    row["corte"],
+                    row["fin"],
+                )
+                and not (row["inicio"] < row["corte"] <= row["fin"])
             ):
                 raise IntegrityError(f"{name}: invalid window or cutoff")
             if name == "quality_scores":
@@ -417,6 +424,8 @@ def _validate_spilled(tables, *, complete=False):
                     row[k]
                     for k in ("id_produccion", "tipo_ventana", "inicio", "fin", "seleccion_id")
                 )
+                if row.get("vigente") is False:
+                    continue
                 if grain in score_grains:
                     raise IntegrityError("quality_scores: multiple results for the same window")
                 score_grains.add(grain)
@@ -440,11 +449,12 @@ def _validate_spilled(tables, *, complete=False):
                 and row["reference_id"] not in references
             ):
                 raise IntegrityError(f"{name}: unknown reference population")
-            if (name.endswith("_details") or name == "quality_score_components") and (
-                "quality_scores" in tables and row["id_resultado"] not in scores
-            ):
+            if (
+                name.endswith("_details")
+                or name in {"quality_score_components", "score_components"}
+            ) and ("quality_scores" in tables and row["id_resultado"] not in scores):
                 raise IntegrityError(f"{name}: detail without official complete score")
-            if name == "quality_score_components":
+            if name in {"quality_score_components", "score_components"}:
                 components[row["id_resultado"]].append(
                     (row["componente"], row["contribucion"], row["peso"])
                 )
@@ -487,8 +497,15 @@ def validate(tables, *, complete=False):
     score_grains = set()
     for name, rows in tables.items():
         for row in rows:
-            if {"inicio", "corte", "fin"}.issubset(row) and not (
-                row["inicio"] < row["corte"] <= row["fin"]
+            if (
+                {"inicio", "corte", "fin"}.issubset(row)
+                and None
+                not in (
+                    row["inicio"],
+                    row["corte"],
+                    row["fin"],
+                )
+                and not (row["inicio"] < row["corte"] <= row["fin"])
             ):
                 raise IntegrityError(f"{name}: invalid window or cutoff")
             if name == "quality_scores":
@@ -496,9 +513,10 @@ def validate(tables, *, complete=False):
                     row[k]
                     for k in ("id_produccion", "tipo_ventana", "inicio", "fin", "seleccion_id")
                 )
-                if grain in score_grains:
-                    raise IntegrityError("quality_scores: multiple results for the same window")
-                score_grains.add(grain)
+                if row.get("vigente") is not False:
+                    if grain in score_grains:
+                        raise IntegrityError("quality_scores: multiple results for the same window")
+                    score_grains.add(grain)
             if (
                 "id_produccion" in row
                 and row["id_produccion"] is not None
@@ -535,3 +553,8 @@ def validate(tables, *, complete=False):
                 score["formula_version"], total, weight, score["normalized_score"]
             ):
                 raise IntegrityError("Normalized score does not reconcile")
+
+
+from . import industrial as _industrial  # noqa: E402  registers the six persisted tables
+
+del _industrial

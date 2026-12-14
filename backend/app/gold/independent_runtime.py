@@ -22,7 +22,7 @@ from .evidence import Evidence
 from .independent_inputs import cutoff, export
 from .memory import memory_stage, release_idle_memory, worker_memory
 from .pipeline import run
-from .publications import Snapshot, commit_scope, native_active
+from .publications import Snapshot, commit_scope
 from .score_control import configuration_commands
 from .score_policy import ScorePolicy
 
@@ -173,8 +173,6 @@ class Worker:
             return None
         if len(pending) != 1:
             raise IntegrityError("Gold live has multiple pending publications")
-        if native_active(output):
-            raise IntegrityError("Resolve the pending Delta operation before SQLite activation")
         path, operation = pending[0]
         identity = operation["operation_id"]
         if (output / "current.json").exists():

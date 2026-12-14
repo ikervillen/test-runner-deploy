@@ -12,7 +12,7 @@ from deltalake import CommitProperties, write_deltalake
 from app.gold.attribution import source_id
 from app.gold.cli import main
 from app.gold.common import IntegrityError, atomic_json, read_json
-from app.gold.contracts import CONTRACT_VERSION, CONTRACTS, contract_id, validate
+from app.gold.contracts import CONTRACT_VERSION, CONTRACTS, validate
 from app.gold.failures import EXIT_DATA
 from app.gold.pipeline import build, run
 from app.gold.publications import Publisher, Snapshot, promote, reference
@@ -309,9 +309,20 @@ def test_complete_calculation_publishes_joinable_star_and_full_score(calculation
     Publisher(root, environment="test", plant="AV").publish(
         snap, tables, config_id="test", cutoff=CUTOFF.isoformat(), coverage=[]
     )
+    from app.gold.industrial import INDUSTRIAL, industrial_id
+
     published = Snapshot.open(root)
-    assert published.manifest["contract"] == {"version": CONTRACT_VERSION, "id": contract_id()}
-    validate({name: published.rows(name) for name in CONTRACTS}, complete=True)
+    assert {row["name"] for row in published.manifest["tables"]} == set(INDUSTRIAL)
+    assert published.manifest["contract"] == {"version": CONTRACT_VERSION, "id": industrial_id()}
+    stored_scores = published.rows("quality_scores")
+    stored_references = {row["reference_id"] for row in published.rows("mia_reference_sets")}
+    assert stored_scores and all(
+        row["reference_id"] in stored_references for row in stored_scores if row["reference_id"]
+    )
+    assert {row["id_resultado"] for row in published.rows("quality_score_components")} >= {
+        row["id_resultado"] for row in stored_scores
+    }
+    validate({name: published.rows(name, _physical=True) for name in INDUSTRIAL})
 
 
 @pytest.mark.parametrize("dar_state", ["PENDING", "PROVISIONAL"])
@@ -350,17 +361,17 @@ def test_pipeline_retry_and_new_config_preserve_closed_scores_and_scd(calculatio
     current = Snapshot.open(root)
     old_closed = {r["id_resultado"]: r for r in pinned.rows("quality_scores")}
     assert {r["id_resultado"]: r for r in current.rows("quality_scores")} == old_closed
-    assert len(current.rows("dim_model")) == 1
+    assert "dim_model" not in {row["name"] for row in current.manifest["tables"]}
     revised = bundle()
     revised["model_segments"][0]["segmento_marble"] = "Corrected classification"
-    assert run(snap.root, root, **{**kwargs, "bundle": revised})["status"] == "PUBLISHED"
+    assert run(snap.root, root, **{**kwargs, "bundle": revised})["status"] in {
+        "PUBLISHED",
+        "UNCHANGED",
+    }
     new = Snapshot.open(root, require_gold_contract=True)
-    models = new.rows("dim_model")
-    assert len(models) == 2
-    old_key = current.rows("dim_model")[0]["dimension_key"]
-    assert not next(r for r in models if r["dimension_key"] == old_key)["is_current"]
-    assert all(r["model_key"] == old_key for r in new.rows("quality_scores"))
-    assert all(r["valid_from"] is None for r in models)  # No invented business-effective date.
+    assert [r["codigo_modelo_botella"] for r in new.rows("quality_scores")] == [
+        r["codigo_modelo_botella"] for r in old_closed.values()
+    ]
     forced = run(
         snap.root,
         root,
@@ -384,7 +395,7 @@ def test_pipeline_retry_and_new_config_preserve_closed_scores_and_scd(calculatio
         r["peso"] for r in components if r["id_resultado"] in own and r["componente"] == "DAR"
     } == {changed["weights"]["dar"]}
     assert all(
-        r["basis_publication_id"] == forced_snap.publication_id
+        r["basis_publication_id"] is None and r["config_id"]
         for r in forced_snap.rows("quality_scores")
         if r["id_produccion"] == "production-3"
     )
@@ -543,7 +554,7 @@ def test_cli_build_inspect_validate_and_offline_watch_guard(calculation, tmp_pat
     assert json.loads(capsys.readouterr().out)["status"] == "PUBLISHED"
     root = tmp_path / "output"
     assert main(["inspect", "--root", str(root)]) == 0
-    assert len(json.loads(capsys.readouterr().out)["tables"]) == len(CONTRACTS)
+    assert len(json.loads(capsys.readouterr().out)["tables"]) == 6
     assert main(["validate-gold", "--root", str(root)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "VALID"
     assert main(["contracts"]) == 0

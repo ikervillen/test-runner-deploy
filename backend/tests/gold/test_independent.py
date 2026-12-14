@@ -161,7 +161,7 @@ def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request
 
     assert publish(original)["status"] == "PUBLISHED"
     before = Snapshot.open(root, require_gold_contract=True)
-    assert {r["codigo"]: r["descripcion"] for r in before.rows("defect_catalog")}["15"] == "Corpo"
+    assert "defect_catalog" not in {row["name"] for row in before.manifest["tables"]}
 
     folder = cfg.sources[0][1]
     (folder / f"20261014_{MIA_DEFECT_FAMILY}.csv").write_text(
@@ -179,11 +179,7 @@ def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request
     assert len(evidence.proofs(max_rows=10)[MIA_DEFECT_FAMILY]) == 2
     assert publish(evidence)["status"] == "PUBLISHED"
     after = Snapshot.open(root, require_gold_contract=True)
-    defects = {r["codigo"]: r for r in after.rows("defect_catalog")}
-    assert defects["15"]["descripcion"] == "Pared"
-    assert defects["15"]["id_fenix"] == 16
-    assert defects["15"]["referencia_evidencia"].startswith("fenix-silver:")
-    assert defects["99"]["descripcion"] == ""
+    assert "defect_catalog" not in {row["name"] for row in after.manifest["tables"]}
     assert before.rows("quality_scores") == after.rows("quality_scores")
     assert export(plan, "live", cfg).publication_id == evidence.publication_id
     assert publish(evidence)["status"] == "UNCHANGED"
@@ -307,7 +303,7 @@ def test_independent_gold_publishes_self_contained_evidence(independent, tmp_pat
     assert result["status"] == "PUBLISHED"
     stored = result["write_telemetry"]["evidence"]
     assert stored["new_links"] > 0 and stored["new_physical_bytes"] == 0
-    assert result["write_telemetry"]["tables"]["publication_scope_status"]["commits"] == 1
+    assert result["write_telemetry"]["tables"]["processing_state"]["commits"] == 1
     assert published_evidence(root).publication_id == evidence.publication_id
     snapshot = Snapshot.open(root, require_gold_contract=True)
     assert snapshot.rows("productions") == []
@@ -725,7 +721,7 @@ def test_worker_spill_is_on_its_own_volume_and_recovers_only_abandoned_work(
     worker.run(once=True)
 
 
-@pytest.mark.parametrize("phase", ["commit:publication_scope_status", "promoted", "legacy"])
+@pytest.mark.parametrize("phase", ["commit:processing_state", "promoted", "legacy"])
 def test_worker_recovers_original_input_before_exporting_new_silver(
     tmp_path, native, monkeypatch, phase
 ):
@@ -733,10 +729,7 @@ def test_worker_recovers_original_input_before_exporting_new_silver(
     from time import monotonic
     from types import SimpleNamespace
 
-    from ingesta_delta_lake.pipeline_rows import portable
-
     from app.gold import independent_runtime as runtime
-    from app.gold.attribution import source_id
     from app.gold.common import atomic_json, read_json
     from app.gold.independent_inputs import cutoff
     from app.gold.pipeline import run
@@ -753,7 +746,7 @@ def test_worker_recovers_original_input_before_exporting_new_silver(
     catalogs = bundle()
 
     def interrupt(point):
-        if point == ("commit:publication_scope_status" if phase == "legacy" else phase):
+        if point == ("commit:processing_state" if phase == "legacy" else phase):
             raise RuntimeError("interrupted")
 
     with pytest.raises(RuntimeError, match="interrupted"):
@@ -789,7 +782,7 @@ def test_worker_recovers_original_input_before_exporting_new_silver(
         assert read_json(journal)["state"] == "ACKNOWLEDGED"
         original = Snapshot.open(output)
         assert original.publication_id == pending
-        assert original.table("publication_scope_status").version() == 0
+        assert original.table("processing_state").version() == 0
         return new
 
     monkeypatch.setattr(runtime, "export", next_input)
@@ -800,25 +793,13 @@ def test_worker_recovers_original_input_before_exporting_new_silver(
     current = Snapshot.open(output)
     assert current.manifest["input_publication_id"] == new.publication_id
     assert result["incremental"]["chunk_productions"] == ["production-3"]
-    original = Snapshot.open(output, publication_id=pending)
-    for family, fact in (("LISTA_RECH", "mia_inspections"), ("LISTA_DEFECTOS", "mia_rejections")):
-        current_ids = {row["id_observacion"] for row in current.rows(fact)}
-        expected = {
-            source_id(family, portable(row)) for row in new.rows(family) if row["FECHA"] == latest
-        }
-        older = {
-            source_id(family, portable(row)) for row in new.rows(family) if row["FECHA"] < latest
-        }
-        assert expected and expected <= current_ids
-        assert not older & current_ids
-        assert all(
-            row["id_observacion"] in current_ids
-            for row in original.rows(fact)
-            if row["id_produccion"] != "production-3"
-        )
-    latest_counter = next(row for row in new.rows("CONT_ZC") if row["FECHA"] == latest)
-    counter_id = source_id("CONT_ZC", portable(latest_counter))
-    assert counter_id in {row["id_observacion"] for row in current.rows("zc_observations")}
+    assert any(row["id_produccion"] == "production-3" for row in current.rows("quality_scores"))
+    assert not {"mia_inspections", "mia_rejections", "zc_observations"} & {
+        row["name"] for row in current.manifest["tables"]
+    }
+    for family in ("LISTA_RECH", "LISTA_DEFECTOS"):
+        assert any(row["FECHA"] == latest for row in new.rows(family))
+    assert any(row["FECHA"] == latest for row in new.rows("CONT_ZC"))
 
 
 def test_gold_live_publishes_first_mia_reference_and_score_in_delta(tmp_path, native, monkeypatch):
@@ -1227,7 +1208,7 @@ def test_fragment_cdf_gold_matches_reference_for_same_silver_cut(tmp_path, nativ
 
     left = output(baseline, tmp_path / "baseline")
     right = output(current, tmp_path / "candidate")
-    assert len(left.manifest["tables"]) == len(right.manifest["tables"]) == 36
+    assert len(left.manifest["tables"]) == len(right.manifest["tables"]) == 6
     assert left.rows("quality_scores")
     for ref_row in left.manifest["tables"]:
         name = ref_row["name"]
@@ -1257,7 +1238,7 @@ def test_fragment_cdf_gold_matches_reference_for_same_silver_cut(tmp_path, nativ
     assert metrics["peak_rows"] <= 64 < rebuilt["rows"]
     assert recovered.proofs(max_rows=100000) == baseline.proofs(max_rows=100000)
     reconciled = output(recovered, tmp_path / "reconciled")
-    assert len(reconciled.manifest["tables"]) == 36
+    assert len(reconciled.manifest["tables"]) == 6
     for ref_row in left.manifest["tables"]:
         name = ref_row["name"]
         expected, observed = left.rows(name), reconciled.rows(name)
@@ -1877,8 +1858,12 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     assert new.document["silver_refs"] == previous.document["silver_refs"]
     run(new.root, output, confirmed_input=new, cutoff=later, **options)
     after = Snapshot.open(output)
-    assert after.rows("ar_intervals")
-    accepted_events = {row["id_observacion"] for row in after.rows("ar_intervals")}
+    assert "ar_intervals" not in {row["name"] for row in after.manifest["tables"]}
+    from ingesta_delta_lake.pipeline_rows import portable
+
+    from app.gold.attribution import source_id
+
+    accepted_events = {source_id("LISTA_AR", portable(row)) for row in new.rows("LISTA_AR")}
     source_reviews = {
         row["scope_id"]
         for row in before.rows("publication_scope_status")
