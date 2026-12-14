@@ -73,7 +73,25 @@ def _same_scope(row, accepted) -> bool:
     return all(instant(row.get(key)) == instant(accepted.get(key)) for key in _SCOPE_FIELDS)
 
 
+def native_active(root: Path) -> bool:
+    return (root / "native-sqlite.json").is_file()
+
+
+def has_publication(root: Path) -> bool:
+    if not native_active(root):
+        return (root / "current.json").is_file()
+    try:
+        envelope(root)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def envelope(root: Path, publication_id: str | None = None) -> tuple[dict, dict]:
+    if native_active(root):
+        from .sqlite_publications import sqlite_envelope
+
+        return sqlite_envelope(root, publication_id)
     pointer = read_json(root / "current.json")
     if pointer.get("schema_id") != POINTER_SCHEMA:
         raise IntegrityError("Unsupported publication pointer")
@@ -98,6 +116,15 @@ def _delta_open(path, *, table, **kwargs):
         return DeltaTable(path, **kwargs)
 
 
+def table_revisions(snapshot, *names):
+    refs = (snapshot.ref(name) for name in names)
+    if snapshot.manifest.get("storage") == "sqlite":
+        return tuple((ref["name"], ref["operation_id"]) for ref in refs)
+    return tuple(
+        (ref["table_id"], ref["delta_version"], ref["operation_id"]) for ref in refs
+    )
+
+
 @dataclass(frozen=True)
 class Snapshot:
     root: Path
@@ -119,7 +146,13 @@ class Snapshot:
     ) -> Snapshot:
         root = root.resolve(strict=True)
         _, manifest = envelope(root, publication_id)
-        snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
+        snapshot: Snapshot
+        if manifest.get("storage") == "sqlite":
+            from .sqlite_publications import SQLiteSnapshot
+
+            snapshot = SQLiteSnapshot(root, manifest, _scoped=True)
+        else:
+            snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
 
@@ -133,7 +166,7 @@ class Snapshot:
         for dependency in manifest.get("dependencies", []):
             if any(versions.get(k) != v for k, v in dependency["input_versions"].items()):
                 raise IntegrityError("Derived dependencies belong to incompatible source versions")
-        if not scoped:
+        if not snapshot._scoped:
             for ref in manifest["tables"]:
                 snapshot.table(ref["name"])
         return snapshot

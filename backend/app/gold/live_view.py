@@ -18,7 +18,7 @@ from .common import IntegrityError, canonical, digest, live_epoch, read_json
 from .lanes import canonical_hour
 from .live_hours import AR_COVERAGE_PENDING
 from .metrics import Window
-from .publications import POINTER_SCHEMA, Snapshot
+from .publications import POINTER_SCHEMA, Snapshot, native_active
 from .query import Query
 from .scoring import SCORE_COMPONENTS, has_official_total
 
@@ -228,6 +228,10 @@ class LiveReadCache:
 
     def snapshot(self, root, publication):
         try:
+            if native_active(root):
+                return Snapshot.open(
+                    root, require_gold_contract=True, publication_id=publication, scoped=True
+                )
             pointer = read_json(root / "current.json") if publication is None else None
             try:
                 return self._open(root, publication, pointer)

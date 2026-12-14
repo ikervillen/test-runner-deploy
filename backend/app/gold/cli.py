@@ -83,6 +83,10 @@ def main(argv=None):
     follow.add_argument("--publications", type=int, default=4)
     follow.add_argument("--max-bytes", type=int, default=1_000_000_000)
     follow.add_argument("--until-caught-up", action="store_true")
+    native = commands.add_parser("stage-native-sqlite")
+    native.add_argument("--root", type=Path, required=True)
+    native.add_argument("--destination", type=Path, required=True)
+    native.add_argument("--max-bytes", type=int, default=1_000_000_000)
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--root", type=Path, required=True)
     maintain.add_argument(
@@ -170,6 +174,10 @@ def main(argv=None):
                 if not args.until_caught_up or result["status"] != "PARTIAL":
                     break
                 print(json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
+        elif args.command == "stage-native-sqlite":
+            from .sqlite_migration import stage
+
+            result = stage(args.root, args.destination, max_bytes=args.max_bytes)
         elif args.command == "maintain":
             from .maintenance import maintain
 

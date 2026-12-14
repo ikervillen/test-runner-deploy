@@ -157,7 +157,10 @@ class Settings(BaseSettings):
 
     def required_paths(self) -> dict[str, Path]:
         if self.data_backend == "gold":
-            return {"publicacion Gold": self.resolved_gold_root / "current.json"}
+            from app.gold.publications import native_active
+
+            name = "gold.sqlite" if native_active(self.resolved_gold_root) else "current.json"
+            return {"publicacion Gold": self.resolved_gold_root / name}
         return {
             "directorio Parquet MIA": self.data_root,
             "manifest de producciones": self.manifest_path,
@@ -176,6 +179,13 @@ class Settings(BaseSettings):
         return (self.gold_root or self.data_root).expanduser().resolve()
 
     def data_version_token(self) -> tuple[tuple[str, int], ...]:
+        if self.data_backend == "gold":
+            from app.gold.publications import envelope, native_active
+
+            root = self.resolved_gold_root
+            if native_active(root):
+                pointer, _ = envelope(root)
+                return ((str(root / "gold.sqlite"), pointer["generation"]),)
         paths = list(self.required_paths().values())
         aggregate_root = self.resolved_quality_aggregate_root
         if aggregate_root is not None:

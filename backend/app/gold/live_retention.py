@@ -884,6 +884,10 @@ def _canon(value):
 
 def reader_ready(root: Path) -> bool:
     """Read-only check. The backend must not lock or create files on the Gold volume."""
+    from .publications import native_active
+
+    if native_active(root):
+        return False
     archive = root / "live-archive"
     marker = archive / "reader.json"
     proof_path = archive / "accreditation.json"

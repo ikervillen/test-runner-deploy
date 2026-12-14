@@ -3,7 +3,7 @@
 from bisect import bisect_right
 from collections import defaultdict
 
-from .common import digest
+from .common import IntegrityError, digest
 from .metrics import mia_bases
 
 
@@ -87,14 +87,26 @@ class Prepared:
         if window.production_id in self.unchanged and old is not None:
             self.stats["mia_windows_reused"] += 1
             amounts = self.old_amounts.get(old["inspected_basis_id"], [])
+            inspections = [
+                dict(r)
+                for r in self.old_bases[window.production_id]
+                if window.includes_sample(r) and r["seleccion_id"] == window.selection_id
+            ]
+            if not inspections and old["muestras"]:
+                accepted = self.inspections.get(window.production_id, PeriodIndex([])).select(
+                    window
+                )
+                reconstructed = mia_bases([], accepted, window)
+                if (
+                    reconstructed["exposure"]["inspeccionadas"] != old["inspeccionadas"]
+                    or reconstructed["exposure"]["muestras"] != old["muestras"]
+                ):
+                    raise IntegrityError("Cannot reproduce the accredited inspection exposure")
+                inspections = reconstructed["inspection_bases"]
             return {
                 "exposure": dict(old),
                 "amounts": [dict(r) for r in amounts],
-                "inspection_bases": [
-                    dict(r)
-                    for r in self.old_bases[window.production_id]
-                    if window.includes_sample(r) and r["seleccion_id"] == window.selection_id
-                ],
+                "inspection_bases": inspections,
                 "rates": [
                     dict(
                         espacio_defecto=r["espacio_defecto"],

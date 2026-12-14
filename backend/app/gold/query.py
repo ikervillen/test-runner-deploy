@@ -56,6 +56,7 @@ class Query:
                     max_rows=self.max_rows,
                     file_pruning_predicate=pruning,
                     on_scan=self.record_scan,
+                    on_files=self.files.update,
                 )
             except IntegrityError as exc:
                 raise ApplicationError(
@@ -63,9 +64,12 @@ class Query:
                     "La selección excede el presupuesto o sus datos no son legibles.",
                     status_code=413 if "budget" in str(exc) else 503,
                 ) from exc
-            self.files.update(
-                self.snapshot.table(name).to_pyarrow_dataset(file_pruning_predicate=pruning).files
-            )
+            if self.snapshot.manifest.get("storage") != "sqlite":
+                self.files.update(
+                    self.snapshot.table(name)
+                    .to_pyarrow_dataset(file_pruning_predicate=pruning)
+                    .files
+                )
             self.cache[key] = rows
         return self.cache[key]
 

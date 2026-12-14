@@ -12,12 +12,12 @@ from pathlib import Path
 
 from .coverage import SCOPE_PREFIX, production_scope, published_until
 from .pipeline import LIVE_FAMILIES
-from .publications import Snapshot, envelope
+from .publications import Snapshot, envelope, has_publication
 
 
 def report(input_root: Path, output_root: Path, ceiling: datetime) -> dict:
     silver = Snapshot.open(input_root)
-    if not (output_root / "current.json").exists():
+    if not has_publication(output_root):
         return _result("READY", ceiling, silver.publication_id, None, [])
     gold = Snapshot.open(output_root, require_gold_contract=True)
     published = envelope(output_root)[1]["input_publication_id"]

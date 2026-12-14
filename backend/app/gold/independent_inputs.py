@@ -18,6 +18,7 @@ from .fragment_index import FragmentIndex
 from .lanes import hour_holding
 from .metrics import Window
 from .producer import FAMILIES, _apply_horizon, _apply_live, auxiliary
+from .publications import has_publication
 from .series_handover import RELATION, apply_series_handover, recent_relations
 from .silver_coverage import (
     COVERAGE_RULE,
@@ -336,7 +337,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     or live_epoch() is None
                     or _source_horizon(previous.manifest["coverage"]) is None
                     or "priority_recovery" in previous.document
-                    or not (storage.gold / "published" / "current.json").exists()
+                    or not has_publication(storage.gold / "published")
                 )
             )
         ):
@@ -770,7 +771,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 doc["ar_categories"] = ar_categories
                 doc["ar_blocked_origins"] = ar_blocked
                 doc["ar_pin"] = ar_pin(doc, silver_refs)
-            if (published / "current.json").exists():
+            if has_publication(published):
                 from .live_hours import (
                     ar_revisions,
                     priority_band,
@@ -791,7 +792,10 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     # Only the published input can advance the recovery cursor.
                     try:
                         recovery = Evidence.open(
-                            published / "evidence", visible.manifest["input_publication_id"]
+                            storage.gold / "inputs"
+                            if visible.manifest.get("storage") == "sqlite"
+                            else published / "evidence",
+                            visible.manifest["input_publication_id"],
                         )
                     except FileNotFoundError:
                         recovery = None
@@ -1394,7 +1398,7 @@ def release_stale_inputs(storage) -> tuple[int, int, int]:
     root = storage.gold
     published = root / "published"
     keep: set[str] = set()
-    if (published / "current.json").exists():
+    if has_publication(published):
         try:
             _, manifest = envelope(published)
         except (OSError, ValueError, IntegrityError):

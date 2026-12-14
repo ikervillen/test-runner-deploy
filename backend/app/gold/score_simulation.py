@@ -29,6 +29,7 @@ from .live_view import (
     valid_id,
 )
 from .metrics import Window
+from .publications import table_revisions
 from .scenarios import rates_from_amounts
 from .score_policy import EDITABLE, Changes, amend, configuration, conflict
 from .scoring import APPLICABLE_FORMULA_PREFIX, SCORE_COMPONENTS, calculate
@@ -144,11 +145,7 @@ def _slice_identity(hours):
 
 
 def _versions(query, *names):
-    return tuple(
-        (ref["table_id"], ref["delta_version"], ref["operation_id"])
-        for name in names
-        for ref in (query.snapshot.ref(name),)
-    )
+    return table_revisions(query.snapshot, *names)
 
 
 def simulate_range(

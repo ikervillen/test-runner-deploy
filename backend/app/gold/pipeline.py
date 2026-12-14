@@ -49,7 +49,14 @@ from .incremental import Prepared, window_key
 from .memory import memory_stage
 from .metrics import Window, ar_bases, live_windows, mia_bases, production_windows, zc_bases
 from .mia_moments import LiveMoments, index_lock, index_path
-from .publications import CommitConflict, Publisher, Snapshot, commit_scope
+from .publications import (
+    CommitConflict,
+    Publisher,
+    Snapshot,
+    commit_scope,
+    has_publication,
+    native_active,
+)
 from .schemas import KEYS, SCHEMAS, check_row
 from .scoring import (
     ScoreResult,
@@ -1111,7 +1118,7 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_be
             basis_owners[basis] = identity
             exposures[identity].append(wanted[window_key(row)])
     load("mia_window_bases", "inspected_basis_id", basis_owners)
-    if exposures:
+    if exposures and previous.manifest.get("storage") != "sqlite":
         start = min(w.start for group in exposures.values() for w in group)
         end = max(w.cutoff for group in exposures.values() for w in group)
         load(
@@ -1189,6 +1196,23 @@ def _live_mia_references(previous, requests, segments, catalog, budget, path, te
 
     if not requests:
         return calculate(lambda _: ([], []))
+    if previous is not None and previous.manifest.get("storage") == "sqlite":
+        from .sqlite_publications import DATABASE, _manifest, _open_database
+
+        with closing(_open_database(previous.root / DATABASE)) as db:
+            db.execute("BEGIN")
+            if _manifest(db)["publication_id"] != previous.publication_id:
+                raise CommitConflict("The native MIA reference pin changed during calculation")
+            native_index = LiveMoments(connection=db)
+            native_index.snapshot = previous
+            result = calculate(native_index.at_cut, native_index.before_cut)
+            telemetry["mia_reference_index"] = {
+                "mode": "native-sqlite",
+                "rows_decoded": native_index.decoded,
+                "parquet_candidates": 0,
+                "moment_nodes_read": native_index.nodes_read,
+            }
+            return result
     if path is not None:
         try:
             with index_lock(path), closing(LiveMoments(path)) as index:
@@ -2268,7 +2292,7 @@ def _live_caught_up(
         or receipt.get("horizon") != "COMPLETE"
         or receipt.get("mia_reference_mode") != mia_reference_mode
         or receipt.get("effective_config_id") != effective_config_id
-        or not (output_root / "current.json").exists()
+        or not has_publication(output_root)
     ):
         return None
     snap = confirmed_input or Snapshot.open(input_root)
@@ -2314,6 +2338,9 @@ def _run(
     ):
         raise IntegrityError("Gold and its input store must be independent directories")
     output_root.mkdir(parents=True, exist_ok=True)
+    sqlite = native_active(output_root)
+    if sqlite and recovery is not None:
+        raise IntegrityError("Native Gold cannot replay a pending legacy Delta operation")
     recalculation = {
         "productions": sorted(recalculate_closed_ids or []),
         "reason": recalculation_reason,
@@ -2410,7 +2437,8 @@ def _run(
                         "lane": lane,
                         "mia_reference_mode": mia_reference_mode,
                     }
-                    atomic_json(state_path, state)
+                    if not sqlite:
+                        atomic_json(state_path, state)
             else:
                 state = {
                     "work_id": digest([snap.publication_id, cutoff.isoformat(), lane, utc_now()]),
@@ -2427,7 +2455,8 @@ def _run(
                     "mia_reference_mode": mia_reference_mode,
                 }
                 state_path = output_root / "runs" / f"{state['work_id']}.json"
-                atomic_json(state_path, state)
+                if not sqlite:
+                    atomic_json(state_path, state)
             source = source_freshness(snap.manifest, LIVE_FAMILIES)
             if lane == "all" and state["status"] == "ACKNOWLEDGED":
                 Snapshot.open(
@@ -2444,7 +2473,7 @@ def _run(
             with memory_stage("open_previous_publication"):
                 previous = (
                     Snapshot.open(output_root, table_cache_size=2 if lane == "live" else None)
-                    if (output_root / "current.json").exists()
+                    if has_publication(output_root)
                     else None
                 )
             previous_id = previous.publication_id if previous else None
@@ -2487,7 +2516,8 @@ def _run(
                 if recovery is not None:
                     raise IntegrityError("Recovery did not reproduce the prepared publication")
                 state.update(status="IDLE", lane=lane)
-                atomic_json(state_path, state)
+                if not sqlite:
+                    atomic_json(state_path, state)
                 _remember_ar(output_root, statistics)
                 _remember_copied(output_root, statistics)
                 published_id = previous.publication_id if previous is not None else None
@@ -2530,7 +2560,7 @@ def _run(
                     )
                     if recovery is not None and recovery[0] != publication_id:
                         raise IntegrityError("Recovery did not reproduce the prepared operation ID")
-                    if confirmed_input is not None:
+                    if confirmed_input is not None and not sqlite:
                         state.update(
                             operation_id=publication_id,
                             cutoff=cutoff.isoformat(),
@@ -2546,13 +2576,26 @@ def _run(
                                 row["basis_publication_id"] = publication_id
                     for _attempt in range(5):
                         try:
-                            result = Publisher(
-                                output_root,
-                                environment=environment,
-                                plant=plant,
-                                failpoint=failpoint,
-                                verified_base=previous,
-                            ).publish(
+                            publisher: Publisher | SQLitePublisher
+                            if sqlite:
+                                from .sqlite_publications import SQLitePublisher
+
+                                publisher = SQLitePublisher(
+                                    output_root,
+                                    environment=environment,
+                                    plant=plant,
+                                    failpoint=failpoint,
+                                    verified_base=previous,
+                                )
+                            else:
+                                publisher = Publisher(
+                                    output_root,
+                                    environment=environment,
+                                    plant=plant,
+                                    failpoint=failpoint,
+                                    verified_base=previous,
+                                )
+                            result = publisher.publish(
                                 snap,
                                 tables,
                                 config_id=publication_config,
@@ -2586,7 +2629,8 @@ def _run(
                                 raise
                     state.update(status="ACKNOWLEDGED", publication_id=result["publication_id"])
                     state["incremental"] = statistics
-                    atomic_json(state_path, state)
+                    if not sqlite:
+                        atomic_json(state_path, state)
                     _remember_ar(output_root, statistics)
                     _remember_copied(output_root, statistics)
                     if lane == "live" and statistics.get("horizon_complete"):

@@ -8,6 +8,7 @@ from app.infrastructure.query_work import query_checkpoint
 
 from .common import live_epoch
 from .live_view import _rows, query_live
+from .publications import table_revisions
 from .score_policy import conflict
 from .score_simulation import closed_hour
 
@@ -28,11 +29,7 @@ def production_catalog(
         closed_hour(settings, datetime.now(UTC)),
         closed_hour(settings, datetime.fromisoformat(q.snapshot.manifest["created_at"])),
     )
-    refs = tuple(
-        (ref["table_id"], ref["delta_version"], ref["operation_id"])
-        for name in ("productions", "model_segment_catalog")
-        for ref in (q.snapshot.ref(name),)
-    )
+    refs = table_revisions(q.snapshot, "productions", "model_segment_catalog")
     productions = cache.get_or_compute((refs, floor, until), lambda: _dimensions(q, floor, until))[
         0
     ]

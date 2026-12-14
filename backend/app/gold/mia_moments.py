@@ -64,15 +64,27 @@ def index_lock(path: Path):
     return portalocker.Lock(path.with_suffix(".lock"), timeout=0)
 
 
+MOMENTS_TABLE = """
+    CREATE TABLE IF NOT EXISTS moments (
+        node INTEGER NOT NULL, model TEXT NOT NULL, space TEXT NOT NULL, code TEXT NOT NULL,
+        n INTEGER NOT NULL, total TEXT NOT NULL, squares TEXT NOT NULL,
+        PRIMARY KEY (node, model, space, code)
+    ) WITHOUT ROWID
+"""
+
+
 class LiveMoments:
     """Resumable read index, never authoritative for samples or publication."""
 
-    def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
-        self.db.execute("PRAGMA cache_size=-4096")
-        self.db.executescript(
-            """
+    def __init__(self, path: Path | None = None, *, connection: sqlite3.Connection | None = None):
+        if connection is None:
+            if path is None:
+                raise IntegrityError("A MIA index needs its database")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.db = sqlite3.connect(path)
+            self.db.execute("PRAGMA cache_size=-4096")
+            self.db.executescript(
+                """
             CREATE TABLE IF NOT EXISTS checkpoint (name TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS edges (
                 name TEXT NOT NULL, hour INTEGER NOT NULL, path TEXT NOT NULL,
@@ -80,18 +92,22 @@ class LiveMoments:
                 PRIMARY KEY (name,hour,path,row_group)
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS edges_by_file ON edges(name,path);
-            CREATE TABLE IF NOT EXISTS moments (
-                node INTEGER NOT NULL, model TEXT NOT NULL, space TEXT NOT NULL, code TEXT NOT NULL,
-                n INTEGER NOT NULL, total TEXT NOT NULL, squares TEXT NOT NULL,
-                PRIMARY KEY (node, model, space, code)
-            ) WITHOUT ROWID;
-            """
-        )
+                """
+                + MOMENTS_TABLE
+            )
+        else:
+            self.db = connection
         self.snapshot: Snapshot | None = None
         self.cut_reads: dict[tuple[str, datetime, datetime | None], list[dict]] = {}
         self.decoded = 0
         self.files = 0
         self.nodes_read = 0
+
+    def apply_native(self, inserted, removed=()):
+        changed = defaultdict(Moments)
+        self._sum_rows(removed, -1, changed)
+        self._sum_rows(inserted, 1, changed)
+        self._apply_updates(changed)
 
     def close(self):
         self.db.close()
@@ -343,7 +359,7 @@ class LiveMoments:
             ).fetchone()
             combined = delta + _moments(current)
             if combined.n < 0 or (not combined.n and (combined.total or combined.squares)):
-                raise IntegrityError("Inconsistent MIA sample changes in confirmed Delta log")
+                raise IntegrityError("Inconsistent MIA sample changes in confirmed Gold")
             if combined.n:
                 self.db.execute(
                     "INSERT OR REPLACE INTO moments VALUES (?,?,?,?,?,?,?)",
@@ -401,8 +417,20 @@ class LiveMoments:
                 return []
             lower = _prefix(start)
             upper = _prefix(end) if end else lower[:-1] + ";"
-            directory = within(self.snapshot.root, self.snapshot.ref(name)["uri"])
             columns = VALUE_COLUMNS if name == VALUES else SET_COLUMNS
+            if self.snapshot.manifest.get("storage") == "sqlite":
+                rows = [
+                    dict(row)
+                    for row in self.db.execute(
+                        f"SELECT {','.join(columns)} FROM {name} WHERE dead IS NULL "
+                        "AND reference_id>=? AND reference_id<? ORDER BY reference_id",
+                        (lower, upper),
+                    )
+                ]
+                self.decoded += len(rows)
+                self.cut_reads[key] = rows
+                return rows
+            directory = within(self.snapshot.root, self.snapshot.ref(name)["uri"])
             stored = self.db.execute(
                 "SELECT path,row_group FROM edges WHERE (name,hour)=(?,?) ORDER BY path,row_group",
                 (name, _hour(start)),
