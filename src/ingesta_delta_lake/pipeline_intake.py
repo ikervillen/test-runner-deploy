@@ -329,7 +329,7 @@ class Intake:
                 continue
             snapshot = json.loads(descriptor)
             accepted = identity in applied or (
-                state == "HANDLED" and receipt and self.accepted_result(json.loads(receipt))
+                state == "HANDLED" and receipt and accepted_input(json.loads(receipt), identity)
             )
             previous = latest.get((origin, slot))
             if previous is None or sequence > previous[0]:
@@ -356,6 +356,8 @@ class Intake:
         eligible = [identity for identity in ids if accepted_input(result, identity)]
         if not eligible:
             return
+        if result.get("status") == "PARTIAL":
+            summary["confirmed_input_ids"] = eligible
         receipt = digest([eligible, summary])
         with self.db:
             self.db.execute(
@@ -390,17 +392,26 @@ class Intake:
             )
 
     def release_ar_lots(self, reference_token, limit):
-        """Give each waiting capture one bounded retry per confirmed dictionary state."""
-        setting = "live_ar_dictionary_retry"
+        return self.release_review_lots("LISTA_AR", reference_token, limit)
+
+    def release_review_lots(self, family, reference_token, limit, *, floor=None):
+        """Give each waiting capture one bounded retry per effective review state."""
+        ar = family == "LISTA_AR"
+        setting = "live_ar_dictionary_retry" if ar else f"live_delivery_review_retry:{family}"
         prior = json.loads(self.setting(setting) or "{}")
         if prior.get("token") == reference_token and prior.get("done"):
             return 0
         cursor = prior.get("cursor", 0) if prior.get("token") == reference_token else 0
-        rows = self.db.execute(
-            "SELECT rowid FROM inputs WHERE state='LOT_WAIT' AND family='LISTA_AR' "
-            "AND rowid>? ORDER BY rowid LIMIT ?",
-            (cursor, limit),
-        ).fetchall()
+        states = ("LOT_WAIT",) if ar else ("LOT_WAIT", "WAITING_REVIEW")
+        query = (
+            "SELECT rowid FROM inputs WHERE family=? AND rowid>? "
+            "AND state IN (SELECT value FROM json_each(?))"
+        )
+        args = [family, cursor, canonical(states)]
+        if floor is not None:
+            query += " AND producer_time>=?"
+            args.append(floor.isoformat())
+        rows = self.db.execute(query + " ORDER BY rowid LIMIT ?", (*args, limit)).fetchall()
         with self.db:
             self.db.executemany("UPDATE inputs SET state='CAPTURED' WHERE rowid=?", rows)
             self.db.execute(

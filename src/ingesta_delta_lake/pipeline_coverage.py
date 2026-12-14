@@ -3,17 +3,54 @@
 import hashlib
 import json
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .common import LIVE_SLOT_FAMILIES, blank_input, canonical, digest, slot_stamp
 from .pipeline_lot_index import LotIndex, checked_json
 from .pipeline_lots import accepted_input
 from .pipeline_publications import immutable_json
+from .sources import capture_identity
 
 FAMILIES = frozenset(LIVE_SLOT_FAMILIES)
 SCAN_KEY = "silver_coverage_sequence_v1"
 EMPTY_HASH = hashlib.sha256(b"").hexdigest()
+
+
+def confirmed_captures(family, snapshots, cases):
+    """Keep local reviews from vetoing an unrelated, fully processed delivery."""
+    blocked, unknown, timed = set(), set(), defaultdict(set)
+    for case in cases:
+        refs = case.get("evidence") or ()
+        refs = (refs,) if isinstance(refs, dict) else refs
+        origins = {ref["origin"] for ref in refs if ref.get("origin")}
+        blocked.update((ref.get("origin"), ref.get("sha256")) for ref in refs)
+        key = case.get("group") or case.get("key")
+        if key and len(key) > (2 if family == "CONT_ZC" else 1):
+            origin, stamp = key[0], key[2 if family == "CONT_ZC" else 1]
+            stamp = stamp.isoformat(timespec="seconds") if isinstance(stamp, datetime) else stamp
+            if isinstance(stamp, str) and slot_stamp(stamp):
+                bucket = slot_stamp(stamp)
+                timed[origin].add(bucket)
+                if bucket != stamp:
+                    timed[origin].add(
+                        (datetime.fromisoformat(bucket) + timedelta(minutes=10)).isoformat()
+                    )
+                continue
+            origins.add(origin)
+        if case.get("origen_fenix"):
+            origins.add(case["origen_fenix"])
+        if not origins:
+            return []
+        unknown.update(origins)
+    return [
+        capture_identity(family, snapshot)
+        for snapshot in snapshots
+        if (stamp := slot_stamp(snapshot.producer_time)) is not None
+        and (snapshot.origin, snapshot.sha256) not in blocked
+        and snapshot.origin not in unknown
+        and stamp not in timed[snapshot.origin]
+    ]
 
 
 def journal_rows(intake, storage, *, after=None, through=None, ids=(), result=None):
@@ -47,7 +84,7 @@ def journal_rows(intake, storage, *, after=None, through=None, ids=(), result=No
         ).fetchone():
             continue
         accepted = (identity in selected and accepted_input(result or {}, identity)) or (
-            state == "HANDLED" and receipt and intake.accepted_result(json.loads(receipt))
+            state == "HANDLED" and receipt and accepted_input(json.loads(receipt), identity)
         )
         status = "pending"
         if accepted:

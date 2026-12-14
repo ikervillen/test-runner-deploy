@@ -125,6 +125,36 @@ def verify_files(table, prepared, *, after):
 class ScopedRead:
     scope = None
     scope_groups = None
+    cdf_append = False
+
+    def table(self):
+        if not self.cdf_append:
+            return super().table()
+        if "_append_table" not in self.__dict__:
+            self._append_table = super().table()
+        return self._append_table
+
+    def invalidate_append_table(self):
+        self.__dict__.pop("_append_table", None)
+
+    def transaction_history(self, table):
+        if self.cdf_append:
+            return table.history(1)
+        return super().transaction_history(table)
+
+    def verify_append(self, table, version, prepared):
+        from .pipeline_rows import portable
+
+        expected = {self.model.key(row): self.model.row_hash(row) for row in prepared["inserts"]}
+        for batch in pa.RecordBatchReader.from_stream(table.load_cdf(version, version)):
+            for change in batch.to_pylist():
+                row = portable({name: change[name] for name in self.model.SCHEMA.names})
+                if change["_change_type"] != "insert" or expected.pop(
+                    self.model.key(row), None
+                ) != self.model.row_hash(row):
+                    raise IntegrityError("MIA append differs from its durable intention")
+        if expected:
+            raise IntegrityError("MIA append has missing insertions")
 
     def set_scope(self, scope):
         expression(scope)  # Validate even an empty/new destination.
@@ -138,8 +168,24 @@ class ScopedRead:
         # MERGE files may carry Arrow string_view metadata. Dictionary decoding
         # keeps Arrow's equality kernels compatible while preserving file/time
         # pruning, bounded batches and the published (plain string) schema.
+        pruning = {}
+        if self.scope is not None and isinstance(table, DeltaTable):
+            ranges = self.scope["ranges"] if isinstance(self.scope, dict) else self.scope
+            if not ranges:
+                if pa.schema(table.schema().to_arrow()) != schema:
+                    raise IntegrityError("Incompatible MIA schema")
+                return
+            pruning["file_pruning_predicate"] = [
+                [
+                    ("origen_fenix", "=", origin),
+                    ("FECHA", ">=", datetime.fromisoformat(first)),
+                    ("FECHA", "<=", datetime.fromisoformat(last)),
+                ]
+                for origin, first, last in ranges
+            ]
         dataset = table.to_pyarrow_dataset(
-            parquet_read_options=ds.ParquetReadOptions(dictionary_columns=["origen_fenix"])
+            **pruning,
+            parquet_read_options=ds.ParquetReadOptions(dictionary_columns=["origen_fenix"]),
         )
         decoded = pa.schema(
             [
