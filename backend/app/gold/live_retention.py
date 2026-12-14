@@ -78,21 +78,15 @@ NEEDED = frozenset(
 )
 
 
-def note_capture(root: Path, result_ids=None, hours=None) -> None:
-    """Record the closures to archive later. Does not read Delta."""
-    root = Path(root)
+def note_capture(root: Path) -> None:
+    """Keep only the latest archive hint. The publication chain owns the work."""
     path = _archive(root) / "pending.json"
     with portalocker.Lock(path.with_suffix(".lock"), timeout=5):
-        pending = read_json(path)["jobs"] if path.is_file() else []
-        pending.append(
-            {
-                "result_ids": sorted(result_ids or ()),
-                "hours": [
-                    [production, _plant(start).isoformat()] for production, start in (hours or ())
-                ],
-            }
-        )
-        atomic_json(path, {"jobs": pending})
+        pin = read_json(root / "current.json")["publication_id"]
+        hint = {"jobs": [{"publication_id": pin}]}
+        if path.is_file() and path.stat().st_size <= 128 and read_json(path) == hint:
+            return
+        atomic_json(path, hint)
 
 
 def record_failure(root: Path, exc: BaseException) -> None:

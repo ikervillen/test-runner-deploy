@@ -1134,7 +1134,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
-        _capture_live_archive(self.root, result_ids, hours)
+        _capture_live_archive(self.root)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1441,7 +1441,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
-        _capture_live_archive(self.root, result_ids, hours)
+        _capture_live_archive(self.root)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
@@ -1455,12 +1455,12 @@ class Publisher:
         }
 
 
-def _capture_live_archive(root, result_ids, hours) -> None:
-    """Queue the closures. A failure is recorded and never fails the publication."""
+def _capture_live_archive(root) -> None:
+    """Record the archive watermark without making it part of publication."""
     try:
         from .live_retention import note_capture
 
-        note_capture(root, result_ids, hours)
+        note_capture(root)
     except Exception as exc:
         try:
             from .live_retention import record_failure

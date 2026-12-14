@@ -415,7 +415,7 @@ def test_archive_failure_is_recorded_for_recovery(tmp_path, monkeypatch):
     monkeypatch.setattr("app.gold.live_retention.note_capture", broken)
     from app.gold.publications import _capture_live_archive
 
-    _capture_live_archive(tmp_path, ("hour-1",), None)
+    _capture_live_archive(tmp_path)
     assert list((tmp_path / "live-archive" / "failures").glob("*.json"))
 
 
@@ -566,7 +566,7 @@ def test_archive_migration_allows_real_gold_promotion_during_parquet_write(tmp_p
                 lock_timeout=2,
             )
             assert result["publication_id"] == "pub-2"
-            note_capture(root, ("hour-1",))
+            note_capture(root)
         finally:
             resume.set()
         first = migrating.result(timeout=20)
@@ -667,6 +667,29 @@ def test_legacy_queue_above_json_budget_does_not_block_delta_migration(tmp_path)
     assert read_json(pending)["jobs"] == []
 
 
+def test_archive_hint_replaces_large_legacy_queue_without_losing_closures(tmp_path):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
+    pending = root / "live-archive" / "pending.json"
+    atomic_json(pending, {"jobs": [{"result_ids": ["a" * 64] * 62_000}]})
+    before = pending.stat().st_size
+    note_capture(root)
+    fixed = pending.stat()
+    assert before > 4_000_000 and fixed.st_size < 128
+    for _ in range(10):
+        note_capture(root)
+    assert pending.stat().st_mtime_ns == fixed.st_mtime_ns
+    _publish(root, "pub-2", [score], [_component("hour-1", 2.0)], 2, "pub-1")
+    note_capture(root)
+    assert read_json(pending) == {"jobs": [{"publication_id": "pub-2"}]}
+    assert migrate(root)["status"] == "COMPLETE"
+    assert read_json(pending)["jobs"] == []
+    accredit(root)
+    adopt_reader(root)
+    assert read_official(root)[0]["components"] == [["MIA", 2.0, 1.0, 2.0]]
+
+
 def test_archive_gap_preserves_confirmed_cursor_and_files(tmp_path):
     root = tmp_path / "gold"
     score = _score("hour-1", AFTER, 1.0, AFTER)
@@ -749,7 +772,7 @@ def test_pending_jobs_resume_after_migration_and_history_stays_compact(tmp_path,
     adopt_reader(root)
     corrected = _score("hour-1", AFTER, 9.0, AFTER + timedelta(hours=1))
     _publish(root, "pub-2", [corrected], [_component("hour-1", 9.0)], 2, "pub-1")
-    note_capture(root, ("hour-1",))
+    note_capture(root)
     assert inventory(root)["reason"] == "PENDING"
     resumed = migrate(root, budget=1)
     assert resumed["exported"] == 1
