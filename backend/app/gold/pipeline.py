@@ -2288,6 +2288,12 @@ def _live_caught_up(
     snap = confirmed_input or Snapshot.open(input_root)
     if receipt.get("input_publication_id") != snap.publication_id:
         return None
+    from .industrial import is_industrial
+    from .publications import envelope
+
+    _, current_manifest = envelope(output_root)
+    if not is_industrial(current_manifest):
+        return None
     return {
         "status": "UNCHANGED",
         "lane": "live",
@@ -2461,6 +2467,14 @@ def _run(
                     if has_publication(output_root)
                     else None
                 )
+            if previous is not None and recovery is None:
+                from .industrial import is_industrial, migrate
+
+                if not is_industrial(previous.manifest):
+                    migrate(output_root)
+                    previous = Snapshot.open(
+                        output_root, table_cache_size=2 if lane == "live" else None
+                    )
             previous_id = previous.publication_id if previous else None
             if (
                 recovery is not None

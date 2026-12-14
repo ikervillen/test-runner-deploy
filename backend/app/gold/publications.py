@@ -181,10 +181,11 @@ class Snapshot:
         snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
-            from .industrial import INDUSTRIAL, industrial_id
+            from .industrial import INDUSTRIAL, LEGACY_CONTRACT_ID, LEGACY_TABLES, industrial_id
 
             accepted = {
                 contract_id(): set(CONTRACTS),
+                LEGACY_CONTRACT_ID: set(LEGACY_TABLES),
                 industrial_id(): set(INDUSTRIAL),
             }
             names = {r["name"] for r in manifest["tables"]}
@@ -193,9 +194,7 @@ class Snapshot:
                 identity not in accepted
             ):
                 raise IntegrityError("Gold contract version/fingerprint is incompatible")
-            if identity == industrial_id() and names != accepted[identity]:
-                raise IntegrityError("Gold contract requires every declared table")
-            if identity == contract_id() and names != accepted[identity]:
+            if names != accepted[identity]:
                 raise IntegrityError("Gold contract requires every declared table")
         if len({r["name"] for r in manifest["tables"]}) != len(manifest["tables"]):
             raise IntegrityError("Duplicate table name in publication")
@@ -486,7 +485,7 @@ def promote_cas(root: Path, our_refs: list[dict], *, lock_timeout: float = 60, *
             latest = {ref["name"]: ref for ref in manifest["tables"]}
             merged = dict(latest)
             for name, ref in our.items():
-                target = root / "tables" / name
+                target = within(root, ref["uri"])
                 if (target / "_delta_log").exists() and _delta_open(
                     str(target), table=name
                 ).version() != ref["delta_version"]:
@@ -1013,7 +1012,8 @@ class Publisher:
             table_start = time.perf_counter()
             timings = {}
             strategy = "recovered"
-            target = self.root / "tables" / name
+            rel = prior_refs[name]["uri"] if name in prior_refs else f"tables/{name}"
+            target = within(self.root, rel)
             bounded_mia = (
                 name == "mia_rejections"
                 and fact_bounds is not None
@@ -1216,7 +1216,7 @@ class Publisher:
                     self.failpoint(f"commit:{name}")
                 if ref is None:
                     current = _delta_open(str(target), table=name)
-                    ref = reference(self.root, name, f"tables/{name}", current.version(), operation)
+                    ref = reference(self.root, name, rel, current.version(), operation)
                 state["receipts"][name] = ref
                 atomic_json(journal, state)
             writes[name] = {
@@ -1442,7 +1442,8 @@ class Publisher:
             strategy = "recovered"
             timings = {}
             table = tables[name]
-            target = self.root / "tables" / name
+            rel = prior_refs[name]["uri"] if name in prior_refs else f"tables/{name}"
+            target = within(self.root, rel)
             scope = scopes.get(name, {})
             predicate = None
             if scope:
@@ -1570,7 +1571,7 @@ class Publisher:
                     self.failpoint(f"commit:{name}")
                 if ref is None:
                     current = _delta_open(str(target), table=name)
-                    ref = reference(self.root, name, f"tables/{name}", current.version(), operation)
+                    ref = reference(self.root, name, rel, current.version(), operation)
                 state["receipts"][name] = ref
                 atomic_json(journal, state)
             writes[name] = {

@@ -200,18 +200,24 @@ def main(argv=None):
                 }
         elif args.command == "validate-gold":
             from .contracts import CONTRACTS, contract_id, validate
-            from .industrial import INDUSTRIAL, industrial_id
+            from .industrial import INDUSTRIAL, LEGACY_CONTRACT_ID, LEGACY_TABLES, industrial_id
             from .publications import Snapshot
 
             if not 1 <= args.max_rows <= 1_000_000:
                 raise IntegrityError("Invalid explicit row budget")
             snap = Snapshot.open(args.root, require_gold_contract=True)
             identity = (snap.manifest.get("contract") or {}).get("id")
-            names = INDUSTRIAL if identity == industrial_id() else CONTRACTS
+            names = (
+                INDUSTRIAL
+                if identity == industrial_id()
+                else sorted(LEGACY_TABLES)
+                if identity == LEGACY_CONTRACT_ID
+                else CONTRACTS
+            )
             tables = {
                 name: snap.rows(name, max_rows=args.max_rows, _physical=True) for name in names
             }
-            validate(tables, complete=identity != industrial_id())
+            validate(tables, complete=identity == contract_id())
             result = {
                 "status": "VALID",
                 "publication_id": snap.publication_id,

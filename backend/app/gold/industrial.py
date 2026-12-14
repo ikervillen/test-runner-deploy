@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import shutil
+from collections import Counter
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from .common import IntegrityError, digest
-from .contracts import CONTRACTS, Contract
-from .schemas import KEYS, SCHEMAS, schema
+import portalocker
+import pyarrow as pa
+from deltalake import (
+    CommitProperties,
+    DeltaTable,
+    Transaction,
+    WriterProperties,
+    write_deltalake,
+)
+
+from .common import IntegrityError, atomic_json, digest, read_json, within
+from .contracts import CONTRACT_VERSION, CONTRACTS, Contract
+from .schemas import KEYS, SCHEMAS, check_row, schema
 
 INDUSTRIAL = (
     "quality_scores",
@@ -18,6 +32,8 @@ INDUSTRIAL = (
     "processing_state",
 )
 FREE_BYTES = 5 * 1024**3
+LEGACY_CONTRACT_ID = "cbe74286ffae344459c87d455b8cd0f3b80796c4a0a6f2b3e97f409c9dcb8039"
+INDUSTRIAL_PREFIX = "tables/industrial"
 FOLDED = {
     "score_components": ("quality_score_components",),
     "calculation_bases": (
@@ -65,7 +81,7 @@ def industrial_id() -> str:
     return digest(["gold-industrial-v1", *INDUSTRIAL])
 
 
-PACKED: dict = {}
+PACKED: dict[str, pa.Schema] = {}
 
 
 def _register(name: str, fields: list[str], sources: tuple[str, ...]) -> None:
@@ -77,7 +93,7 @@ def _register(name: str, fields: list[str], sources: tuple[str, ...]) -> None:
         CONTRACTS[name] = Contract("result", "Industrial Gold row")
 
 
-def _typed(fields: list[str], sources: tuple[str, ...]):
+def _typed(fields: list[str], sources: tuple[str, ...]) -> pa.Schema:
     pieces = ["base_kind:S", "base_id:S"]
     seen = {"base_kind", "base_id"}
     for field in fields:
@@ -91,8 +107,6 @@ def _typed(fields: list[str], sources: tuple[str, ...]):
         nullable = "?"
         kind = "S"
         if source is not None:
-            import pyarrow as pa
-
             kind = (
                 "I"
                 if pa.types.is_integer(source.type)
@@ -123,6 +137,7 @@ def _ensure() -> None:
 
 
 _ensure()
+LEGACY_TABLES = frozenset(CONTRACTS) - (frozenset(PACKED) - {"productions"})
 
 
 def _rows(tables, name):
@@ -194,13 +209,19 @@ def legacy_rows(parent_rows: list[dict], name: str) -> list[dict]:
     ]
 
 
-def require_free(path: Path) -> None:
-    if shutil.disk_usage(path).free < FREE_BYTES:
+def require_free(path: Path, minimum: int = FREE_BYTES) -> None:
+    if shutil.disk_usage(path).free < minimum:
         raise IntegrityError("Free space would fall below 5 GiB")
 
 
 def persisted_names(manifest: dict) -> set[str]:
     return {row["name"] for row in manifest.get("tables", [])}
+
+
+def is_industrial(manifest: dict) -> bool:
+    return (manifest.get("contract") or {}).get("id") == industrial_id() and persisted_names(
+        manifest
+    ) == set(INDUSTRIAL)
 
 
 def readable(manifest: dict) -> set[str]:
@@ -211,59 +232,457 @@ def readable(manifest: dict) -> set[str]:
     return names
 
 
-def migrate(root: Path) -> dict:
-    """Rewrite one Gold directory onto the six tables, then delete the retired ones."""
-    from .publications import Publisher, Snapshot
+def _manifest_uris(root: Path, publication_id: str | None) -> set[str]:
+    if not isinstance(publication_id, str):
+        return set()
+    path = root / "publications" / f"{publication_id}.json"
+    if not path.is_file():
+        return set()
+    try:
+        manifest = read_json(path)
+    except (OSError, ValueError, IntegrityError):
+        return set()
+    return {ref["uri"] for ref in manifest.get("tables", []) if ref.get("uri")}
 
-    root = root.resolve(strict=True)
-    require_free(root)
-    current = Snapshot.open(root, require_gold_contract=False, scoped=True)
-    if persisted_names(current.manifest) == set(INDUSTRIAL):
-        return {"status": "INDUSTRIAL", "tables": list(INDUSTRIAL)}
-    loaded = {
-        ref["name"]: current.rows(ref["name"], max_rows=2**31) for ref in current.manifest["tables"]
-    }
-    stored = fold(loaded)
-    before = {
-        row["id_resultado"]: row.get("total_penalty")
-        for row in loaded.get("quality_scores", [])
-        if row.get("vigente") is not False
-    }
-    destination = root.with_name(root.name + ".six")
-    destination.mkdir(exist_ok=True)
-    require_free(destination)
-    Publisher(
-        destination,
-        environment=current.manifest["environment"],
-        plant=current.manifest["plant"],
-    ).publish(
-        current,
-        stored,
-        config_id=current.manifest.get("config_id") or "industrial-migration",
-        cutoff=current.manifest.get("created_at") or "2026-11-24T10:20:00",
-        coverage=list(current.manifest.get("coverage") or []),
-    )
-    migrated = Snapshot.open(destination, require_gold_contract=True, scoped=True)
-    after = {
-        row["id_resultado"]: row.get("total_penalty")
-        for row in migrated.rows("quality_scores", max_rows=2**31)
-        if row.get("vigente") is not False
-    }
-    if before != after:
-        raise IntegrityError("Migrated scores differ from the Delta source")
-    require_free(root)
-    removed = []
-    for ref in current.manifest["tables"]:
-        if ref["name"] in INDUSTRIAL:
+
+def _protected_uris(root: Path, manifest: dict) -> set[str]:
+    protected = {ref["uri"] for ref in manifest.get("tables", []) if ref.get("uri")}
+    operations = root / "operations"
+    if operations.is_dir():
+        for path in sorted(operations.glob("*.json")):
+            try:
+                state = read_json(path)
+            except (OSError, ValueError, IntegrityError):
+                continue
+            if state.get("state") == "ACKNOWLEDGED":
+                continue
+            protected.update(_manifest_uris(root, state.get("base_publication_id")))
+            protected.update(_manifest_uris(root, state.get("source_publication_id")))
+            for group in ("receipts", "completed_tables"):
+                for ref in (state.get(group) or {}).values():
+                    if isinstance(ref, dict) and ref.get("uri"):
+                        protected.add(ref["uri"])
+    readers = root / "readers"
+    if readers.is_dir():
+        for path in sorted(readers.glob("*.json")):
+            try:
+                pin = read_json(path)
+            except (OSError, ValueError, IntegrityError):
+                continue
+            if isinstance(pin, dict):
+                protected.update(_manifest_uris(root, pin.get("publication_id")))
+    leases = root / "leases"
+    if leases.is_dir():
+        now = datetime.now(UTC)
+        for path in sorted(leases.glob("*.json")):
+            try:
+                lease = read_json(path)
+                expires = datetime.fromisoformat(lease["expires_at"])
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=UTC)
+                active = expires > now
+            except (OSError, ValueError, KeyError, TypeError, IntegrityError):
+                active = True
+            if active and isinstance(lease, dict):
+                protected.update(_manifest_uris(root, lease.get("publication_id")))
+    return protected
+
+
+def _cleanup_retired(
+    root: Path, retired_refs: list[dict], active_manifest: dict
+) -> tuple[list[str], list[str]]:
+    protected = _protected_uris(root, active_manifest)
+    protected_paths = [within(root, uri).resolve() for uri in protected]
+    removed: list[str] = []
+    deferred: list[str] = []
+    for ref in retired_refs:
+        uri = ref.get("uri")
+        name = ref.get("name", "")
+        if not uri:
             continue
-        path = root / ref["uri"]
+        path = within(root, uri).resolve()
+        if uri in protected or any(
+            target == path or path in target.parents for target in protected_paths
+        ):
+            deferred.append(name)
+            continue
         if path.is_dir():
             shutil.rmtree(path)
-            removed.append(ref["name"])
+            removed.append(name)
+    return removed, deferred
+
+
+def _verified_ref(root: Path, name: str, ref: dict | None, rel: str, operation_id: str) -> bool:
+    if not isinstance(ref, dict):
+        return False
+    if ref.get("name") != name or ref.get("uri") != rel or ref.get("operation_id") != operation_id:
+        return False
+    from .publications import Snapshot
+
+    try:
+        Snapshot(root, {"tables": [ref]}).table(name)
+    except (OSError, ValueError, KeyError, IntegrityError):
+        return False
+    return True
+
+
+def _stream_quality_scores(current, batch_size: int) -> Iterator[pa.RecordBatch]:
+    source_names = persisted_names(current.manifest)
+    prod_meta: dict[str, tuple[Any, Any, Any]] = {}
+    if "productions" in source_names:
+        for batch in current.batches(
+            "productions",
+            columns=["id_produccion", "linea", "id_maquina_fenix", "codigo_modelo_botella"],
+            batch_size=batch_size,
+            max_rows=2**31,
+            _physical=True,
+        ):
+            for row in batch.to_pylist():
+                prod_meta[row["id_produccion"]] = (
+                    row["linea"],
+                    row["id_maquina_fenix"],
+                    row["codigo_modelo_botella"],
+                )
+    scope_meta: dict[str, tuple[Any, Any]] = {}
+    if "publication_scope_status" in source_names:
+        for batch in current.batches(
+            "publication_scope_status",
+            columns=["scope_id", "source", "estado", "reason_code"],
+            batch_size=batch_size,
+            max_rows=2**31,
+            _physical=True,
+        ):
+            for row in batch.to_pylist():
+                if row["source"] == "quality_scores":
+                    scope_meta[row["scope_id"]] = (row["estado"], row["reason_code"])
+    dataset = (
+        current.table("quality_scores").to_pyarrow_dataset()
+        if "quality_scores" in source_names
+        else None
+    )
+    target_schema = SCHEMAS["quality_scores"]
+
+    def generate() -> Iterator[pa.RecordBatch]:
+        if dataset is None:
+            return
+        scanner = dataset.scanner(batch_size=batch_size, use_threads=False)
+        for batch in scanner.to_batches():
+            enriched = []
+            for row in batch.to_pylist():
+                prod = prod_meta.get(row.get("id_produccion"), (None, None, None))
+                scope = scope_meta.get(row["id_resultado"], (None, None))
+                enriched.append(
+                    check_row(
+                        "quality_scores",
+                        {
+                            **row,
+                            "linea": prod[0],
+                            "id_maquina_fenix": prod[1],
+                            "codigo_modelo_botella": prod[2],
+                            "estado": scope[0] or row.get("estado"),
+                            "motivo": scope[1] or row.get("motivo"),
+                            "revision": row.get("revision") or row["id_resultado"],
+                            "vigente": row.get("vigente") is not False,
+                            "basis_publication_id": None,
+                        },
+                    )
+                )
+            if enriched:
+                yield pa.RecordBatch.from_pylist(enriched, schema=target_schema)
+
+    return generate()
+
+
+def _stream_packed(current, target: str, batch_size: int) -> Iterator[pa.RecordBatch]:
+    source_names = persisted_names(current.manifest)
+    target_schema = PACKED[target]
+    # Resolve Delta datasets before write_deltalake enters its Tokio runtime.
+    datasets = [
+        (source, current.table(source).to_pyarrow_dataset())
+        for source in FOLDED[target]
+        if source in source_names
+    ]
+
+    def generate() -> Iterator[pa.RecordBatch]:
+        for source, dataset in datasets:
+            scanner = dataset.scanner(batch_size=batch_size, use_threads=False)
+            for batch in scanner.to_batches():
+                packed = [_pack(target, source, row) for row in batch.to_pylist()]
+                if packed:
+                    yield pa.RecordBatch.from_pylist(packed, schema=target_schema)
+
+    return generate()
+
+
+def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_size: int) -> int:
+    score_fields = [
+        "id_resultado",
+        "total_penalty",
+        "normalized_score",
+        "evaluated_weight",
+        "config_id",
+        "formula_version",
+        "reference_id",
+        "corte",
+        "estado_interpretacion",
+    ]
+    source_names = persisted_names(current.manifest)
+    before: dict[str, tuple[Any, ...]] = {}
+    if "quality_scores" in source_names:
+        source_schema = pa.schema(current.table("quality_scores").schema().to_arrow())
+        read_cols = [
+            *score_fields,
+            *(["vigente"] if "vigente" in source_schema.names else []),
+        ]
+        for batch in current.batches(
+            "quality_scores",
+            columns=read_cols,
+            batch_size=batch_size,
+            max_rows=2**31,
+            _physical=True,
+        ):
+            for row in batch.to_pylist():
+                if row.get("vigente") is False:
+                    continue
+                before[row["id_resultado"]] = tuple(row[k] for k in score_fields[1:])
+
+    after_ref = completed["quality_scores"]
+    after_dt = DeltaTable(str(within(root, after_ref["uri"])), version=after_ref["delta_version"])
+    after: dict[str, tuple[Any, ...]] = {}
+    scanner = after_dt.to_pyarrow_dataset().scanner(
+        columns=[*score_fields, "vigente"],
+        batch_size=batch_size,
+        use_threads=False,
+    )
+    for batch in scanner.to_batches():
+        for row in batch.to_pylist():
+            if row.get("vigente") is False:
+                continue
+            after[row["id_resultado"]] = tuple(row[k] for k in score_fields[1:])
+    if before != after:
+        raise IntegrityError("Migrated scores differ from the Delta source")
+
+    for target, sources in FOLDED.items():
+        expected: Counter[str] = Counter()
+        for source in sources:
+            if source not in source_names:
+                continue
+            key_col = KEYS[source][0]
+            for batch in current.batches(
+                source,
+                columns=[key_col],
+                batch_size=batch_size,
+                max_rows=2**31,
+                _physical=True,
+            ):
+                expected[source] += batch.num_rows
+        target_ref = completed[target]
+        target_dt = DeltaTable(
+            str(within(root, target_ref["uri"])), version=target_ref["delta_version"]
+        )
+        actual: Counter[str] = Counter()
+        tscanner = target_dt.to_pyarrow_dataset().scanner(
+            columns=["base_kind"],
+            batch_size=batch_size,
+            use_threads=False,
+        )
+        for batch in tscanner.to_batches():
+            for kind in batch.column("base_kind").to_pylist():
+                actual[kind] += 1
+        if {k: v for k, v in expected.items() if v} != {k: v for k, v in actual.items() if v}:
+            raise IntegrityError(f"Migrated row counts differ for {target}")
+    return len(after)
+
+
+def _sync_live_receipt(root: Path, previous_id: str, migrated_id: str) -> None:
+    path = root / "lanes" / "live.json"
+    if not path.is_file():
+        return
+    try:
+        receipt = read_json(path)
+    except (OSError, ValueError, IntegrityError):
+        return
+    if isinstance(receipt, dict) and receipt.get("publication_id") == previous_id:
+        receipt["publication_id"] = migrated_id
+        atomic_json(path, receipt)
+
+
+def migrate(
+    root: Path,
+    *,
+    batch_size: int = 4096,
+    min_free_bytes: int = FREE_BYTES,
+    cleanup: bool = True,
+    failpoint: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Incrementally, resumably migrate a legacy Gold store in place onto the six Delta tables."""
+    from .publications import RETENTION, Snapshot, envelope, promote, reference
+
+    root = root.resolve(strict=True)
+    require_free(root, min_free_bytes)
+    current = Snapshot.open(root, require_gold_contract=True, scoped=True)
+    if is_industrial(current.manifest):
+        removed: list[str] = []
+        deferred: list[str] = []
+        if cleanup:
+            operations = root / "operations"
+            if operations.is_dir():
+                for path in sorted(operations.glob("migrate-*.json")):
+                    try:
+                        record = read_json(path)
+                    except (OSError, ValueError, IntegrityError):
+                        continue
+                    if (
+                        record.get("kind") == "industrial-migration"
+                        and record.get("state") == "ACKNOWLEDGED"
+                        and record.get("retired_refs")
+                    ):
+                        done, later = _cleanup_retired(
+                            root, record["retired_refs"], current.manifest
+                        )
+                        removed.extend(done)
+                        deferred.extend(later)
+                        if done or len(later) != len(record["retired_refs"]):
+                            record["retired_refs"] = [
+                                ref
+                                for ref in record["retired_refs"]
+                                if ref.get("name") in set(later)
+                            ]
+                            atomic_json(path, record)
+        return {
+            "status": "INDUSTRIAL",
+            "publication_id": current.publication_id,
+            "tables": list(INDUSTRIAL),
+            "removed": removed,
+            "deferred": deferred,
+        }
+
+    operations = root / "operations"
+    if operations.is_dir():
+        for path in sorted(operations.glob("*.json")):
+            state = read_json(path)
+            if state.get("state") != "ACKNOWLEDGED" and state.get("kind") != "industrial-migration":
+                raise IntegrityError(
+                    "Recover the pending operation before migrating to six Delta tables"
+                )
+
+    operation_id = digest(["gold-industrial-migrate-v1", current.publication_id, industrial_id()])
+    journal_path = operations / f"migrate-{current.publication_id}.json"
+    if journal_path.is_file():
+        journal = read_json(journal_path)
+        if (
+            journal.get("source_publication_id") != current.publication_id
+            or journal.get("operation_id") != operation_id
+        ):
+            raise IntegrityError("Conflicting migration journal for this publication")
+    else:
+        journal = {
+            "kind": "industrial-migration",
+            "operation_id": operation_id,
+            "source_publication_id": current.publication_id,
+            "base_publication_id": current.publication_id,
+            "state": "IN_PROGRESS",
+            "completed_tables": {},
+            "retired_refs": [
+                {"name": ref["name"], "uri": ref["uri"]}
+                for ref in current.manifest["tables"]
+                if ref.get("uri")
+            ],
+        }
+        atomic_json(journal_path, journal)
+
+    completed: dict[str, dict] = dict(journal.get("completed_tables") or {})
+    resumed: list[str] = []
+    writer_props = WriterProperties(compression="ZSTD")
+    for name in INDUSTRIAL:
+        rel = f"{INDUSTRIAL_PREFIX}/{name}"
+        if _verified_ref(root, name, completed.get(name), rel, operation_id):
+            resumed.append(name)
+            continue
+        require_free(root, min_free_bytes)
+        target = within(root, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target_schema = SCHEMAS["quality_scores"] if name == "quality_scores" else PACKED[name]
+        batches = (
+            _stream_quality_scores(current, batch_size)
+            if name == "quality_scores"
+            else _stream_packed(current, name, batch_size)
+        )
+        properties = CommitProperties(
+            custom_metadata={"gold_operation_id": operation_id},
+            app_transactions=[Transaction(f"gold:{operation_id}:{name}", 1)],
+        )
+        reader = pa.RecordBatchReader.from_batches(target_schema, batches)
+        write_deltalake(
+            target,
+            reader,
+            mode="overwrite",
+            schema_mode="overwrite",
+            configuration=RETENTION,
+            writer_properties=writer_props,
+            target_file_size=48 * 1024 * 1024,
+            commit_properties=properties,
+        )
+        dt = DeltaTable(str(target))
+        ref = reference(root, name, rel, dt.version(), operation_id)
+        completed[name] = ref
+        journal["completed_tables"] = completed
+        atomic_json(journal_path, journal)
+        if failpoint is not None:
+            failpoint(f"migrate:{name}")
+
+    score_count = _verify_equivalence(root, current, completed, batch_size)
+    if failpoint is not None:
+        failpoint("migrate:before_promote")
+
+    with portalocker.Lock(root / "writer.lock", timeout=60):
+        pointer, latest_manifest = envelope(root)
+        if is_industrial(latest_manifest):
+            return {
+                "status": "INDUSTRIAL",
+                "publication_id": pointer["publication_id"],
+                "tables": list(INDUSTRIAL),
+                "removed": [],
+                "deferred": [],
+            }
+        if pointer["publication_id"] != current.publication_id:
+            raise IntegrityError("Publication changed during industrial migration")
+        promoted = promote(
+            root,
+            [completed[name] for name in INDUSTRIAL],
+            environment=current.manifest["environment"],
+            plant=current.manifest["plant"],
+            input_id=current.manifest["input_publication_id"],
+            operation_id=operation_id,
+            generation=pointer["generation"] + 1,
+            previous=None,
+            coverage=list(current.manifest.get("coverage") or []),
+            dependencies=[],
+            contract={"version": CONTRACT_VERSION, "id": industrial_id()},
+        )
+        _sync_live_receipt(root, current.publication_id, promoted["publication_id"])
+
+    migrated = Snapshot.open(root, require_gold_contract=True, scoped=True)
+    journal["state"] = "ACKNOWLEDGED"
+    journal["migrated_publication_id"] = migrated.publication_id
+    atomic_json(journal_path, journal)
+
+    removed = []
+    deferred = []
+    if cleanup:
+        removed, deferred = _cleanup_retired(root, journal["retired_refs"], migrated.manifest)
+        journal["retired_refs"] = [
+            ref for ref in journal["retired_refs"] if ref.get("name") in set(deferred)
+        ]
+        atomic_json(journal_path, journal)
+
     return {
         "status": "MIGRATED",
+        "publication_id": migrated.publication_id,
+        "source_publication_id": current.publication_id,
         "tables": list(INDUSTRIAL),
+        "resumed": resumed,
         "removed": removed,
-        "scores": len(after),
-        "output": str(destination),
+        "deferred": deferred,
+        "scores": score_count,
     }

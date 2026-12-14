@@ -103,3 +103,281 @@ def test_referenced_files_includes_a_direct_uri(tmp_path):
     identity = digest(body)
     (tmp_path / f"{identity}.json").write_bytes(canonical(body))
     assert target.resolve() in referenced_files(tmp_path, identity)
+
+
+def _create_legacy_176_store(tmp_path, *, name="gold"):
+    """Materialize a real #176 36-table Gold Delta store (partitioned old quality_scores)."""
+    from pathlib import Path
+
+    import pyarrow as pa
+    from deltalake import CommitProperties, Transaction, write_deltalake
+
+    from app.gold.common import atomic_json, read_json
+    from app.gold.contracts import CONTRACT_VERSION
+    from app.gold.industrial import LEGACY_CONTRACT_ID, LEGACY_TABLES
+    from app.gold.pipeline import build
+    from app.gold.publications import RETENTION, Snapshot, promote, reference
+    from app.gold.schemas import check_row
+
+    from .test_pipeline import CUTOFF, accepted, bundle
+
+    source_root = tmp_path / f"source_{name}"
+    gold_root = tmp_path / name
+    accepted(source_root)
+    config = read_json(Path(__file__).parents[3] / "config/customer_score.json")
+    source_snap = Snapshot.open(source_root)
+    tables, coverage = build(
+        source_snap,
+        bundle=bundle(),
+        config=config,
+        cutoff=CUTOFF,
+        calculation_time=CUTOFF,
+    )
+    added_178_cols = {
+        "linea",
+        "id_maquina_fenix",
+        "codigo_modelo_botella",
+        "estado",
+        "motivo",
+        "revision",
+        "vigente",
+    }
+    legacy_score_schema = pa.schema(
+        [field for field in SCHEMAS["quality_scores"] if field.name not in added_178_cols]
+    )
+    operation_id = digest(["legacy-176-seed", source_snap.publication_id, name])
+    refs = []
+    try:
+        for table_name in sorted(LEGACY_TABLES):
+            rows = list(tables[table_name]) if table_name in tables else []
+            if table_name == "quality_scores":
+                prepared = [
+                    {
+                        k: v
+                        for k, v in check_row("quality_scores", row).items()
+                        if k not in added_178_cols
+                    }
+                    for row in rows
+                ]
+                arrow = pa.Table.from_pylist(prepared, schema=legacy_score_schema)
+                partitions = ["id_produccion"]
+            else:
+                prepared = [check_row(table_name, row) for row in rows]
+                arrow = pa.Table.from_pylist(prepared, schema=SCHEMAS[table_name])
+                partitions = []
+            target = gold_root / "tables" / table_name
+            write_deltalake(
+                target,
+                arrow,
+                mode="error",
+                partition_by=partitions or None,
+                configuration=RETENTION,
+                commit_properties=CommitProperties(
+                    custom_metadata={"gold_operation_id": operation_id},
+                    app_transactions=[Transaction(f"gold:{operation_id}:{table_name}", 1)],
+                ),
+            )
+            refs.append(reference(gold_root, table_name, f"tables/{table_name}", 0, operation_id))
+    finally:
+        tables.close()
+
+    config_id = digest([config, bundle()])
+    atomic_json(
+        gold_root / "configs" / f"{config_id}.json",
+        {"schema_id": "quality-effective-config-v1", "score": config, "catalogs": bundle()},
+    )
+    manifest = promote(
+        gold_root,
+        refs,
+        environment="test",
+        plant="AV",
+        input_id=source_snap.publication_id,
+        operation_id=operation_id,
+        generation=1,
+        previous=None,
+        coverage=[
+            {
+                "source": "publication_scope_status",
+                "source_discovery_at": None,
+                "rows": len(coverage),
+                "estado": "READY",
+            }
+        ],
+        contract={"version": CONTRACT_VERSION, "id": LEGACY_CONTRACT_ID},
+    )
+    atomic_json(
+        gold_root / "lanes" / "live.json",
+        {
+            "status": "ACKNOWLEDGED",
+            "horizon": "COMPLETE",
+            "input_publication_id": source_snap.publication_id,
+            "mia_reference_mode": None,
+            "effective_config_id": None,
+            "publication_id": manifest["publication_id"],
+        },
+    )
+    return source_root, gold_root, config, manifest
+
+
+def test_upgrade_from_176_store_reads_resumes_protects_leases_and_migrates_in_place(tmp_path):
+    from datetime import UTC, timedelta
+
+    import pytest
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.factory import create_app
+    from app.gold.common import atomic_json, read_json
+    from app.gold.industrial import (
+        INDUSTRIAL_PREFIX,
+        LEGACY_CONTRACT_ID,
+        LEGACY_TABLES,
+        industrial_id,
+        migrate,
+    )
+    from app.gold.pipeline import run
+    from app.gold.publications import Snapshot
+
+    from .test_api import payload
+    from .test_pipeline import CUTOFF, bundle
+
+    source_root, gold_root, config, legacy_manifest = _create_legacy_176_store(tmp_path)
+
+    # 1. Read compatibility BEFORE migration: #176 store opens and serves API/simulator cleanly.
+    legacy_snap = Snapshot.open(gold_root, require_gold_contract=True)
+    assert legacy_snap.manifest["contract"]["id"] == LEGACY_CONTRACT_ID
+    assert len(legacy_snap.manifest["tables"]) == 36
+    settings = Settings(
+        data_root=tmp_path / "unused",
+        data_backend="gold",
+        gold_root=gold_root,
+        customer_score_config_path=tmp_path / "missing.json",
+    )
+    client = TestClient(create_app(settings))
+    before_live = client.get("/api/live/scores")
+    assert before_live.status_code == 200
+    before_base = client.post("/api/customer-score/query", json=payload()).json()
+    before_sim = client.post(
+        "/api/customer-score/query",
+        json={**payload(), "score_config_override": {"weights": {"dar": 12}}},
+    ).json()
+    assert before_base["productions"]
+    assert before_sim["productions"]
+
+    # 2. Active reader lease must prevent deleting legacy tables; crash mid-migration must resume.
+    lease_path = gold_root / "leases" / "active.json"
+    atomic_json(
+        lease_path,
+        {
+            "publication_id": legacy_manifest["publication_id"],
+            "expires_at": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+        },
+    )
+
+    def interrupt(point: str) -> None:
+        if point == "migrate:calculation_bases":
+            raise RuntimeError("simulated crash")
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        migrate(gold_root, batch_size=2, min_free_bytes=0, failpoint=interrupt)
+
+    # Readers still see the #176 publication untouched after an interrupted migration.
+    still_legacy = Snapshot.open(gold_root, require_gold_contract=True)
+    assert still_legacy.publication_id == legacy_manifest["publication_id"]
+
+    # Resume migration: completed tables are reused without rewriting, and cutover succeeds.
+    result = migrate(gold_root, batch_size=2, min_free_bytes=0)
+    assert result["status"] == "MIGRATED"
+    assert {"quality_scores", "score_components", "calculation_bases"} <= set(result["resumed"])
+    assert not gold_root.with_name(gold_root.name + ".six").exists()
+    assert set(result["deferred"]) == set(LEGACY_TABLES)
+    assert result["removed"] == []
+    assert (gold_root / "tables" / "quality_scores").is_dir()
+
+    # Release the reader lease and finish safe physical deletion of retired tables.
+    lease_path.unlink()
+    cleanup = migrate(gold_root, min_free_bytes=0)
+    assert cleanup["status"] == "INDUSTRIAL"
+    assert set(cleanup["removed"]) == set(LEGACY_TABLES)
+    assert cleanup["deferred"] == []
+    for old_name in LEGACY_TABLES:
+        assert not (gold_root / "tables" / old_name).exists()
+
+    # 3. Verify 6-table contract, equivalence on baseline + weight override, and follow-up cycles.
+    migrated = Snapshot.open(gold_root, require_gold_contract=True)
+    assert migrated.manifest["contract"]["id"] == industrial_id()
+    assert read_json(gold_root / "lanes" / "live.json")["publication_id"] == migrated.publication_id
+    assert client.get("/api/live/scores").status_code == 200
+    assert {ref["name"] for ref in migrated.manifest["tables"]} == set(INDUSTRIAL)
+    assert all(
+        ref["uri"].startswith(f"{INDUSTRIAL_PREFIX}/") for ref in migrated.manifest["tables"]
+    )
+    after_base = client.post("/api/customer-score/query", json=payload()).json()
+    after_sim = client.post(
+        "/api/customer-score/query",
+        json={**payload(), "score_config_override": {"weights": {"dar": 12}}},
+    ).json()
+    assert [
+        (p["production_id"], p["total_penalty"], p["dar"]["weight"])
+        for p in after_base["productions"]
+    ] == [
+        (p["production_id"], p["total_penalty"], p["dar"]["weight"])
+        for p in before_base["productions"]
+    ]
+    assert [
+        (p["production_id"], p["total_penalty"], p["dar"]["weight"])
+        for p in after_sim["productions"]
+    ] == [
+        (p["production_id"], p["total_penalty"], p["dar"]["weight"])
+        for p in before_sim["productions"]
+    ]
+    assert after_sim["productions"][0]["dar"]["weight"] == 12
+
+    # Subsequent pipeline run publishes onto the migrated 6-table store; replay writes 0 Parquet.
+    follow = run(
+        source_root,
+        gold_root,
+        bundle=bundle(),
+        config=config,
+        cutoff=CUTOFF,
+        environment="test",
+        plant="AV",
+    )
+    assert follow["status"] in {"PUBLISHED", "UNCHANGED"}
+    parquets_before = sorted(gold_root.rglob("*.parquet"))
+    replay = run(
+        source_root,
+        gold_root,
+        bundle=bundle(),
+        config=config,
+        cutoff=CUTOFF,
+        environment="test",
+        plant="AV",
+    )
+    assert replay["status"] == "UNCHANGED"
+    assert sorted(gold_root.rglob("*.parquet")) == parquets_before
+
+
+def test_pipeline_run_auto_migrates_existing_176_store_to_six_tables(tmp_path):
+    from app.gold.industrial import industrial_id
+    from app.gold.pipeline import run
+    from app.gold.publications import Snapshot
+
+    from .test_pipeline import CUTOFF, bundle
+
+    source_root, gold_root, config, _ = _create_legacy_176_store(tmp_path, name="auto")
+    outcome = run(
+        source_root,
+        gold_root,
+        bundle=bundle(),
+        config=config,
+        cutoff=CUTOFF,
+        environment="test",
+        plant="AV",
+    )
+    assert outcome["status"] in {"PUBLISHED", "UNCHANGED"}
+    snap = Snapshot.open(gold_root, require_gold_contract=True)
+    assert snap.manifest["contract"]["id"] == industrial_id()
+    assert {ref["name"] for ref in snap.manifest["tables"]} == set(INDUSTRIAL)
+    assert not (gold_root / "tables" / "mia_inspections").exists()
+    assert not (gold_root / "tables" / "dim_model").exists()
