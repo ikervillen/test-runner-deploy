@@ -20,7 +20,7 @@ permissions:
 
 env:
   FRONTEND_CONTEXT_COMMIT: 6dba0c1eec962606226578a5d2554fce51910cf5
-  GOLD_CONTEXT_COMMIT: ffb15dc25fda08a07a88ba17ef7571bcc7ad2fdf
+  GOLD_CONTEXT_COMMIT: 71bd63b06c772e06538169738deeedd3d4ffbe6f
   GOLD_SOURCE_COMMIT: ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
 
 jobs:
@@ -245,6 +245,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Check physical Windows storage before downloading the rollout
+        if: github.event_name == 'workflow_dispatch' && inputs.rollout_live
+        shell: powershell
+        run: |
+          $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
+          Write-Output "Windows C: free_bytes=$free"
+          if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           pattern: live-image-*
@@ -265,6 +272,7 @@ jobs:
             } else {
               @{ ApplicationLive = $true; IncludeIngestion = $true; CorporateLan = $true }
             }
+            if ($env:FULL_LIVE -eq 'true') { $mode.GuardWindowsDisk = $true }
             ./scripts/update_independent_workers.ps1 @mode -Bundle $bundle `
               -Image $env:IMAGE -Revision $env:GITHUB_SHA -GoldRevision $env:GOLD_CONTEXT_COMMIT
           } finally {
