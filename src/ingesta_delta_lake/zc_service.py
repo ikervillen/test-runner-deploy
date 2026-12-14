@@ -5,7 +5,7 @@ import re
 import sqlite3
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from time import perf_counter
 
 from . import __version__
@@ -17,6 +17,7 @@ from .common import (
     digest,
     history_yields,
     horizon_marks,
+    live_slot_marks,
     note_observed_time,
     parse_int64,
     shared_bronze_window,
@@ -25,7 +26,7 @@ from .common import (
 )
 from .defects_service import slot_commits
 from .service import _apply
-from .sources import capture_inputs
+from .sources import Snapshot, capture_inputs
 from .zc_storage import ZcStore
 
 
@@ -55,31 +56,55 @@ def process(config, control, attempt, *, lane="all"):
         published = {"published_records": len(existing)}
     if control.setting("last_version") not in (None, str(version)):
         raise IntegrityError("Snapshot CONT_ZC distinto de su control")
-    snapshots = capture_inputs(config, control, attempt)
-    unhandled = set(control.known_captures(pending=True))
-    pending = [item for item in snapshots if (item.origin, item.sha256) in unhandled]
-    bronze = list(control.known_captures().values())
-    window, origins = shared_bronze_window(
-        config.control_root, selected_window=config.processing_window
-    )
-    if window is None:
-        live, backlog, bronze_now = [], list(pending), {}
+    scheduled = lane == "live" and config.intake_path is not None
+    if scheduled:
+        from .pipeline_intake import selected_snapshots
+
+        snapshots = list(selected_snapshots(config))
+        control.receipts(attempt, snapshots)
+        pending = [
+            item
+            for item in snapshots
+            if control.db.execute(
+                "SELECT handled FROM capture_cache WHERE origin=? AND sha256=?",
+                (item.origin, item.sha256),
+            ).fetchone()[0]
+            == 0
+        ]
+        bronze = _stored_captures(control, pending)
+        live, backlog, bronze_now = pending, [], live_slot_marks(snapshots)
     else:
-        live, backlog, bronze_now = split_live_backlog(
-            pending, bronze or snapshots, window, origins
+        snapshots = capture_inputs(config, control, attempt)
+        unhandled = set(control.known_captures(pending=True))
+        pending = [item for item in snapshots if (item.origin, item.sha256) in unhandled]
+        bronze = list(control.known_captures().values())
+        window, origins = shared_bronze_window(
+            config.control_root, selected_window=config.processing_window
         )
+        if window is None:
+            live, backlog, bronze_now = [], list(pending), {}
+        else:
+            live, backlog, bronze_now = split_live_backlog(
+                pending, bronze or snapshots, window, origins
+            )
 
     def mark_live():
         started = perf_counter()
-        control.set_live_slot(bronze_now)
+        control.set_live_slot(bronze_now, advance_only=scheduled)
         store.timings["coverage_seconds"] += perf_counter() - started
 
     if lane != "history" and not pending:
         mark_live()
         if snapshots:
+            cases = control.cases() if scheduled else []
+            from .pipeline_coverage import confirmed_captures
+
             return {
-                "status": "NO_CHANGE",
-                "complete": True,
+                "status": "PARTIAL" if cases else "NO_CHANGE",
+                "complete": not cases,
+                "confirmed_input_ids": confirmed_captures(config.family, snapshots, cases)
+                if cases
+                else [],
                 "source_files": len(snapshots),
                 "inserted_this_attempt": recovered_count,
                 "recovered_operations": recovered,
@@ -142,7 +167,31 @@ def process(config, control, attempt, *, lane="all"):
         result["remaining_versions"] = max(0, len(backlog) - len(committed))
     if wrote_any and result["status"] == "NO_CHANGE":
         result["status"] = "APPLIED"
+    if scheduled and snapshots and not result["complete"]:
+        from .pipeline_coverage import confirmed_captures
+
+        ids = confirmed_captures(config.family, snapshots, control.cases())
+        if ids:
+            result.update(status="PARTIAL", confirmed_input_ids=ids)
     return result
+
+
+def _stored_captures(control, batch):
+    slots = {
+        (item.origin, stamp)
+        for item in batch
+        if (stamp := slot_stamp(item.producer_time)) is not None
+    }
+    return [
+        Snapshot(**json.loads(raw))
+        for origin, stamp in sorted(slots)
+        for (raw,) in control.db.execute(
+            "SELECT descriptor_json FROM capture_cache WHERE origin=? AND "
+            "json_extract(descriptor_json,'$.producer_time')>=? AND "
+            "json_extract(descriptor_json,'$.producer_time')<?",
+            (origin, stamp, (datetime.fromisoformat(stamp) + timedelta(minutes=10)).isoformat()),
+        )
+    ]
 
 
 def _with_stored_slot(batch, bronze):

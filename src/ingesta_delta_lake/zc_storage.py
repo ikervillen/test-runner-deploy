@@ -130,7 +130,11 @@ class ZcStore(DeltaStore):
             self.timings["transaction_histories_reused"] += 1
             return cached[1]
         with self.measure("transaction_log"):
-            history = super().transaction_history(table)
+            history = (
+                table.history(1)
+                if self.reuse_version and self.config.intake_path and self.read_context is None
+                else super().transaction_history(table)
+            )
         if self.reuse_version:
             self._pinned_history = (table, history)
         self.timings["commit_metadata_entries"] += len(history)
@@ -140,8 +144,20 @@ class ZcStore(DeltaStore):
         from .pipeline_read import AcceptedRead
 
         with self.measure("file_enumeration"):
+            pruning = {}
+            if self.scope and not isinstance(table, AcceptedRead):
+                pruning["file_pruning_predicate"] = [
+                    [
+                        ("origen_fenix", "=", origin),
+                        ("FECHA", ">=", datetime.fromisoformat(stamps[0])),
+                        ("FECHA", "<=", datetime.fromisoformat(stamps[-1])),
+                    ]
+                    for origin, stamps in self.scope
+                    if stamps
+                ]
             dataset = table.to_pyarrow_dataset(
-                parquet_read_options=ds.ParquetReadOptions(dictionary_columns=["origen_fenix"])
+                **pruning,
+                parquet_read_options=ds.ParquetReadOptions(dictionary_columns=["origen_fenix"]),
             )
         if (
             not isinstance(table, AcceptedRead)

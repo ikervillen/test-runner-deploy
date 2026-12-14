@@ -99,6 +99,11 @@ class Control:
                 "origin TEXT NOT NULL,sha256 TEXT NOT NULL,"
                 "descriptor_json TEXT NOT NULL,handled INTEGER NOT NULL,PRIMARY KEY(origin,sha256))"
             )
+            if config.family == "CONT_ZC" and config.intake_path:
+                self.db.execute(
+                    "CREATE INDEX IF NOT EXISTS zc_capture_clock ON capture_cache("
+                    "origin,json_extract(descriptor_json,'$.producer_time'))"
+                )
             if self.setting("capture_cache_seeded") is None:
                 with self.db:
                     for row in self.db.execute(

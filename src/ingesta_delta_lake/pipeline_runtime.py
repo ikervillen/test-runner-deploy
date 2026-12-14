@@ -647,6 +647,33 @@ class PipelineWorker:
                 {"event": "AR_DICTIONARY_RETRY", "captures": count, "reference_token": token}
             )
 
+    def release_observation_reviews(self, intake, eligible):
+        if self.lane != "live" or self.t0 is None:
+            return
+        waiting = (
+            {
+                row[0]
+                for row in intake.db.execute(
+                    "SELECT DISTINCT family FROM inputs "
+                    "WHERE state IN ('LOT_WAIT','WAITING_REVIEW')"
+                )
+            }
+            & set(LIVE_SLOT_FAMILIES)
+            & set(eligible)
+        )
+        if not waiting:
+            return
+        try:
+            snapshot = SilverSnapshot.open(self.storage)
+            for family in sorted(waiting & snapshot.manifest["controls"].keys()):
+                quality = snapshot.control(family)["meta"]["quality_hash"]
+                token = digest(["exact-delivery-review-v1", quality])
+                intake.release_review_lots(
+                    family, token, self.policy.live_batch_files, floor=self.t0
+                )
+        except (OSError, ValueError, IntegrityError, KeyError) as exc:
+            self.event({"event": "OBSERVATION_REVIEW_PIN_UNAVAILABLE", "error": str(exc)})
+
     def transform(self, cfg, executor):
         events = []
         timing = {}
@@ -688,6 +715,7 @@ class PipelineWorker:
         self.refresh_archive()
         window, captured = self.capture(intake)
         self.release_retries(intake, set())
+        self.release_observation_reviews(intake, (family for phase in phases for family in phase))
         for family in pending_families(f for phase in phases for f in phase):
             intake.release(family, "WAITING_REVIEW")
         results = {}
@@ -743,6 +771,7 @@ class PipelineWorker:
                     active_ids=tuple(i for _, cfg in active.values() for i in cfg.intake_ids),
                 )
                 self.release_retries(intake, active)
+                self.release_observation_reviews(intake, set(families) - active.keys())
                 reviews = pending_families(families)
                 for family in reviews - active.keys():
                     intake.release(family, "WAITING_REVIEW")
@@ -791,10 +820,16 @@ class PipelineWorker:
                             cfg.intake_ids
                             or cfg.reviews_only
                             or result.get("status") in {"APPLIED", "RETIRED"}
-                            or family in {"CATALOGO_PRODUCCIONES", "LISTA_RECH"}
+                            or family == "CATALOGO_PRODUCCIONES"
                         )
                     ):
                         for dependent in families[families.index(family) + 1 :]:
+                            if (
+                                self.lane == "live"
+                                and family in LIVE_SLOT_FAMILIES
+                                and dependent in LIVE_SLOT_FAMILIES
+                            ):
+                                continue
                             intake.release(dependent, "WAITING_REVIEW")
                             dirty.add(dependent)
                             dirty_since.setdefault(dependent, time.monotonic())
@@ -821,8 +856,8 @@ class PipelineWorker:
                         ready.append(
                             (
                                 not (self.lane == "history" and cfg.scheduled_lot_attempt),
-                                not (overdue >= self.policy.latency_seconds),
                                 not bool(current_operational),
+                                not (overdue >= self.policy.latency_seconds),
                                 not bool(cfg.intake_ids),
                                 first_seen,
                                 families.index(family),

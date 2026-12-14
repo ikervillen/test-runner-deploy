@@ -73,6 +73,59 @@ def test_worker_restart_preserves_lane_checkpoint_and_does_not_republish(config,
     assert worker.health()["lane"] == "live"
 
 
+@pytest.mark.parametrize("control_format", [2, 3])
+def test_rech_late_delivery_uses_scoped_cdf_and_certifies_only_accepted_files(
+    config, pipeline_config, monkeypatch, control_format
+):
+    from ingesta_delta_lake import defects_service
+    from ingesta_delta_lake.pipeline_coverage import Coverage
+    from ingesta_delta_lake.service import run
+
+    family = "LISTA_RECH"
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-25T08:00:00")
+    worker = PipelineWorker(
+        pipeline_config,
+        "live",
+        replace(config, control_format=control_format, timestamp_policy="local_naive_test_v1"),
+    )
+    worker.prepare()
+    folder = config.sources[0][1]
+    later = folder / "25112026_083000_LISTA_RECH.csv"
+    older = folder / "25112026_081000_LISTA_RECH.csv"
+    later.write_text("25/11/2026 08:30:00;0;1;13;96;12;0;;;\n", encoding="utf-8")
+    monkeypatch.setattr(defects_service, "files", lambda *_: pytest.fail("full file inventory"))
+
+    def execute(_base, _families, _stop, _stop_path, on_result, *, lane, configs, **_):
+        on_result(family, run(configs[family], runtime_owner=True, lane=lane), 0)
+
+    def cycle():
+        with closing(
+            Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+        ) as intake:
+            return worker.cycle(intake, phases=((family,),), executor=execute)[family]
+
+    assert cycle()["status"] == "APPLIED"
+    # A problem in the newest revision must not certify that slot or veto
+    # a valid delivery for an older slot processed in the same lane.
+    later.write_text("25/11/2026 08:30:00;0;1;13;96;99;0;;;\n", encoding="utf-8")
+    assert cycle()["status"] in {"PARTIAL", "BLOCKED"}
+    older.write_text("25/11/2026 08:10:00;0;1;13;96;12;0;;;\n", encoding="utf-8")
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        window, _ = worker.capture(intake)
+        delayed = worker.selected_config(intake, family, window, backlog=True)
+        assert delayed.intake_ids
+        result, seconds = worker.transform(delayed, execute)
+        worker.record(intake, delayed, result, seconds)
+    assert result["status"] == "PARTIAL" and len(result["confirmed_input_ids"]) == 1
+    silver = SilverSnapshot.open(worker.storage)
+    owner = Coverage(worker.storage.exchange / "silver", silver.manifest["coverage_root"])
+    assert owner.lookup(family, "AV21", "2026-11-25T08:10:00")[2] == "data"
+    assert owner.lookup(family, "AV21", "2026-11-25T08:30:00")[2] == "pending"
+    assert silver.table(family).to_pyarrow_table()["INSPECC"].to_pylist() == [96, 96]
+
+
 def test_ar_discovery_frontier_survives_restart_without_scheduled_csv(config, pipeline_config):
     worker = PipelineWorker(pipeline_config, "live", config)
     worker.prepare()

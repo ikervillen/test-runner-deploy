@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .common import IntegrityError, digest
+from .common import LIVE_SLOT_FAMILIES, IntegrityError, digest
 from .pipeline_lot_index import LOT_SCHEMA, LotIndex, checked_json, valid_hash
 from .pipeline_publications import immutable_json
 from .runtime import atomic_json
@@ -387,7 +387,7 @@ class LotJournal:
                     # A failed family must not hide newly arrived files of the same block.
                     # Existing captures stay deferred until their scheduled retry.
                     selected.append(replace(item, audit=False))
-            elif item.family in {"LISTA_AR", "LISTA_RECH"} and state in {
+            elif item.family in {*LIVE_SLOT_FAMILIES, "LISTA_AR"} and state in {
                 "PUBLISHED",
                 "WAITING_HOUR_RETRY",
                 "WAITING_HISTORY_REVIEW",
@@ -515,9 +515,18 @@ class LotJournal:
         return completed, reviewed
 
     def _advance_live(self, policy, stamp, active, completed, reviewed, archive_enabled):
-        for row in self.db.execute(
-            "SELECT * FROM lots WHERE state!='ARCHIVED_CONFIRMED'"
-        ).fetchall():
+        if archive_enabled:
+            rows = self.db.execute("SELECT * FROM lots WHERE state!='ARCHIVED_CONFIRMED'")
+        else:
+            # With no archival deadline, settled lots change only when their
+            # members change or their single scheduled retry becomes due.
+            rows = self.db.execute(
+                "SELECT * FROM lots WHERE lot_id IN ("
+                "SELECT lot_id FROM lot_publication_changes UNION SELECT lot_id FROM lots "
+                "WHERE state='WAITING_HOUR_RETRY' AND retry_used=0 AND retry_at<=?)",
+                (stamp.isoformat(),),
+            )
+        for row in rows.fetchall():
             units = self.members(row["lot_id"])
             if not units:
                 continue
@@ -569,7 +578,10 @@ class LotJournal:
                     state = "WAITING_HISTORY_REVIEW" if row["retry_used"] else "WAITING_HOUR_RETRY"
                 else:
                     state = "PUBLISHED"
-                self.db.execute("UPDATE lots SET state=? WHERE lot_id=?", (state, row["lot_id"]))
+                if state != row["state"]:
+                    self.db.execute(
+                        "UPDATE lots SET state=? WHERE lot_id=?", (state, row["lot_id"])
+                    )
 
     def publish(self, storage):
         if self.intake.lane == "history":

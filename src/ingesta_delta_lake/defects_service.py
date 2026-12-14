@@ -85,7 +85,8 @@ def process(
     # Technical recovery has priority over intake; an unavailable new CSV must
     # never prevent reconciliation of an already prepared/committed operation.
     recovered, recovery_count = reconcile_pending(config, control, store_class)
-    captured = control.captured_inputs()
+    scoped_live = lane == "live" and config.intake_path is not None
+    captured = control.captured_inputs(scoped=scoped_live)
     snapshots, verified = [], set()
     with input_scan(config, control) as due:
         if due:
@@ -109,8 +110,7 @@ def process(
                 for snapshot in orphan_captures(config, captured):
                     control.receipts(attempt, [snapshot])
                     captured[(snapshot.origin, snapshot.sha256)] = snapshot
-    consumed = control.consumed_inputs()
-    scoped_live = lane == "live" and config.intake_path is not None
+    consumed = control.consumed_inputs(scoped=scoped_live)
     # The independent live scheduler already chose the Bronze captures for this turn.
     # In particular, captures with no filename hour still need a turn of their own.
     queue = captured
@@ -235,7 +235,7 @@ def process(
         status = "APPLIED" if wrote else "NO_CHANGE" if snapshots else "NO_INPUTS"
     if stopped:
         status = "STOPPED_AFTER_BATCH"
-    acknowledged = control.consumed_inputs()
+    acknowledged = control.consumed_inputs(scoped=scoped_live)
     if scoped_live:
         handled = [s for s in snapshots if (s.origin, s.sha256) in acknowledged]
         marks = live_slot_marks(handled)
@@ -246,9 +246,18 @@ def process(
     # windows in this family's control queue cannot delay that confirmation.
     counted = snapshots if scoped_live else pending
     remaining = [s for s in counted if (s.origin, s.sha256) not in acknowledged]
+    confirmed = {}
+    if scoped_live and not remaining and not stopped and not result["complete"]:
+        from .pipeline_coverage import confirmed_captures
+
+        ids = confirmed_captures(config.family, handled, control.cases())
+        if ids:
+            status = "PARTIAL"
+            confirmed["confirmed_input_ids"] = ids
     return {
         **result,
         **totals,
+        **confirmed,
         "status": status,
         "complete": result["complete"] and not stopped,
         "quality_complete": result["complete"],
@@ -325,8 +334,14 @@ def process_batch(
     from .reviews import process as process_reviews
 
     process_reviews(config, control)
-    bounded_rech = control.compact and config.family == "LISTA_RECH"
     inputs = sorted({(s.origin, s.sha256) for s in snapshots})
+    store.cdf_append = bool(
+        config.pipeline_lane == "live"
+        and config.intake_path
+        and config.change_data_feed
+        and not config.archive_context
+    )
+    bounded_rech = (control.compact or store.cdf_append) and config.family == "LISTA_RECH"
 
     def recovery_fingerprint(cases):
         return digest(
@@ -355,14 +370,21 @@ def process_batch(
         parsed, model, exact_periods=bounded_rech, inspection_signatures=plan_scope is not None
     )
     store.set_scope(scope)
-    before_files = files(store.table())
     from .pipeline_retired import logical_rows
 
-    published_rows = logical_rows(control, store.table())
-    control.ensure_inspection_index(
-        store.table().version() if store.table() is not None else None, published_rows
+    table = store.table()
+    before_files = None if store.cdf_append else files(table)
+    pinned_version = table.version() if table is not None else None
+    old_count = (
+        json.loads(control.setting("mia_confirmed_rows") or "null") if store.cdf_append else None
     )
-    version, existing = store.read()
+    published_rows = (
+        old_count[1]
+        if old_count is not None and old_count[0] == pinned_version
+        else logical_rows(control, table)
+    )
+    control.ensure_inspection_index(pinned_version, published_rows)
+    version, existing = store.read(table) if table is not None else (None, {})
     if control.setting("last_version") not in (None, str(version)):
         raise IntegrityError(f"El snapshot {config.family} no coincide con su control")
     inserts, issues, matches = model.decide(parsed, existing, *control.held())
@@ -419,8 +441,12 @@ def process_batch(
     }
     if plan_scope is not None:
         prepared["inspection_plan"] = list(plan_scope)
+    if store.cdf_append:
+        prepared["cdf_append"] = True
+        prepared["published_rows_after"] = published_rows + len(inserts)
     if bounded_rech:
-        prepared["before_files_hash"] = digest(before_files)
+        if before_files is not None:
+            prepared["before_files_hash"] = digest(before_files)
         prepared["inspection_groups_from_confirmed_rows"] = True
     else:
         prepared.update(before_files=before_files, inspection_groups=groups)

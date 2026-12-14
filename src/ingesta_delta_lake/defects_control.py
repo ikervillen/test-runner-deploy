@@ -105,8 +105,8 @@ class DefectsControl(Control):
                     ],
                 )
 
-    def consumed_inputs(self):
-        if self.compact:
+    def consumed_inputs(self, *, scoped=False):
+        if self.compact or scoped:
             from .input_queue import Consumed
 
             return Consumed(self.db)
@@ -171,9 +171,9 @@ class DefectsControl(Control):
                     (snapshots[-1].origin,),
                 )
 
-    def captured_inputs(self):
+    def captured_inputs(self, *, scoped=False):
         """Receipts are also the durable queue; include files no longer in /input."""
-        if self.compact:
+        if self.compact or scoped:
             from .input_queue import Captures
 
             return Captures(self.db)
@@ -340,6 +340,12 @@ class DefectsControl(Control):
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(version),),
             )
+            if prepared.get("cdf_append") and "published_rows_after" in prepared:
+                self.db.execute(
+                    "INSERT INTO settings VALUES('mia_confirmed_rows',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (canonical([version, prepared["published_rows_after"]]),),
+                )
             if "read_scope" not in prepared:
                 # Legacy full snapshots are needed only for the initial migration.
                 # Scoped batches keep their audit in prepared_json and update the

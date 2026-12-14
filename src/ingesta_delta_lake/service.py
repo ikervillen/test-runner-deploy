@@ -64,6 +64,8 @@ def _apply(
         store.read_context = previous_context
         if config.family == "CONT_ZC":
             store.set_scope(previous_zc_scope)
+        elif config.family in {"LISTA_RECH", "LISTA_DEFECTOS"}:
+            store.invalidate_append_table()
 
 
 def _confirm_prepared(control, batch_id, version, prepared, rows):
@@ -85,6 +87,9 @@ def _apply_pinned(config, control, store, batch):
             raise IntegrityError("Unsupported scoped intention")
         store.set_scope(prepared["read_scope"])
     scoped_mia = scoped and not scoped_zc
+    if scoped_mia:
+        store.cdf_append = prepared.get("cdf_append") is True
+    cdf_mia = scoped_mia and store.cdf_append
     content_hash = config.contract.content_hash
     operation = batch["operation_id"]
     _check_evidence(config, prepared)
@@ -92,7 +97,7 @@ def _apply_pinned(config, control, store, batch):
     if scoped_mia:
         from .mia_scope import verify_files
     version, rows = store.read(table)
-    latest_only = scoped_zc and batch["state"] == "PREPARED"
+    latest_only = cdf_mia or scoped_zc
     history = (table.history(1) if latest_only else table.history()) if table else []
     commits = [h for h in history if h.get("ingesta_operation_id") == operation]
     if len(commits) > 1:
@@ -108,7 +113,9 @@ def _apply_pinned(config, control, store, batch):
             or content_hash(rows) != prepared["after_hash"]
         ):
             raise IntegrityError("No se puede reconciliar el resultado del commit pendiente")
-        if scoped_mia:
+        if cdf_mia:
+            store.verify_append(table, committed, prepared)
+        elif scoped_mia:
             verify_files(table, prepared, after=True)
         elif scoped_zc:
             store.verify_commit(table, table.version(), prepared)
@@ -118,7 +125,7 @@ def _apply_pinned(config, control, store, batch):
         raise IntegrityError(
             "Resultado incierto: cambió el destino sin evidencia de esta operación"
         )
-    if scoped_mia:
+    if scoped_mia and not cdf_mia:
         verify_files(table, prepared, after=False)
     if not prepared["inserts"] and not prepared.get("updates"):
         _confirm_prepared(control, batch["batch_id"], version, prepared, rows)
@@ -137,17 +144,21 @@ def _apply_pinned(config, control, store, batch):
             store.apply_changes(prepared["inserts"], prepared["updates"], operation, version)
         else:
             store.insert(prepared["inserts"], operation, version)
+        if cdf_mia:
+            store.invalidate_append_table()
         table = store.table()
         after_version, after = store.read(table)
         expected = 0 if version is None else version + 1
-        history = (table.history(1) if scoped_zc else table.history()) if table else []
+        history = (table.history(1) if scoped_zc or cdf_mia else table.history()) if table else []
         if (
             after_version != expected
             or content_hash(after) != prepared["after_hash"]
             or not any(h.get("ingesta_operation_id") == operation for h in history)
         ):
             raise IntegrityError("La confirmación Delta no corresponde a la intención preparada")
-        if scoped_mia:
+        if cdf_mia:
+            store.verify_append(table, expected, prepared)
+        elif scoped_mia:
             verify_files(table, prepared, after=True)
         elif scoped_zc:
             store.verify_commit(table, table.version(), prepared)
