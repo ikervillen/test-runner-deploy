@@ -87,6 +87,13 @@ def main(argv=None):
     native.add_argument("--root", type=Path, required=True)
     native.add_argument("--destination", type=Path, required=True)
     native.add_argument("--max-bytes", type=int, default=1_000_000_000)
+    cutover = commands.add_parser("commit-native-sqlite")
+    cutover.add_argument(
+        "--root",
+        type=Path,
+        required=True,
+        help="Gold volume. Verifies SQLite, switches readers, then deletes Delta and Parquet.",
+    )
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--root", type=Path, required=True)
     maintain.add_argument(
@@ -178,6 +185,10 @@ def main(argv=None):
             from .sqlite_migration import stage
 
             result = stage(args.root, args.destination, max_bytes=args.max_bytes)
+        elif args.command == "commit-native-sqlite":
+            from .sqlite_migration import commit
+
+            result = commit(args.root)
         elif args.command == "maintain":
             from .maintenance import maintain
 

@@ -490,36 +490,41 @@ class SQLitePublisher:
                     raise IntegrityError(
                         "Repeating a native Gold operation produced different rows"
                     )
-                return {"status": "UNCHANGED", "publication_id": operation}
-            if (
+                outcome = {"status": "UNCHANGED", "publication_id": operation}
+            elif (
                 previous
                 and not effects
                 and (previous["coverage"], previous["config_id"]) == (coverage, config_id)
             ):
-                return {"status": "UNCHANGED", "publication_id": previous["publication_id"]}
-            manifest = {
-                "schema_id": "fenix-gold-sqlite-v1",
-                "storage": "sqlite",
-                "generation": generation,
-                "publication_id": operation,
-                "input_publication_id": snapshot.publication_id,
-                "previous_publication_id": previous["publication_id"] if previous else None,
-                "config_id": config_id,
-                "created_at": stamp,
-                "coverage": coverage,
-                "environment": self.environment,
-                "plant": self.plant,
-                "contract": {"version": CONTRACT_VERSION, "id": contract_id()},
-                "tables": [refs[name] for name in sorted(refs)],
-                "dependencies": [],
-            }
-            manifest["manifest_hash"] = digest(manifest)
-            db.execute(
-                "INSERT INTO pins VALUES(?,?,?)", (generation, operation, canonical(manifest))
-            )
-            if generation > 2:
-                for name in ordered():
-                    db.execute(f"DELETE FROM {_quoted(name)} WHERE dead<=?", (generation - 1,))
-                db.execute("DELETE FROM pins WHERE generation<?", (generation - 1,))
-            self.failpoint("promoted")
-        return {"status": "PUBLISHED", "publication_id": operation, "changes": effects}
+                outcome = {"status": "UNCHANGED", "publication_id": previous["publication_id"]}
+            else:
+                manifest = {
+                    "schema_id": "fenix-gold-sqlite-v1",
+                    "storage": "sqlite",
+                    "generation": generation,
+                    "publication_id": operation,
+                    "input_publication_id": snapshot.publication_id,
+                    "previous_publication_id": previous["publication_id"] if previous else None,
+                    "config_id": config_id,
+                    "created_at": stamp,
+                    "coverage": coverage,
+                    "environment": self.environment,
+                    "plant": self.plant,
+                    "contract": {"version": CONTRACT_VERSION, "id": contract_id()},
+                    "tables": [refs[name] for name in sorted(refs)],
+                    "dependencies": [],
+                }
+                manifest["manifest_hash"] = digest(manifest)
+                db.execute(
+                    "INSERT INTO pins VALUES(?,?,?)", (generation, operation, canonical(manifest))
+                )
+                if generation > 2:
+                    for name in ordered():
+                        db.execute(f"DELETE FROM {_quoted(name)} WHERE dead<=?", (generation - 1,))
+                    db.execute("DELETE FROM pins WHERE generation<?", (generation - 1,))
+                self.failpoint("promoted")
+                outcome = {"status": "PUBLISHED", "publication_id": operation, "changes": effects}
+        from .sqlite_migration import sweep_if_retired
+
+        sweep_if_retired(self.root)
+        return outcome

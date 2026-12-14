@@ -13,7 +13,13 @@ from app.gold.common import IntegrityError, atomic_json, canonical
 from app.gold.pipeline import _live_mia_references, run
 from app.gold.publications import Snapshot
 from app.gold.score_policy import ScorePolicy
-from app.gold.sqlite_migration import stage
+from app.gold.sqlite_migration import (
+    commit,
+    config_document,
+    official_payload,
+    simulator_record,
+    stage,
+)
 from app.gold.sqlite_publications import DATABASE, SQLitePublisher, SQLiteSnapshot, sqlite_envelope
 
 from .test_api import gold_api as gold_api
@@ -250,3 +256,163 @@ def test_native_moments_revise_one_sample_without_using_future_or_delta(tmp_path
     assert stats((got[0], got[1][CUT])) == pytest.approx(stats(expected), rel=1e-13)
     assert got[1][CUT]["A"]["sets"] == expected[1]["A"]["sets"]
     assert telemetry["mia_reference_index"]["parquet_candidates"] == 0
+
+
+def test_commit_keeps_files_when_t0_is_absent(tmp_path, monkeypatch):
+    monkeypatch.delenv("FENIX_LIVE_T0", raising=False)
+    root = tmp_path / "gold"
+    root.mkdir()
+    (root / "current.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(IntegrityError, match="T0"):
+        commit(root)
+    assert (root / "current.json").is_file()
+    assert not (root / "native-sqlite.json").exists()
+
+
+def test_missing_archive_fragment_blocks_deletion(tmp_path, gold_api, monkeypatch):
+    _, original = gold_api
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-01T00:00:00")
+    day = original / "live-archive" / "days" / "2026-11-24"
+    day.mkdir(parents=True)
+    atomic_json(
+        day / "index.json",
+        {
+            "schema_id": "gold-live-day-v1",
+            "revisions": [
+                {
+                    "id_resultado": "missing",
+                    "revision": "absent",
+                    "hour": "2026-11-24T11:00:00",
+                    "official": True,
+                    "fragment": "days/2026-11-24/missing.parquet",
+                }
+            ],
+        },
+    )
+    (original / "sentinel.parquet").write_bytes(b"keep")
+    with pytest.raises(IntegrityError, match="missing"):
+        commit(original)
+    assert (original / "current.json").is_file()
+    assert (original / "sentinel.parquet").is_file()
+    assert not (original / "native-sqlite.json").exists()
+
+
+def test_commit_deletes_delta_after_archive_revisions_and_simulator_bases(
+    tmp_path, gold_api, monkeypatch
+):
+    import json
+    import sqlite3
+    import zlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from app.gold.common import canonical, digest
+    from app.gold.compact_results import APPLICATION
+    from app.gold.live_retention import audit_revision
+
+    _, original = gold_api
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-11-01T00:00:00")
+    expected = Snapshot.open(original, scoped=True).rows("quality_scores")
+    day = original / "live-archive" / "days" / "2026-11-24"
+    day.mkdir(parents=True)
+
+    def payload(revision):
+        return json.dumps(
+            {
+                "hour": "2026-11-24T11:00:00",
+                "id_resultado": "archived-hour",
+                "revision": revision,
+                "score": {
+                    "fin": "2026-11-24T12:00:00",
+                    "id_resultado": "archived-hour",
+                    "total_penalty": 3.0,
+                },
+                "semantic": {},
+            },
+            sort_keys=True,
+        )
+
+    official, retired = payload("rev-official"), payload("rev-old")
+    pq.write_table(
+        pa.table(
+            {
+                "hour": ["2026-11-24T11:00:00", "2026-11-24T11:00:00"],
+                "id_resultado": ["archived-hour", "archived-hour"],
+                "payload": [official, retired],
+                "revision": ["rev-official", "rev-old"],
+            }
+        ),
+        day / "piece.parquet",
+    )
+    atomic_json(
+        day / "index.json",
+        {
+            "schema_id": "gold-live-day-v1",
+            "revisions": [
+                {
+                    "fragment": "days/2026-11-24/piece.parquet",
+                    "hour": "2026-11-24T11:00:00",
+                    "id_resultado": "archived-hour",
+                    "official": True,
+                    "revision": "rev-official",
+                },
+                {
+                    "fragment": "days/2026-11-24/piece.parquet",
+                    "hour": "2026-11-24T11:00:00",
+                    "id_resultado": "archived-hour",
+                    "official": False,
+                    "revision": "rev-old",
+                },
+            ],
+        },
+    )
+    (original / "configs").mkdir(exist_ok=True)
+    (original / "configs" / "cfg.json").write_text('{"score": {"w": 1}}', encoding="utf-8")
+    document = {
+        "config": None,
+        "reference": None,
+        "scope": {},
+        "score": {"id_resultado": "sim-1"},
+        "tables": {},
+    }
+    key = digest(document)
+    base = original / "simulator" / "results.sqlite"
+    base.parent.mkdir()
+    db = sqlite3.connect(base)
+    db.execute(f"PRAGMA application_id={APPLICATION}")
+    db.execute("CREATE TABLE objects(hash TEXT PRIMARY KEY, payload BLOB NOT NULL)")
+    db.execute(
+        "CREATE TABLE results(result_id TEXT PRIMARY KEY, production TEXT, start TEXT, "
+        "cut TEXT, state TEXT, publication TEXT, revision TEXT)"
+    )
+    db.execute("CREATE TABLE applied(singleton INTEGER PRIMARY KEY, publication TEXT)")
+    db.execute("INSERT INTO objects VALUES(?,?)", (key, zlib.compress(canonical(document))))
+    db.execute(
+        "INSERT INTO results VALUES(?,?,?,?,?,?,?)",
+        ("sim-1", "p", "2026-11-24T10:00:00", None, "READY", "pub", key),
+    )
+    db.execute("INSERT INTO applied VALUES(1,?)", ("pub",))
+    db.commit()
+    db.close()
+    done = commit(original)
+    assert done["status"] == "RETIRED"
+    assert done["t0"] == "2026-11-01T00:00:00"
+    assert done["within_budget"] is True
+    assert done["deleted_bytes"] > 0
+    assert done["remaining_bytes"] <= 2 * 1024**3
+    assert not list(original.rglob("*.parquet"))
+    assert not (original / "current.json").exists()
+    assert not (original / "publications").exists()
+    assert not base.exists()
+    assert (original / "native-sqlite.json").is_file()
+    assert (original / DATABASE).is_file()
+    kept = Snapshot.open(original).rows("quality_scores")
+    assert sorted(kept, key=canonical) == sorted(expected, key=canonical)
+    assert official_payload(original, "archived-hour")["score"]["total_penalty"] == 3.0
+    assert audit_revision(original, "rev-old")["score"]["total_penalty"] == 3.0
+    assert simulator_record(original, "sim-1")["publication"] == "pub"
+    assert config_document(original, "cfg")["score"]["w"] == 1
+    again = commit(original)
+    assert again["status"] == "NATIVE"
+    assert again["remaining_bytes"] <= done["remaining_bytes"]

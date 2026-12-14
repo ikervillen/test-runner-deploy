@@ -130,6 +130,16 @@ def capture_operation(root: Path, *, result_ids=None, hours=None, budget: int = 
 def migrate(root: Path, *, budget: int = BUDGET) -> dict:
     """Follow acknowledged publications and apply only changes to archived closures."""
     root = Path(root)
+    from .publications import native_active
+
+    if native_active(root):
+        return {
+            "status": "NATIVE",
+            "exported": 0,
+            "archive_bytes": 0,
+            "persisted_ids": [],
+            "remaining": 0,
+        }
     started = perf_counter()
     if budget < 1:
         raise IntegrityError("Archive budget must be positive")
@@ -588,6 +598,11 @@ def _archive_records(root: Path) -> list[dict]:
 
 
 def _fragments(root: Path) -> list[dict]:
+    from .sqlite_migration import all_payloads
+
+    stored = all_payloads(root)
+    if stored is not None:
+        return stored
     return [_load_fragment(root, row) for row in _day_rows(root)]
 
 
@@ -1049,6 +1064,29 @@ def _page(
 def compact_detail(
     root: Path, result: str, floor: datetime, cutoff: datetime, *, require_ready: bool = True
 ):
+    from .publications import native_active
+
+    if native_active(root):
+        from .sqlite_migration import official_payload
+
+        record = official_payload(root, result)
+        if record is None or not _open_after(record, floor, cutoff):
+            return None
+        from .live_archive import presented_detail
+
+        semantic = record.get("semantic") or {}
+        coverage = semantic.get("coverage") or []
+        return {
+            **presented_detail(
+                envelope(root)[1]["publication_id"],
+                record["score"],
+                coverage[0] if coverage else None,
+                semantic.get("reference"),
+                semantic.get("details"),
+                _configuration(root, record["score"].get("config_id")),
+            ),
+            "source": "sqlite",
+        }
     if require_ready and not reader_ready(root):
         return None
     official = _official_row(root, result)
@@ -1084,9 +1122,18 @@ def _configuration(root: Path, config_id: str | None):
     if not config_id or not valid_id(config_id):
         return None
     path = root / "configs" / f"{config_id}.json"
-    if not path.is_file():
-        return None
-    payload = read_json(path)
+    if path.is_file():
+        payload = read_json(path)
+    else:
+        from .publications import native_active
+
+        if not native_active(root):
+            return None
+        from .sqlite_migration import config_document
+
+        payload = config_document(root, config_id)
+        if payload is None:
+            return None
     if digest([payload.get("score"), payload.get("catalogs")]) != config_id:
         return None
     return payload

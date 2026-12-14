@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from functools import cache
+from pathlib import Path
 from time import monotonic
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -545,6 +546,16 @@ def simulate(settings, publication, result, changes, *, reads=None, moment=None)
 
 
 def _compact_comparison(settings, publication, result, changes):
+    from .publications import native_active
+
+    root = Path(settings.resolved_gold_root)
+    if native_active(root):
+        from .compact_results import replay
+        from .sqlite_migration import simulator_record
+
+        record = simulator_record(root, result)
+        if record is not None and record["publication"] == publication:
+            return replay(record, changes)
     path = getattr(settings, "gold_compact_results", None)
     if path is None or not path.is_file():
         return None

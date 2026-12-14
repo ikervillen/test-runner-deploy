@@ -216,11 +216,13 @@ def archive(
             "INVALID_ARCHIVE_PUBLICATION", "Publicación inválida.", status_code=422
         )
     end = min(cutoff, before) if before else cutoff
-    compact = compact_page(
-        Path(settings.resolved_gold_root), floor, end, cutoff, shift_count=shift_count
-    )
-    if compact is not None and publication_id in {None, compact["publication"]}:
-        return compact
+    root = Path(settings.resolved_gold_root)
+    from .publications import native_active
+
+    if not native_active(root):
+        compact = compact_page(root, floor, end, cutoff, shift_count=shift_count)
+        if compact is not None and publication_id in {None, compact["publication"]}:
+            return compact
     latest = query_live(settings, reads=reads)
     q = (
         query_live(settings, publication_id, reads=reads)
@@ -282,7 +284,7 @@ def archive(
                 )
             )
             start = stop
-        return dict(
+        page = dict(
             t0=floor,
             eligible_until=cutoff,
             publication=q.snapshot.publication_id,
@@ -290,6 +292,11 @@ def archive(
             shifts=shifts,
             next_before=first if first > shift_start(floor) else None,
         )
+        if native_active(root):
+            from .sqlite_migration import attach_archived
+
+            page = attach_archived(root, page, floor, end, cutoff)
+        return page
 
     return cache.get_or_compute(
         (
