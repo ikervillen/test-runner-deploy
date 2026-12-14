@@ -70,6 +70,13 @@ def main(argv=None):
     archive_accredit.add_argument("--root", type=Path, required=True)
     archive_inventory = commands.add_parser("archive-inventory")
     archive_inventory.add_argument("--root", type=Path, required=True)
+    compact = commands.add_parser("compact-results")
+    compact.add_argument("--root", type=Path, required=True)
+    compact.add_argument("--target", type=Path, required=True)
+    compact.add_argument("--hours", type=int, default=8)
+    compact.add_argument("--until", type=datetime.fromisoformat)
+    compact.add_argument("--max-bytes", type=int, default=1_000_000_000)
+    compact.add_argument("--until-complete", action="store_true")
     maintain = commands.add_parser("maintain")
     maintain.add_argument("--root", type=Path, required=True)
     maintain.add_argument(
@@ -133,6 +140,20 @@ def main(argv=None):
             from .live_retention import inventory
 
             result = inventory(args.root)
+        elif args.command == "compact-results":
+            from .compact_results import migrate
+
+            while True:
+                result = migrate(
+                    args.root,
+                    args.target,
+                    hours=args.hours,
+                    max_bytes=args.max_bytes,
+                    until=args.until,
+                )
+                if not args.until_complete or result["status"] != "PARTIAL":
+                    break
+                print(json.dumps(result, sort_keys=True), file=sys.stderr, flush=True)
         elif args.command == "maintain":
             from .maintenance import maintain
 

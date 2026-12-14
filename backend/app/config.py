@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     data_root: Path
     data_backend: Literal["legacy", "gold"] = "legacy"
     gold_root: Path | None = None
+    gold_compact_results: Path | None = None
     gold_history_root: Path | None = None
     gold_live_timezone: str = "Europe/Madrid"
     gold_history_enabled: bool = True

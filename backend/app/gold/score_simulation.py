@@ -534,6 +534,8 @@ def simulate(settings, publication, result, changes, *, reads=None, moment=None)
     ensure_hour_not_withdrawn(settings, q, result, reads=reads)
     right = eligible_cutoff(settings, moment or datetime.now(UTC))
     score, scope = hourly_result(q, result, right, floor)
+    if compact := _compact_comparison(settings, publication, result, changes):
+        return compact
     return _simulate(
         q,
         result,
@@ -543,6 +545,18 @@ def simulate(settings, publication, result, changes, *, reads=None, moment=None)
         lambda name, field, value: _by_key(q, name, field, value),
         lambda key: configuration(q.snapshot.root, key),
     )
+
+
+def _compact_comparison(settings, publication, result, changes):
+    path = getattr(settings, "gold_compact_results", None)
+    if path is None or not path.is_file():
+        return None
+    from .compact_results import read, replay
+
+    record = read(path, result)
+    if record is None or record["publication"] != publication:
+        return None
+    return replay(record, changes)
 
 
 def _simulate(
@@ -557,6 +571,7 @@ def _simulate(
     official=None,
     allow_reweight=False,
     line=None,
+    select_window=None,
 ):
     if (
         scope["estado"] != "READY"
@@ -572,7 +587,7 @@ def _simulate(
     ):
         raise conflict("El cierre no tiene un score completo acreditado.")
     if official is None:
-        official = _by_key(q, "quality_score_components", "id_resultado", result)
+        official = lookup("quality_score_components", "id_resultado", result)
     by_name = {row["componente"]: row for row in official}
     expected = _score_components(score["formula_version"], score.get("reference_id"))
     if set(by_name) != expected or len(by_name) != len(official):
@@ -611,16 +626,23 @@ def _simulate(
         component_coverage={},
     )
     coverage = arguments["component_coverage"]
+    if select_window is None:
+
+        def select_window(table, keys):
+            return _window_rows(q, table, keys)
+
     if "MIA" in missing:
-        arguments["mia"], arguments["reference"] = _mia_inputs(q, window, by_name, score, lookup)
+        arguments["mia"], arguments["reference"] = _mia_inputs(
+            select_window, window, by_name, score, lookup
+        )
     else:
         coverage["MIA"] = "MIA_NOT_APPLICABLE"
     if missing - {"MIA", "ZC"}:
-        arguments["ar"] = _ar_inputs(q, window, by_name)
+        arguments["ar"] = _ar_inputs(select_window, window, by_name)
     else:
         coverage["AR"] = "AR_NOT_APPLICABLE"
     if "ZC" in missing:
-        arguments["zc"] = _zc_inputs(q, window, by_name, result)
+        arguments["zc"] = _zc_inputs(select_window, window, by_name, result, lookup)
         if line is None:
             arguments["line"] = _one(lookup("productions", "id_produccion", window.production_id))[
                 "linea"
@@ -645,10 +667,9 @@ def _simulate(
     return _comparison(q, score, official, _totals(combined, proposal), list(combined.values()))
 
 
-def _mia_inputs(q, window, by_name, score, lookup):
+def _mia_inputs(select_window, window, by_name, score, lookup):
     exposure = _one(
-        _window_rows(
-            q,
+        select_window(
             "mia_window_exposures",
             {
                 **window.key,
@@ -656,8 +677,7 @@ def _mia_inputs(q, window, by_name, score, lookup):
             },
         )
     )
-    amounts = _window_rows(
-        q,
+    amounts = select_window(
         "mia_window_bases",
         {
             **window.key,
@@ -676,10 +696,9 @@ def _mia_inputs(q, window, by_name, score, lookup):
     )
 
 
-def _ar_inputs(q, window, by_name):
+def _ar_inputs(select_window, window, by_name):
     ar_exposure = _one(
-        _window_rows(
-            q,
+        select_window(
             "ar_window_exposures",
             {
                 **window.key,
@@ -692,8 +711,7 @@ def _ar_inputs(q, window, by_name):
         for key in SCORE_COMPONENTS - {"MIA", "ZC"}
     ):
         raise conflict("Los componentes AR no comparten la base oficial acreditada.")
-    ar_amounts = _window_rows(
-        q,
+    ar_amounts = select_window(
         "ar_window_bases",
         {
             **window.key,
@@ -703,11 +721,10 @@ def _ar_inputs(q, window, by_name):
     return {"exposure": ar_exposure, "amounts": ar_amounts}
 
 
-def _zc_inputs(q, window, by_name, result):
-    zc_detail = _one(_by_key(q, "zc_score_details", "id_resultado", result))
+def _zc_inputs(select_window, window, by_name, result, lookup):
+    zc_detail = _one(lookup("zc_score_details", "id_resultado", result))
     zc = _one(
-        _window_rows(
-            q,
+        select_window(
             "zc_window_bases",
             {
                 **{key: value for key, value in window.key.items() if key != "id_produccion"},
