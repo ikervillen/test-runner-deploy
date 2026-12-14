@@ -3,18 +3,21 @@
 import base64
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.dataset as ds
+from app.config import Settings
 from app.domain.score_math import _aql_band_score, _dar_score, _zero_aql_score
-from app.gold.common import digest, read_json
+from app.gold.common import digest, live_epoch, read_json
 from app.gold.evidence import Evidence
 from app.gold.independent_inputs import ar_reference_controls
-from app.gold.metrics import AR_CATEGORIES
+from app.gold.lanes import _clip, canonical_hour
+from app.gold.metrics import AR_CATEGORIES, Window
 from app.gold.publications import Snapshot
 
 from ingesta_delta_lake.ar_storage import ar_silver_pin
@@ -148,8 +151,62 @@ def original_configuration(root, expected, score):
         return None
 
 
+def expected_live_closures(snapshot, right):
+    """Find canonical closed hours explicitly accredited for a final score."""
+    hour = timedelta(hours=1)
+    floor = live_epoch()
+    left = (
+        max(right - 7 * hour, floor.replace(minute=0, second=0, microsecond=0))
+        if floor
+        else right - 7 * hour
+    )
+    bounds = (FIELD("period_start") >= left) & (FIELD("period_start") < right)
+    scopes = {
+        row["scope_id"]: row
+        for row in snapshot.rows(
+            "publication_scope_status",
+            expression=bounds & (FIELD("source").cast("string") == "quality_scores"),
+            file_pruning_predicate=[("period_start", ">=", left), ("period_start", "<", right)],
+            pushdown=bounds,
+            max_rows=4000,
+        )
+        if row["estado"] == "READY"
+    }
+    if not scopes:
+        return []
+    started = FIELD("fecha_inicio_operativo_zc")
+    productions = snapshot.rows(
+        "productions",
+        expression=((started < right) | (started.is_null() & (FIELD("fecha_inicio_zc") < right)))
+        & (FIELD("fecha_fin_zf").is_null() | (FIELD("fecha_fin_zf") > left)),
+        file_pruning_predicate=[
+            [("fecha_inicio_operativo_zc", "<", right)],
+            [("fecha_inicio_zc", "<", right)],
+        ],
+        max_rows=1000,
+    )
+    expected = []
+    for offset in range((right - left) // hour):
+        start = left + offset * hour
+        end = start + hour
+        owners, _ = canonical_hour(productions, start, end)
+        for identity, production in owners.items():
+            chunk = _clip(production, start, end, end)
+            if chunk is None:
+                continue
+            result = Window(identity, "HOUR", start, end, chunk.cutoff).identity
+            scope = scopes.get(result)
+            if scope is None or scope["period_end"] != chunk.cutoff:
+                continue
+            reasons = set(filter(None, (scope["reason_code"] or "").split(";")))
+            not_applicable = {"AR_NOT_APPLICABLE", "MIA_NOT_APPLICABLE", "ZC_NOT_APPLICABLE"}
+            if reasons < not_applicable:
+                expected.append({"result": result, "cutoff": chunk.cutoff})
+    return expected
+
+
 def inspect(root, case):
-    snapshot = Snapshot.open(root / "published", require_gold_contract=True)
+    snapshot = Snapshot.open(root / "published", require_gold_contract=True, scoped=True)
 
     @cache
     def pinned_source(identity):
@@ -201,7 +258,13 @@ def inspect(root, case):
         reference_checks_ok=False,
     )
     if not case:
-        return {**result, "reason": "REFERENCE_CASE_FILE_REQUIRED"}
+        zone = ZoneInfo(Settings().gold_live_timezone)
+        right = datetime.now(zone).replace(tzinfo=None, minute=0, second=0, microsecond=0)
+        return {
+            **result,
+            "reason": "REFERENCE_CASE_FILE_REQUIRED",
+            "expected_official": expected_live_closures(snapshot, right),
+        }
     scopes = case["SCOPES"]
     examples = [tuple(row) for row in case["EXAMPLES"]]
     expected_owner = case["OWNERS"]
