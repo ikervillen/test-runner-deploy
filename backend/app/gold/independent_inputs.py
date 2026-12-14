@@ -39,6 +39,12 @@ AUXILIARY = frozenset(
 )
 
 
+def _recovery_page(candidates, limit):
+    page = candidates[: max(0, limit)]
+    cursor = [page[-1][1], page[-1][0]] if page and len(page) < len(candidates) else None
+    return page, cursor
+
+
 def ar_review_intervals(cases, origin):
     spans = set()
     for case in cases:
@@ -1115,7 +1121,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             after=state.get("after"),
                             telemetry=diagnostic,
                         )
-                        priority = candidates[:RECOVERY_BATCH]
+                        priority, next_after = _recovery_page(candidates, RECOVERY_BATCH)
                         diagnostic["selected"] = len(priority)
                         diagnostic["deferred"] = len(candidates) - len(priority)
                         blocked = diagnostic["discarded"]
@@ -1125,9 +1131,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             or blocked["DEPENDENCY_UNCHANGED"]
                             or blocked["AMBIGUOUS_PRODUCTION"]
                         )
-                        if diagnostic["deferred"]:
+                        if next_after is not None:
                             state["before"] = bounds[1].isoformat()
-                            state["after"] = [priority[-1][1], priority[-1][0]]
+                            state["after"] = next_after
                         else:
                             state["before"] = bounds[0].isoformat()
                             state.pop("after", None)
@@ -1159,11 +1165,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                                 after=recent_after,
                                 telemetry=recent,
                             )
-                            priority = candidates[:RECOVERY_BATCH]
+                            priority, next_after = _recovery_page(candidates, RECOVERY_BATCH)
                             recent["selected"] = len(priority)
                             recent["deferred"] = len(candidates) - len(priority)
-                            if recent["deferred"]:
-                                doc["recent_retry_after"] = [priority[-1][1], priority[-1][0]]
+                            if next_after is not None:
+                                doc["recent_retry_after"] = next_after
                                 doc["recent_retry_cutoff"] = horizon.isoformat()
                                 doc["priority_retry_scan"] = True
                     diagnostic["next_cursor"] = state.get("before", state["end"])
@@ -1172,16 +1178,17 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 deferred_retries = [r for r in retries if r not in priority]
                 # Reserve two slots for the T0 sweep even during sustained outages.
                 retry_limit = (10 if coverage_owner is not None else 12) - len(priority)
-                doc["retry_closures"] = [*priority, *deferred_retries[:retry_limit]]
+                retry_page, _ = _recovery_page(deferred_retries, retry_limit)
+                doc["retry_closures"] = [*priority, *retry_page]
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
                     waiting
                     or (changed is None and previous and previous.document.get("ar_review_waiting"))
                 )
                 # Exclude revised but deferred hours from current-slot calculation as well.
-                if len(deferred_retries) > retry_limit or len(invalidations) > 12:
+                if len(deferred_retries) > len(retry_page) or len(invalidations) > 12:
                     doc["more_hourly_revisions"] = True
-                    for identity, start, end, target in deferred_retries[retry_limit:]:
+                    for identity, start, end, target in deferred_retries[len(retry_page) :]:
                         doc["closed_hours"].append(
                             Window(
                                 identity,
@@ -1262,30 +1269,31 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             telemetry=historical,
                         )
                         existing = {(r[1], r[0]) for r in doc["retry_closures"]}
-                        selected = sorted(
-                            {
-                                (r[1], r[0]): r
-                                for r in [*discovered, *old]
-                                if (r[1], r[0]) not in existing
-                                and (after is None or (r[1], r[0]) > tuple(after))
-                            }.items()
+                        candidates = {
+                            (r[1], r[0]): r
+                            for r in [*discovered, *old]
+                            if (r[1], r[0]) not in existing
+                            and (after is None or (r[1], r[0]) > tuple(after))
+                        }
+                        selected, next_after = _recovery_page(
+                            [candidates[key] for key in sorted(candidates)], RECOVERY_BATCH
                         )
-                        doc["retry_closures"].extend(r for _, r in selected[:RECOVERY_BATCH])
+                        doc["retry_closures"].extend(selected)
                         doc["ar_invalidations"].extend(old_invalidations[:RECOVERY_BATCH])
-                        more_old = (
-                            len(selected) > RECOVERY_BATCH
-                            or len(old_invalidations) > RECOVERY_BATCH
-                        )
+                        more_old = next_after is not None or len(old_invalidations) > RECOVERY_BATCH
                         doc["older_retry_before"] = (upper if more_old else lower).isoformat()
                         historical.update(
-                            eligible=len(selected),
-                            selected=min(RECOVERY_BATCH, len(selected)),
-                            deferred=max(0, len(selected) - RECOVERY_BATCH),
+                            eligible=len(candidates),
+                            selected=len(selected),
+                            deferred=len(candidates) - len(selected),
                             ar_invalidations=min(RECOVERY_BATCH, len(old_invalidations)),
                             next_cursor=doc["older_retry_before"],
                         )
-                        if len(selected) > 2:
-                            doc["older_retry_after"] = list(selected[RECOVERY_BATCH - 1][0])
+                        if more_old:
+                            if selected:
+                                doc["older_retry_after"] = [selected[-1][1], selected[-1][0]]
+                            elif after is not None:
+                                doc["older_retry_after"] = after
                         doc["older_retry_scan"] = more_old or lower > first_hour
                         if more_old:
                             doc["more_hourly_revisions"] = True

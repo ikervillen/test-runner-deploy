@@ -70,6 +70,25 @@ def test_independent_bridge_reads_no_active_sqlite(independent, monkeypatch):
     assert export(plan, "live", cfg).publication_id == result.publication_id
 
 
+@pytest.mark.parametrize("count", [0, 2, 3, 10, 23, 24, 25])
+def test_recovery_page_resumes_after_the_last_processed_close(count):
+    from app.gold.independent_inputs import _recovery_page
+    from app.gold.live_hours import RECOVERY_BATCH
+
+    candidates = [[f"position-{n:02}", "2026-11-25T09:00:00"] for n in range(count)]
+    page, cursor = _recovery_page(candidates, RECOVERY_BATCH)
+    assert len(page) == min(count, RECOVERY_BATCH)
+    if count <= RECOVERY_BATCH:
+        assert cursor is None
+    else:
+        assert cursor == [page[-1][1], page[-1][0]]
+        remaining = [row for row in candidates if (row[1], row[0]) > tuple(cursor)]
+        next_page, next_cursor = _recovery_page(remaining, RECOVERY_BATCH)
+        assert page + next_page == candidates
+        assert next_cursor is None
+    assert _recovery_page(candidates, 12 - RECOVERY_BATCH) == ([], None)
+
+
 def test_ar_rule_changes_evidence_with_same_silver_pin(independent, monkeypatch):
     from ingesta_delta_lake import associations
 
@@ -694,6 +713,37 @@ def test_gold_health_observes_its_owner_lock_without_waiting_on_history(independ
         worker.health()
     with portalocker.Lock(worker.root / "checkpoint/worker.lock", timeout=0):
         assert worker.health() == {"status": "STARTING", "lane": "live"}
+
+
+def test_retrying_failed_gold_keeps_its_heartbeat_unhealthy(independent, tmp_path, monkeypatch):
+    from app.gold.common import read_json
+    from app.gold.independent_runtime import Worker
+
+    plan, cfg = independent
+    worker = Worker(plan, "history", cfg, score={}, catalogs={})
+    marker = tmp_path / "heartbeat"
+    monkeypatch.setenv("FENIX_GOLD_HEARTBEAT", str(marker))
+    monkeypatch.setattr(worker.stop, "wait", lambda _: None)
+    states = []
+
+    def cycle():
+        _, stamp, state = marker.read_text(encoding="ascii").split()
+        states.append(state)
+        if len(states) == 2:
+            assert int(stamp) > 0
+            raise IndexError("list index out of range")
+        if len(states) == 3:
+            failed = read_json(worker.root / "checkpoint" / "health.json")
+            assert "Traceback (most recent call last):" in failed["traceback"]
+            assert "IndexError: list index out of range" in failed["traceback"]
+            assert int(stamp) == 0
+            worker.stop.set()
+        return {"status": "PUBLISHED", "publication_id": "test-publication"}
+
+    monkeypatch.setattr(worker, "cycle", cycle)
+    worker.run()
+    assert states == ["STARTING", "WORKING", "FAILED"]
+    assert marker.read_text(encoding="ascii").split()[-1] == "READY"
 
 
 def test_worker_spill_is_on_its_own_volume_and_recovers_only_abandoned_work(

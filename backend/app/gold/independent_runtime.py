@@ -12,6 +12,7 @@ from contextlib import nullcontext, suppress
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, time
+from traceback import format_exc
 
 import portalocker
 import pyarrow as pa
@@ -302,12 +303,12 @@ class Worker:
             return result
 
     @staticmethod
-    def _heartbeat(status):
+    def _heartbeat(status, last_success=0):
         marker = os.environ.get("FENIX_GOLD_HEARTBEAT")
         if marker:
             path = Path(marker)
             temporary = path.with_suffix(".tmp")
-            temporary.write_text(f"{os.getpid()} {int(time())} {status}\n", encoding="ascii")
+            temporary.write_text(f"{os.getpid()} {last_success} {status}\n", encoding="ascii")
             temporary.replace(path)
 
     def run(self, *, once=False):
@@ -320,11 +321,14 @@ class Worker:
             else nullcontext()
         )
         with portalocker.Lock(self.root / "checkpoint" / "worker.lock", timeout=0), commands:
+            self._heartbeat("STARTING")
             self.prepare_spill()
             cycle = 0
+            last_success = 0
             while not self.stop.is_set():
                 cycle += 1
-                self._heartbeat("WORKING")
+                if last_success:
+                    self._heartbeat("WORKING", last_success)
                 with worker_memory(self.lane, cycle) if self.lane == "live" else nullcontext():
                     try:
                         result = self.cycle()
@@ -333,6 +337,7 @@ class Worker:
                             "status": "FAILED",
                             "error_type": type(exc).__name__,
                             "error": str(exc),
+                            "traceback": format_exc(),
                         }
                         if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL:
                             result.update(
@@ -344,7 +349,12 @@ class Worker:
                             release_idle_memory()
                 result.update(lane=self.lane, time=utc_now())
                 atomic_json(self.root / "checkpoint" / "health.json", result)
-                self._heartbeat("FAILED" if result["status"] == "FAILED" else "READY")
+                if result["status"] in {"PUBLISHED", "UNCHANGED"} and result.get("publication_id"):
+                    last_success = int(time())
+                    self._heartbeat("READY", last_success)
+                else:
+                    last_success = 0
+                    self._heartbeat("FAILED" if result["status"] == "FAILED" else "NOT_READY")
                 print(canonical(result).decode("utf-8"), flush=True)
                 if once:
                     if result["status"] == "FAILED":
