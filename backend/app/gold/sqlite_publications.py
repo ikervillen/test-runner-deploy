@@ -190,6 +190,7 @@ def _pruning(name, predicates):
     """Translate only positive SQL pruning. Arrow still checks the exact expression."""
     if not predicates:
         return "", []
+
     def term(value):
         return (
             isinstance(value, (tuple, list))

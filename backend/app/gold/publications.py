@@ -120,9 +120,7 @@ def table_revisions(snapshot, *names):
     refs = (snapshot.ref(name) for name in names)
     if snapshot.manifest.get("storage") == "sqlite":
         return tuple((ref["name"], ref["operation_id"]) for ref in refs)
-    return tuple(
-        (ref["table_id"], ref["delta_version"], ref["operation_id"]) for ref in refs
-    )
+    return tuple((ref["table_id"], ref["delta_version"], ref["operation_id"]) for ref in refs)
 
 
 @dataclass(frozen=True)
