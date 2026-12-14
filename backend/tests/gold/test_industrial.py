@@ -366,7 +366,7 @@ def test_pipeline_run_auto_migrates_existing_176_store_to_six_tables(tmp_path):
 
     from .test_pipeline import CUTOFF, bundle
 
-    source_root, gold_root, config, _ = _create_legacy_176_store(tmp_path, name="auto")
+    source_root, gold_root, config, legacy = _create_legacy_176_store(tmp_path, name="auto")
     outcome = run(
         source_root,
         gold_root,
@@ -380,5 +380,8 @@ def test_pipeline_run_auto_migrates_existing_176_store_to_six_tables(tmp_path):
     snap = Snapshot.open(gold_root, require_gold_contract=True)
     assert snap.manifest["contract"]["id"] == industrial_id()
     assert {ref["name"] for ref in snap.manifest["tables"]} == set(INDUSTRIAL)
-    assert not (gold_root / "tables" / "mia_inspections").exists()
-    assert not (gold_root / "tables" / "dim_model").exists()
+    historical = Snapshot.open(
+        gold_root, publication_id=legacy["publication_id"], require_gold_contract=True
+    )
+    assert historical.rows("mia_inspections")
+    assert (gold_root / "tables" / "dim_model").is_dir()
