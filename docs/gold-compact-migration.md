@@ -18,25 +18,32 @@ if ($LASTEXITCODE -ne 0 -or !$imagen) { throw 'Imagen de Gold no identificada.' 
 $t0 = @(docker --context $contexto inspect --format '{{range .Config.Env}}{{println .}}{{end}}' $gold[0] |
     Where-Object { $_ -match '^FENIX_LIVE_T0=.+' })
 if ($LASTEXITCODE -ne 0 -or $t0.Count -ne 1) { throw 'Falta el T0 efectivo de Gold.' }
+$maxBytes = 1000000000
+if ((Get-PSDrive C).Free -lt ($maxBytes + 128MB)) { throw 'Espacio insuficiente en C: para el presupuesto indicado.' }
 
-$argsImport = @(
+$argsGold = @(
     'run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
     '--memory', '768m', '--cpus', '0.5', '--pids-limit', '64',
     '--tmpfs', '/tmp:rw,nosuid,nodev,size=64m,mode=1777',
     '--env', $t0[0], '--env', 'TMPDIR=/tmp', '--env', 'PYTHONDONTWRITEBYTECODE=1',
     '--volumes-from', "$($gold[0]):ro",
     '--mount', 'type=volume,source=fenix-gold-compact,target=/compact',
-    '--entrypoint', 'python', $imagen, '-m', 'app.gold.cli', 'compact-results',
-    '--root', '/pipelines/live/gold/published', '--target', '/compact/results.sqlite',
-    '--hours', '8', '--max-bytes', '1000000000', '--until-complete'
+    '--entrypoint', 'python', $imagen, '-m', 'app.gold.cli'
 )
-docker --context $contexto @argsImport
+$datos = @('--root', '/pipelines/live/gold/published', '--target', '/compact/results.sqlite', '--max-bytes', "$maxBytes")
+docker --context $contexto @argsGold compact-results @datos --hours 8 --until-complete
 if ($LASTEXITCODE -ne 0) { throw 'Importación detenida. El mismo comando reanuda el cursor.' }
+docker --context $contexto @argsGold compact-results-follow @datos --publications 4 --until-caught-up
+if ($LASTEXITCODE -ne 0) { throw 'Puesta al día detenida. El mismo comando reanuda la última publicación aplicada.' }
 ```
 
 `PINNED_COPY_COMPLETE` acredita la copia del pin informado. `simulator_verified` cuenta los cierres que reprodujeron el total y los pesos originales. `allocated_bytes` incluye la asignación del archivo, WAL y SHM cuando el sistema de archivos la informa. El número se mide dentro de Docker. La recuperación de espacio en C: requiere medir aparte la asignación del VHDX.
 
 El backend admite la simulación individual desde este archivo si se monta expresamente y se fija `GOLD_COMPACT_RESULTS` al archivo. Las comprobaciones de autorización, retirada y cierre siguen pasando por el lector normal. Una copia de otro pin no se usa para la publicación actual.
+
+## Alcanzar la publicación actual
+
+`compact-results-follow` toma los cambios Delta desde el último pin confirmado y se detiene cuando alcanza la publicación actual. Cada publicación se aplica en una transacción. Las revisiones efectivas y retiradas conservan su versión anterior. Los cambios exclusivamente técnicos del resultado no duplican el contenido.
 
 ## 2. Contratos y orden de retirada
 
@@ -51,6 +58,6 @@ El backend admite la simulación individual desde este archivo si se monta expre
 
 ## 3. Cambio de escritor y retirada física
 
-La fase de copia todavía no importa las revisiones que solo viven en publicaciones anteriores o en el archivo Parquet, ni sigue cambios después del pin. Antes de cambiar el escritor, hay que migrar esas revisiones y retiradas, seguir los cambios efectivos, trasladar los cursores pendientes, y acreditar que todos los lectores funcionan sin Delta.
+La copia y la puesta al día todavía no importan las revisiones que solo viven en publicaciones anteriores al pin de partida o en el archivo Parquet. Antes de cambiar el escritor, hay que migrar esas revisiones y retiradas, trasladar los cursores pendientes y acreditar que todos los lectores funcionan sin Delta.
 
 La retirada exige una conmutación reversible verificada y una prueba de recuperación con Gold reiniciado, consultas concurrentes y llegadas tardías. Después se podrán acotar los checkpoints y liberar los objetos Delta, Exchange y Silver que ya no estén alcanzados por ningún lector, escritor, referencia o lote pendiente. El resultado debe medirse por bloques físicos liberados y por crecimiento del almacén compacto. La fase de copia no autoriza la eliminación de tablas, publicaciones, checkpoints ni versiones.
