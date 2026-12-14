@@ -191,6 +191,150 @@ def _stamp(value):
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
+def test_late_bronze_denominator_certifies_a_final_gold_score(tmp_path, monkeypatch):
+    import json
+    from contextlib import closing
+
+    import pyarrow.compute as pc
+    from ingesta_delta_lake import lista_rech
+    from ingesta_delta_lake.config import Config
+    from ingesta_delta_lake.pipeline_coverage import Coverage
+    from ingesta_delta_lake.pipeline_intake import Intake
+    from ingesta_delta_lake.pipeline_policy import STORES, IndependentPipelines
+    from ingesta_delta_lake.pipeline_publications import SilverSnapshot
+    from ingesta_delta_lake.pipeline_runtime import PipelineWorker
+    from ingesta_delta_lake.service import run as ingest
+
+    from app.gold.common import read_json
+    from app.gold.evidence import attribution
+    from app.gold.silver_coverage import SlotCoverage, required_slots
+
+    native = pytest.importorskip("ingesta_delta_lake")
+    close = CUTOFF - timedelta(hours=1)
+    start = close - timedelta(hours=1)
+    monkeypatch.setenv("FENIX_LIVE_T0", start.isoformat())
+    base = industrial_evidence(
+        tmp_path / "inputs", "live", recent=True, native=native, horizon=close, window_seconds=600
+    )
+    tables = {
+        ref["name"]: base.table(ref["name"], max_rows=100000) for ref in base.manifest["tables"]
+    }
+    original = tables["LISTA_RECH"]
+    is_owner_sample = pc.equal(original["FECHA"], pa.scalar(close))
+    owner_sample = original.filter(is_owner_sample)
+    tables["LISTA_RECH"] = original.filter(pc.invert(is_owner_sample))
+    row = next(
+        r
+        for r in base.document["coverage"]
+        if r["source"] == "LISTA_RECH" and r["origin"] == "AV23"
+    )
+    row.update(
+        slot_seconds=600,
+        confirmed_slots=list(required_slots(start, close, 600))[:-1],
+    )
+    output = tmp_path / "published"
+    options = dict(
+        bundle=bundle(),
+        config=read_json(Path(__file__).parents[3] / "config/customer_score.json"),
+        cutoff=close,
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    document = {**base.document, "retry_closures": []}
+    tables.update(attribution(document, tables))
+    missing = save(base.root, document, tables, window_seconds=600, reuse=base)
+    run(missing.root, output, confirmed_input=missing, **options)
+    first = Snapshot.open(output)
+    partial = next(r for r in first.rows("quality_scores") if r["corte"] == close)
+    assert not has_official_total(partial["formula_version"])
+
+    template = json.loads(
+        (Path(native.__file__).parents[2] / "deployment/pipelines.example.json").read_text()
+    )
+    for lane in ("live", "history"):
+        template[lane] = {name: str(tmp_path / lane / name) for name in STORES}
+    plan_path = tmp_path / "pipelines.json"
+    plan_path.write_text(json.dumps(template), encoding="utf-8")
+    plan = IndependentPipelines.load(plan_path)
+    folder = tmp_path / "incoming" / "AV23"
+    folder.mkdir(parents=True)
+    cfg = Config(
+        plant="AIALA",
+        input_root=folder.parent,
+        sources=(("AV23", folder),),
+        bronze_root=plan.live.bronze,
+        silver_root=plan.live.silver,
+        control_root=plan.live.control,
+        timestamp_policy="local_naive_test_v1",
+    )
+
+    def csv_value(value):
+        return (
+            value.strftime("%d/%m/%Y %H:%M:%S")
+            if isinstance(value, datetime)
+            else str(value)
+            if value is not None
+            else ""
+        )
+
+    path = folder / close.strftime("%d%m%Y_%H%M%S_LISTA_RECH.csv")
+    path.write_text(
+        "".join(
+            ";".join(csv_value(row[k]) for k in lista_rech.FIELDS) + ";\n"
+            for row in owner_sample.to_pylist()
+        ),
+        encoding="utf-8",
+    )
+    worker = PipelineWorker(plan, "live", cfg)
+    worker.prepare()
+
+    def execute(_base, _families, _stop, _stop_path, on_result, *, lane, configs, **_):
+        on_result("LISTA_RECH", ingest(configs["LISTA_RECH"], runtime_owner=True, lane=lane), 0)
+
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        result = worker.cycle(intake, phases=(("LISTA_RECH",),), executor=execute)["LISTA_RECH"]
+        assert result["status"] == "APPLIED"
+    silver = SilverSnapshot.open(plan.live)
+    owner = Coverage(plan.live.exchange / "silver", silver.manifest["coverage_root"])
+    assert owner.lookup("LISTA_RECH", "AV23", close)[2] == "data"
+    SlotCoverage(
+        [row], seconds=600, indexed={}, tables={}, index=None, receipts=None, owner=owner
+    ).prepare(start, close)
+    tables["LISTA_RECH"] = pa.concat_tables(
+        [tables["LISTA_RECH"], silver.table("LISTA_RECH").to_pyarrow_table()]
+    )
+    tables.update(attribution(document, tables))
+    corrected = save(base.root, document, tables, window_seconds=600, reuse=missing)
+    run(corrected.root, output, confirmed_input=corrected, **options)
+    final = Snapshot.open(output)
+    score = next(
+        r for r in final.rows("quality_scores") if r["id_resultado"] == partial["id_resultado"]
+    )
+    assert has_official_total(score["formula_version"]) and score["total_penalty"] == 130.0
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (close - timedelta(minutes=59)).replace(tzinfo=UTC)
+
+    monkeypatch.setattr("app.gold.live_view.datetime", Clock)
+    query = Settings(data_root=tmp_path, data_backend="gold", gold_root=output)
+    response = TestClient(create_app(query)).get("/api/live/scores")
+    assert response.status_code == 200
+    delivered = next(
+        r
+        for h in response.json()["hours"]
+        for r in h["results"]
+        if r["result_id"] == score["id_resultado"]
+    )
+    assert delivered["state"] == "complete" and delivered["total_penalty"] == 130.0
+
+
 def _seven_positions(evidence, source, extra_defects=()):
     """One accredited position per machine. Each origin keeps a single production."""
     from ingesta_delta_lake.pipeline_rows import portable

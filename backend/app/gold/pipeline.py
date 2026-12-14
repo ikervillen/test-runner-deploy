@@ -239,6 +239,22 @@ def _component_coverage(
     return result
 
 
+def _accredited_open_cut(snapshot, production, chunk, pending, seconds):
+    """Keep the freshest complete coverage in an open hour, without advancing its close."""
+    from .common import live_epoch
+
+    floor = max(chunk.start, live_epoch() or chunk.start)
+    step = timedelta(seconds=seconds)
+    cut = chunk.cutoff
+    while cut > floor:
+        window = Window(chunk.production_id, "HOUR", chunk.start, chunk.end, cut)
+        coverage = _component_coverage(snapshot, production, window, pending)
+        if all(code.endswith("_NOT_APPLICABLE") for code in coverage.values()):
+            return lanes.HourChunk(chunk.production_id, chunk.start, chunk.end, cut)
+        cut = chunk.start + step * ((cut - chunk.start - timedelta(microseconds=1)) // step)
+    return chunk
+
+
 SCORE_TABLES = (
     "quality_scores",
     "quality_score_components",
@@ -1616,6 +1632,20 @@ def build(
     )
     if current_slot_seconds is not None:
         hour_plan = lanes.current_slot(prods, cutoff, current_slot_seconds)
+        if lane == "live" and mia_reference_mode == "live" and isinstance(snapshot, Evidence):
+            by_production = {p["id_produccion"]: p for p in prods}
+            hour_plan = [
+                _accredited_open_cut(
+                    snapshot,
+                    by_production[chunk.production_id],
+                    chunk,
+                    pending,
+                    current_slot_seconds,
+                )
+                if not chunk.facts_only and chunk.cutoff == cutoff < chunk.end
+                else chunk
+                for chunk in hour_plan
+            ]
         if isinstance(snapshot, Evidence):
             closed = set(snapshot.document.get("closed_hours", []))
             hour_plan = [

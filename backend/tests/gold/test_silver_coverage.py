@@ -713,3 +713,58 @@ def test_owner_data_certificate_covers_a_slot_the_index_has_not_seen(tmp_path):
     )
     coverage.prepare(START, stop)
     assert covers(row, hour)
+
+
+def test_newer_pending_silver_delivery_cannot_be_certified_by_old_visible_rows(tmp_path):
+    stop = START + STEP
+    row = dict(source=FAMILY, origin="AV23", estado="READY")
+    hour = Window("p", "HOUR", START, stop, stop)
+    owner = SimpleNamespace(lookup=lambda *_args: (2, "new-capture", "pending"))
+    coverage = SlotCoverage(
+        [row],
+        seconds=600,
+        indexed={},
+        tables={},
+        index=None,
+        receipts=BlankReceipts(tmp_path, 600, persist=False),
+        owner=owner,
+    )
+    coverage.slots[FAMILY, "AV23"].add(slot_number(stop, 600))
+    coverage.prepare(START, stop)
+    assert not covers(row, hour)
+    owner.lookup = lambda *_args: None
+    coverage.examined.clear()
+    coverage.prepare(START, stop)
+    assert not covers(row, hour)
+
+
+def test_open_hour_keeps_latest_credited_ten_minute_cut(monkeypatch):
+    from app.gold.lanes import HourChunk
+    from app.gold.pipeline import _accredited_open_cut
+    from app.gold.silver_coverage import SLOT_FAMILIES
+
+    monkeypatch.setenv("FENIX_LIVE_T0", START.isoformat())
+    credited = START + 2 * STEP
+    latest = START + 3 * STEP
+    coverage = [
+        {
+            "origin": "AV23",
+            "source": family,
+            "estado": "READY",
+            "confirmed_slots": list(
+                range(slot_number(START, 600) + 1, slot_number(credited, 600) + 1)
+            ),
+            "slot_seconds": 600,
+        }
+        for family in SLOT_FAMILIES
+    ]
+    coverage.append({"origin": "AV23", "source": "LISTA_AR", "estado": "READY"})
+    snapshot = SimpleNamespace(manifest={"coverage": coverage})
+    position = {"origen_fenix": "AV23", "id_produccion": "p"}
+    chunk = HourChunk("p", START, START + 6 * STEP, latest)
+    assert _accredited_open_cut(snapshot, position, chunk, [], 600).cutoff == credited
+    for row in coverage[:-1]:
+        row["confirmed_slots"].append(slot_number(latest, 600))
+    assert _accredited_open_cut(snapshot, position, chunk, [], 600).cutoff == latest
+    unaligned = HourChunk("p", START, chunk.end, latest + timedelta(minutes=5))
+    assert _accredited_open_cut(snapshot, position, unaligned, [], 600).cutoff == latest
