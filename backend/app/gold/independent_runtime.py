@@ -321,35 +321,27 @@ class Worker:
         from .live_retention import migrate
         from .maintenance import maintain_live
 
-        spare = 550.0 - self.last_cycle_seconds
-        if (
-            self.lane != "live"
-            or live_epoch() is None
-            or spare < 5
-            or monotonic() < self.maintenance_due
-            or result.get("status") not in {"PUBLISHED", "UNCHANGED"}
-            or not result.get("publication_id")
-        ):
+        if self.lane != "live" or live_epoch() is None or monotonic() < self.maintenance_due:
             return
         self.maintenance_due = monotonic() + 60
+        published = self.root / "published"
         try:
-            published = self.root / "published"
-            if self.maintenance_phase % 2 == 0 and spare >= 25:
-                status = advance(published, seconds=20, protected_clear=True)
-                result["storage_history"] = status
-                if status["status"] == "ARCHIVE_CATCHUP" and spare >= 60:
-                    result["storage_archive"] = migrate(
-                        published,
-                        budget=64,
-                        max_publications=64,
-                        seconds=20,
-                        plan=self.archive_plan,
-                    )
-                if status["status"] != "INDEPENDENT":
-                    return
+            status = advance(published, seconds=20, protected_clear=True)
+            result["storage_history"] = status
+            if status.get("status") == "ARCHIVE_CATCHUP":
+                result["storage_archive"] = migrate(
+                    published,
+                    budget=64,
+                    max_publications=64,
+                    seconds=20,
+                    plan=self.archive_plan,
+                )
+        except Exception as exc:
+            result["storage_history"] = {"status": "DEFERRED", "reason": str(exc)}
+        try:
             result["storage_maintenance"] = maintain_live(
                 self.root,
-                seconds=min(spare, 20.0),
+                seconds=20,
                 phase=self.maintenance_phase,
                 acknowledged=self.acknowledged,
             )

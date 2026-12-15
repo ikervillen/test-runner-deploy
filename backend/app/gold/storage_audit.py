@@ -19,22 +19,66 @@ from .evidence_storage import OBJECT
 from .publications import Snapshot, envelope
 
 
-def _historical_files(directory, pins, *, check=lambda: None, start_at_pin=False):
-    """Resolve the union of historical pins with one pass over Delta metadata."""
+def _historical_files(
+    directory, pins, *, check=lambda: None, start_at_pin=False, cursor=None, uri=None
+):
+    """Resolve the union of historical pins with one pass over Delta metadata.
+
+    A cursor records the last finished version. The next call continues there
+    instead of reading the same logs again.
+    """
     if not pins:
         return set()
+    directory = Path(directory)
+    pins = list(pins)
+    if (
+        cursor is not None
+        and cursor.get("vacuum_done")
+        and cursor.get("vacuum_uri") == uri
+        and cursor.get("vacuum_pins") == pins
+    ):
+        return {directory / path for path in cursor.get("vacuum_referenced", [])}
     active, referenced = {}, set()
     start = 0
-    if start_at_pin:
+    saved = cursor.get("vacuum_pins") if cursor else None
+    if (
+        cursor is not None
+        and uri
+        and cursor.get("vacuum_uri") == uri
+        and isinstance(saved, list)
+        and saved
+        and saved == pins[: len(saved)]
+        and cursor.get("vacuum_version") is not None
+    ):
+        start = int(cursor["vacuum_version"]) + 1
+        active = {key: int(value) for key, value in cursor.get("vacuum_active", {}).items()}
+        referenced = {directory / path for path in cursor.get("vacuum_referenced", [])}
+    elif start_at_pin:
         from .maintenance import _local_file
 
         start = pins[0] + 1
         baseline = DeltaTable(str(directory), version=pins[0])
         active = {
-            _local_file(uri).resolve().relative_to(directory).as_posix(): pins[0]
-            for uri in baseline.file_uris()
+            _local_file(uri_path).resolve().relative_to(directory).as_posix(): pins[0]
+            for uri_path in baseline.file_uris()
         }
+
+    def remember(version):
+        if cursor is None:
+            return
+        cursor.update(
+            vacuum_uri=uri,
+            vacuum_pins=pins,
+            vacuum_version=version,
+            vacuum_done=False,
+            vacuum_active=dict(active),
+            vacuum_referenced=sorted(
+                Path(os.path.relpath(path, directory)).as_posix() for path in referenced
+            ),
+        )
+
     for version in range(start, pins[-1] + 1):
+        remember(version - 1)
         check()
         log = directory / "_delta_log" / f"{version:020d}.json"
         if not log.is_file():
@@ -53,6 +97,12 @@ def _historical_files(directory, pins, *, check=lambda: None, start_at_pin=False
                 referenced.add(directory / file)
         active.update((file, version) for file in adds)
     referenced.update(directory / file for file in active)
+    if cursor is not None:
+        remember(pins[-1])
+        cursor["vacuum_done"] = True
+        cursor["vacuum_referenced"] = sorted(
+            Path(os.path.relpath(path, directory)).as_posix() for path in referenced
+        )
     return referenced
 
 

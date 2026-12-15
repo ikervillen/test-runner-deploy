@@ -415,6 +415,60 @@ def resume(root, path, state):
     atomic_json(path, state)
 
 
+def _bound_limits(root, head, floor, check, state, progress):
+    """Remember each finished score file. A later cycle does not read it again."""
+    import pyarrow.parquet as pq
+
+    from .maintenance import _local_file
+
+    if "bound_files" not in state:
+        table_root = within(root, head.ref("quality_scores")["uri"])
+        files = []
+        for uri in head.table("quality_scores").file_uris():
+            path = _local_file(uri)
+            if not path.is_absolute():
+                path = table_root / path
+            files.append(path.resolve().relative_to(root).as_posix())
+        state.update(bound_files=sorted(files), bound_index=0, lower=None, upper=None)
+        atomic_json(progress, state)
+    files = state["bound_files"]
+    index = int(state.get("bound_index") or 0)
+    lower = datetime.fromisoformat(state["lower"]) if state.get("lower") else floor
+    upper = datetime.fromisoformat(state["upper"]) if state.get("upper") else floor
+    while index < len(files):
+        check()
+        parquet = pq.ParquetFile(root / files[index])
+        for batch in parquet.iter_batches(batch_size=4096, columns=["inicio"]):
+            check()
+            starts = [value for value in batch.column("inicio").to_pylist() if value]
+            if starts:
+                upper = max([upper, *starts])
+                lower = min([lower, *starts])
+        index += 1
+        state.update(bound_index=index, lower=lower.isoformat(), upper=upper.isoformat())
+        atomic_json(progress, state)
+    hour = lower.replace(minute=0, second=0, microsecond=0)
+    state["next_hour"] = hour.isoformat()
+    state["end"] = (
+        upper.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+    ).isoformat()
+    state.pop("bound_files", None)
+    state.pop("bound_index", None)
+    atomic_json(progress, state)
+    return state
+
+
+def _verifying(progress: Path) -> dict:
+    saved = read_json(progress)
+    return {
+        "status": "VERIFYING",
+        "floor": saved.get("floor"),
+        "bound_index": saved.get("bound_index", 0),
+        "verified": saved.get("verified", 0),
+        "next_hour": saved.get("next_hour"),
+    }
+
+
 def advance(root: Path, *, seconds=20, floor=None, protected_clear=False):
     """Certify documented rows in bounded periods; keep the old pins on every failure."""
     from .industrial import require_free
@@ -429,76 +483,77 @@ def advance(root: Path, *, seconds=20, floor=None, protected_clear=False):
             raise TimeoutError("Historical verification budget exhausted")
 
     root = root.resolve(strict=True)
-    with _lock(root), portalocker.Lock(root / "pipeline.lock", timeout=0):
-        head = Snapshot.open(root, require_gold_contract=True, scoped=True)
-        if not is_industrial(head.manifest) or head.ref(BASES)["uri"] != BASES_URI:
-            return {"status": "MIGRATION_REQUIRED"}
-        if head.manifest.get("business_history"):
-            return {"status": "INDEPENDENT"}
-        if not protected_clear and any(
-            read_json(path).get("state") != "ACKNOWLEDGED"
-            for path in (root / "operations").glob("*.json")
+    progress = root / "history-cutover.json"
+    try:
+        with _lock(root), portalocker.Lock(root / "pipeline.lock", timeout=0):
+            try:
+                return _advance(root, floor, check, progress, protected_clear, require_free)
+            except TimeoutError:
+                if progress.is_file():
+                    return _verifying(progress)
+                raise
+    except portalocker.exceptions.LockException:
+        return {"status": "LIVE_BUSY"}
+
+
+def _advance(root, floor, check, progress, protected_clear, require_free):
+    head = Snapshot.open(root, require_gold_contract=True, scoped=True)
+    if not is_industrial(head.manifest) or head.ref(BASES)["uri"] != BASES_URI:
+        return {"status": "MIGRATION_REQUIRED"}
+    if head.manifest.get("business_history"):
+        return {"status": "INDEPENDENT"}
+    if not protected_clear and any(
+        read_json(path).get("state") != "ACKNOWLEDGED"
+        for path in (root / "operations").glob("*.json")
+    ):
+        return {"status": "PENDING_OPERATION"}
+    if progress.is_file():
+        state = read_json(progress)
+    else:
+        # The file list is the fixed ceiling. Later scores do not extend this scan.
+        state = {
+            "schema_id": SCHEMA,
+            "floor": floor.isoformat(),
+            "verified": 0,
+            "archive_target": head.publication_id,
+            "archive_generation": envelope(root)[0]["generation"] - 1,
+        }
+        atomic_json(progress, state)
+    if state["schema_id"] != SCHEMA or state["floor"] != floor.isoformat():
+        raise IntegrityError("Historical verification was started with a different T0")
+    if "next_hour" not in state:
+        state = _bound_limits(root, head, floor, check, state, progress)
+    require_free(root)
+    start, end = map(datetime.fromisoformat, (state["next_hour"], state["end"]))
+    if start < end:
+        stop = min(end, start + FLOOR_SLICE)
+        staged, count, after = _stage_period(
+            root, head, start, stop, floor, check, after=state.get("after_score")
+        )
+        _append(root, head, staged)
+        if after is None:
+            state["next_hour"] = stop.isoformat()
+        state["after_score"] = after
+        state["verified"] += count
+        atomic_json(progress, state)
+        return {"status": "VERIFYING", **state}
+    archive_root = root / "live-archive"
+    if (archive_root / "root.json").is_file() or (archive_root / "pending.json").is_file():
+        path = archive_root / "root.json"
+        cursor = read_json(path).get("cursor", {}) if path.is_file() else {}
+        if not cursor.get("complete") or (
+            cursor.get("publication_id") != state["archive_target"]
+            and cursor.get("generation", -1) < state["archive_generation"]
         ):
-            return {"status": "PENDING_OPERATION"}
-        progress = root / "history-cutover.json"
-        if progress.is_file():
-            state = read_json(progress)
-        else:
-            # The migration head is the fixed verification ceiling. Subsequent
-            # scores already write self-contained rows and cannot acquire a legacy pin.
-            scoring = head.table("quality_scores").to_pyarrow_dataset()
-            upper = floor
-            lower = floor
-            for batch in scoring.scanner(columns=["inicio"], batch_size=4096).to_batches():
-                check()
-                starts = [value for value in batch["inicio"].to_pylist() if value]
-                upper = max([upper, *starts])
-                lower = min([lower, *starts])
-            state = {
-                "schema_id": SCHEMA,
-                "floor": floor.isoformat(),
-                "next_hour": lower.replace(minute=0, second=0, microsecond=0).isoformat(),
-                "end": (
-                    upper.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-                ).isoformat(),
-                "verified": 0,
-                "archive_target": head.publication_id,
-                "archive_generation": envelope(root)[0]["generation"] - 1,
-            }
-            atomic_json(progress, state)
-        if state["schema_id"] != SCHEMA or state["floor"] != floor.isoformat():
-            raise IntegrityError("Historical verification was started with a different T0")
-        require_free(root)
-        start, end = map(datetime.fromisoformat, (state["next_hour"], state["end"]))
-        if start < end:
-            stop = min(end, start + FLOOR_SLICE)
-            staged, count, after = _stage_period(
-                root, head, start, stop, floor, check, after=state.get("after_score")
-            )
-            _append(root, head, staged)
-            if after is None:
-                state["next_hour"] = stop.isoformat()
-            state["after_score"] = after
-            state["verified"] += count
-            atomic_json(progress, state)
-            return {"status": "VERIFYING", **state}
-        archive_root = root / "live-archive"
-        if (archive_root / "root.json").is_file() or (archive_root / "pending.json").is_file():
-            path = archive_root / "root.json"
-            cursor = read_json(path).get("cursor", {}) if path.is_file() else {}
-            if not cursor.get("complete") or (
-                cursor.get("publication_id") != state["archive_target"]
-                and cursor.get("generation", -1) < state["archive_generation"]
-            ):
-                return {"status": "ARCHIVE_CATCHUP", **state}
-        staged = defaultdict(dict)
-        if not _stage_archive(root, head, state, staged, check):
-            _append(root, head, staged)
-            atomic_json(progress, state)
-            return {"status": "IMPORTING_REVISIONS", **state}
-        certificate = {"schema_id": SCHEMA, "floor": state["floor"], "verified": state["verified"]}
-        _append(root, head, staged, certificate=certificate)
-        return {"status": "INDEPENDENT", **certificate}
+            return {"status": "ARCHIVE_CATCHUP", **state}
+    staged = defaultdict(dict)
+    if not _stage_archive(root, head, state, staged, check):
+        _append(root, head, staged)
+        atomic_json(progress, state)
+        return {"status": "IMPORTING_REVISIONS", **state}
+    certificate = {"schema_id": SCHEMA, "floor": state["floor"], "verified": state["verified"]}
+    _append(root, head, staged, certificate=certificate)
+    return {"status": "INDEPENDENT", **certificate}
 
 
 def revision(root: Path, identity: str) -> dict | None:
