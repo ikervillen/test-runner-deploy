@@ -258,7 +258,7 @@ def inspect(root, case):
         reference_checks_ok=False,
     )
     if not case:
-        zone = ZoneInfo(Settings().gold_live_timezone)
+        zone = ZoneInfo(Settings(data_root=root).gold_live_timezone)
         right = datetime.now(zone).replace(tzinfo=None, minute=0, second=0, microsecond=0)
         return {
             **result,
