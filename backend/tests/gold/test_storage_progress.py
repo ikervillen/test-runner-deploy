@@ -1,3 +1,4 @@
+import json
 import os
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -166,3 +167,171 @@ def test_live_maintenance_does_not_wait_and_keeps_the_industrial_store(tmp_path)
     after = Snapshot.open(root, scoped=True)
     assert after.ref("calculation_bases")["uri"] == BASES_URI
     assert {name: after.rows(name) for name in rows} == rows
+
+
+def _industrial_pointer(root, publication, bases_uri):
+    from app.gold.common import digest
+    from app.gold.industrial import INDUSTRIAL, industrial_id
+    from app.gold.publications import MANIFEST_SCHEMA, POINTER_SCHEMA
+
+    tables = [
+        {
+            "name": name,
+            "uri": bases_uri if name == "calculation_bases" else f"tables/industrial/{name}",
+            "delta_version": 0,
+        }
+        for name in INDUSTRIAL
+    ]
+    manifest = {
+        "schema_id": MANIFEST_SCHEMA,
+        "publication_id": publication,
+        "environment": "test",
+        "plant": "AV",
+        "created_at": "2026-12-15T00:00:00+00:00",
+        "previous_publication_id": None,
+        "input_publication_id": "b" * 64,
+        "tables": tables,
+        "coverage": [],
+        "dependencies": [],
+        "source_mode": "confirmed",
+        "contract": {"id": industrial_id()},
+    }
+    hashed = digest(manifest)
+    (root / "publications").mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        root / "publications" / f"{publication}.json",
+        {**manifest, "manifest_hash": hashed},
+    )
+    atomic_json(
+        root / "current.json",
+        {
+            "schema_id": POINTER_SCHEMA,
+            "generation": 1,
+            "publication_id": publication,
+            "manifest_uri": f"publications/{publication}.json",
+            "manifest_hash": hashed,
+        },
+    )
+
+
+def _replaced_bases(root, operation, *, state="ACKNOWLEDGED"):
+    payload = root / "tables" / "calculation_bases" / "part.parquet"
+    payload.parent.mkdir(parents=True, exist_ok=True)
+    payload.write_bytes(b"x" * (1 << 20))
+    target = root / BASES_URI
+    write_deltalake(
+        target,
+        pa.table({"kept": [1]}),
+        mode="error",
+        commit_properties=CommitProperties(custom_metadata={"gold_operation_id": operation}),
+    )
+    (root / "operations").mkdir(parents=True, exist_ok=True)
+    atomic_json(
+        root / "operations" / f"bases-{operation}.json",
+        {
+            "kind": "industrial-base-blocks",
+            "state": state,
+            "operation_id": operation,
+            "verified": {"fingerprint": "0" * 64, "rows": {}},
+            "receipt": {
+                "name": "calculation_bases",
+                "uri": BASES_URI,
+                "delta_version": 0,
+                "operation_id": operation,
+            },
+            "retired_refs": [{"name": "calculation_bases", "uri": "tables/calculation_bases"}],
+        },
+    )
+    (root / "readers").mkdir(exist_ok=True)
+    return payload
+
+
+def test_accredited_bases_are_freed_while_the_reserve_is_active(tmp_path, monkeypatch):
+    root = tmp_path / "gold"
+    operation = "bases-cutover"
+    _industrial_pointer(root, operation, BASES_URI)
+    payload = _replaced_bases(root, operation)
+    atomic_json(root / "readers" / "api.json", {"publication_id": operation})
+
+    def blocked(*args, **kwargs):
+        raise AssertionError("reserve must not block deletion")
+
+    monkeypatch.setattr("app.gold.industrial.require_free", blocked)
+    released = maintain_live(root, seconds=30, phase=0)
+    assert released["status"] == "READER_PINNED"
+    assert released["recoverable_bytes"] >= 1 << 20
+    assert released["physical_bytes_released"] >= 1 << 20
+    assert released["recoverable_gib"] == round(released["recoverable_bytes"] / 1024**3, 3)
+    assert released["retained_replaced_bytes"] == 0
+    assert not payload.exists()
+    assert not payload.parent.exists()
+    table = DeltaTable(str(root / BASES_URI))
+    assert table.to_pyarrow_table().num_rows == 1
+    assert table.history(1)[0]["gold_operation_id"] == operation
+
+
+def test_pinned_or_unaccredited_bases_stay_on_disk(tmp_path):
+    root = tmp_path / "gold"
+    operation = "bases-cutover"
+    _industrial_pointer(root, operation, BASES_URI)
+    payload = _replaced_bases(root, operation)
+    atomic_json(
+        root / "publications" / "previous.json",
+        {"tables": [{"name": "calculation_bases", "uri": "tables/calculation_bases"}]},
+    )
+    atomic_json(root / "readers" / "api.json", {"publication_id": "previous"})
+    held = maintain_live(root, seconds=30, phase=0)
+    assert held["status"] == "READER_PINNED"
+    assert held["recoverable_bytes"] == 0
+    assert held["physical_bytes_released"] == 0
+    assert held["retained_replaced_bytes"] >= 1 << 20
+    assert payload.read_bytes() == b"x" * (1 << 20)
+
+    journal = root / "operations" / f"bases-{operation}.json"
+    document = json.loads(journal.read_text(encoding="utf-8"))
+    document["state"] = "PREPARED"
+    journal.write_text(json.dumps(document), encoding="utf-8")
+    (root / "readers" / "api.json").write_text(
+        json.dumps({"publication_id": operation}), encoding="utf-8"
+    )
+    waiting = maintain_live(root, seconds=30, phase=0)
+    assert waiting["recoverable_bytes"] == 0
+    assert waiting["physical_bytes_released"] == 0
+    assert payload.is_file()
+
+
+def test_upgrade_defers_the_copy_when_the_reserve_would_break(tmp_path, monkeypatch):
+    from app.gold.calculation_storage import MIGRATION, upgrade
+    from app.gold.common import digest
+    from app.gold.industrial import FREE_BYTES
+
+    root = tmp_path / "gold"
+    (root / "operations").mkdir(parents=True)
+    operation = digest([MIGRATION, "pub"])
+    journal = root / "operations" / f"bases-{operation}.json"
+    atomic_json(journal, {"state": "PREPARED", "marker": 1})
+
+    class Table:
+        def file_uris(self):
+            return []
+
+    class Current:
+        publication_id = "pub"
+
+        def ref(self, name):
+            return {"name": name, "uri": "tables/calculation_bases"}
+
+        def table(self, name):
+            return Table()
+
+    monkeypatch.setattr(
+        "app.gold.calculation_storage.shutil.disk_usage",
+        lambda path: type("Usage", (), {"free": FREE_BYTES})(),
+    )
+    assert upgrade(root, Current()) is False
+    assert json.loads(journal.read_text(encoding="utf-8"))["marker"] == 1
+    assert not (root / BASES_URI).exists()
+
+    journal.unlink()
+    assert upgrade(root, Current()) is False
+    assert list((root / "operations").glob("*.json")) == []

@@ -42,6 +42,9 @@ def _maintenance_result(status, phase, sweep):
         "phase": phase % 4,
         "files": sweep.files,
         "physical_bytes_released": sweep.physical,
+        "recoverable_bytes": sweep.recoverable,
+        "recoverable_gib": round(sweep.recoverable / 1024**3, 3),
+        "retained_replaced_bytes": sweep.retained,
     }
 
 
@@ -93,16 +96,19 @@ def _maintain_live(
 ):
     _, current = envelope(published)
     if not is_industrial(current):
-        return {"status": "LEGACY"}
+        return _maintenance_result("LEGACY", phase, sweep)
+    # Accredited calculation_bases-v2 predecessors go first. The reserve and the
+    # historical pin scan must not keep a dispensable copy on disk.
+    _release_replaced_bases(published, current, sweep, now)
     if offline and not current.get("business_history"):
-        return {"status": "BUSINESS_HISTORY_REQUIRED"}
+        return _maintenance_result("BUSINESS_HISTORY_REQUIRED", phase, sweep)
     if _pending_operations(published, acknowledged):
-        return {"status": "PENDING_OPERATION"}
+        return _maintenance_result("PENDING_OPERATION", phase, sweep)
     if next((published / "readers").glob("*.json"), None) or any(
         _live_lease(path, now) for path in (published / "leases").glob("*.json")
     ):
         # Explicit readers may fork from their pin during a request.
-        return {"status": "READER_PINNED"}
+        return _maintenance_result("READER_PINNED", phase, sweep)
     floor = _technical_floor(published)
     if offline and floor != current["publication_id"]:
         atomic_json(
@@ -200,7 +206,7 @@ def _maintain_live(
             uri=ref["uri"],
         )
         if historical is None:
-            return {"status": "VACUUM_LOG_GAP", "table": ref["name"]}
+            return {**_maintenance_result("VACUUM_LOG_GAP", phase, sweep), "table": ref["name"]}
         if not sweep.done:
             for file in DeltaTable(str(table)).vacuum(
                 retention_hours=0 if offline else 24,
@@ -216,12 +222,7 @@ def _maintain_live(
                     sweep.unlink(path)
                 if sweep.done:
                     break
-    return {
-        "status": "MAINTAINED",
-        "phase": phase % 4,
-        "files": sweep.files,
-        "physical_bytes_released": sweep.physical,
-    }
+    return _maintenance_result("MAINTAINED", phase, sweep)
 
 
 def _live_lease(path, now):
@@ -278,6 +279,8 @@ class _LiveSweep:
         self.recent = recent
         self.files = 0
         self.physical = 0
+        self.recoverable = 0
+        self.retained = 0
 
     @property
     def done(self):
@@ -295,8 +298,206 @@ class _LiveSweep:
             return
         path.unlink()
         self.files += 1
-        if info.st_nlink == 1:
-            self.physical += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+        self.physical += _span(info)
+
+
+def _span(info):
+    if info.st_nlink != 1:
+        return 0
+    return info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+
+
+def _covered(uri, blocked):
+    return any(
+        other == uri or other.startswith(f"{uri}/") or uri.startswith(f"{other}/")
+        for other in blocked
+    )
+
+
+def _publication_uris(root, publication_id):
+    if not isinstance(publication_id, str) or not publication_id:
+        return set()
+    path = root / "publications" / f"{publication_id}.json"
+    if not path.is_file():
+        return None
+    manifest = read_json(path)
+    return {
+        ref["uri"]
+        for ref in manifest.get("tables", [])
+        if isinstance(ref, dict) and isinstance(ref.get("uri"), str)
+    }
+
+
+def _blocking_replaced_uris(root, current, now):
+    """Uris still named by the live head, a pending operation, a reader, or a lease."""
+    blocked = {ref["uri"] for ref in current.get("tables", []) if isinstance(ref.get("uri"), str)}
+    uncertain = False
+    operations = root / "operations"
+    if operations.is_dir():
+        for path in operations.glob("*.json"):
+            try:
+                state = read_json(path)
+            except (OSError, ValueError, IntegrityError):
+                uncertain = True
+                continue
+            if state.get("state") == "ACKNOWLEDGED":
+                continue
+            for key in ("base_publication_id", "source_publication_id"):
+                identity = state.get(key)
+                if not isinstance(identity, str):
+                    continue
+                named = _publication_uris(root, identity)
+                if named is None:
+                    uncertain = True
+                else:
+                    blocked.update(named)
+            for group in ("receipts", "completed_tables"):
+                for ref in (state.get(group) or {}).values():
+                    if isinstance(ref, dict) and isinstance(ref.get("uri"), str):
+                        blocked.add(ref["uri"])
+    readers = root / "readers"
+    if readers.is_dir():
+        for path in readers.glob("*.json"):
+            try:
+                pin = read_json(path)
+            except (OSError, ValueError, IntegrityError):
+                uncertain = True
+                continue
+            identity = pin.get("publication_id") if isinstance(pin, dict) else None
+            named = _publication_uris(root, identity)
+            if named is None:
+                uncertain = True
+            else:
+                blocked.update(named)
+    leases = root / "leases"
+    if leases.is_dir():
+        for path in leases.glob("*.json"):
+            try:
+                lease = read_json(path)
+                expiry = datetime.fromisoformat(lease["expires_at"])
+                active = expiry.replace(tzinfo=expiry.tzinfo or UTC) > now
+            except (OSError, ValueError, KeyError, TypeError, IntegrityError):
+                uncertain = True
+                continue
+            if not active or not isinstance(lease, dict):
+                continue
+            named = _publication_uris(root, lease.get("publication_id"))
+            if named is None:
+                uncertain = True
+            else:
+                blocked.update(named)
+    return blocked, uncertain
+
+
+def _accredited_replaced_bases(root, current):
+    """Old calculation bases paths whose v2 commit is still the accredited snapshot."""
+    from .calculation_storage import MIGRATION, OLD_BASES_URIS
+    from .industrial import BASES, BASES_URI
+
+    head = next((ref for ref in current.get("tables", []) if ref.get("name") == BASES), None)
+    if not isinstance(head, dict) or head.get("uri") != BASES_URI:
+        return []
+    operations = root / "operations"
+    if not operations.is_dir():
+        return []
+    found = []
+    for path in operations.glob("bases-*.json"):
+        try:
+            journal = read_json(path)
+        except (OSError, ValueError, IntegrityError):
+            continue
+        receipt = journal.get("receipt")
+        operation = journal.get("operation_id")
+        version = receipt.get("delta_version") if isinstance(receipt, dict) else None
+        if (
+            journal.get("kind") != MIGRATION
+            or journal.get("state") != "ACKNOWLEDGED"
+            or not journal.get("verified")
+            or not isinstance(receipt, dict)
+            or receipt.get("uri") != BASES_URI
+            or not isinstance(operation, str)
+            or not isinstance(version, int)
+        ):
+            continue
+        try:
+            table = DeltaTable(str(within(root, BASES_URI)), version=version)
+            commit = table.history(1)[0]
+        except Exception:
+            # A missing or unreadable commit is not accreditation. Leave the copy.
+            continue
+        if commit.get("gold_operation_id") != operation:
+            continue
+        for ref in journal.get("retired_refs") or []:
+            if not isinstance(ref, dict):
+                continue
+            uri = ref.get("uri")
+            if ref.get("name") == BASES and uri in OLD_BASES_URIS and uri not in found:
+                found.append(uri)
+    return found
+
+
+def _directory_files(directory):
+    if not directory.is_dir():
+        return 0, []
+    if directory.is_symlink() or directory.resolve() != directory:
+        raise IntegrityError("Unsafe retired Delta directory")
+    device = directory.stat().st_dev
+    files = []
+    total = 0
+    for folder, dirs, names in os.walk(directory):
+        base = Path(folder)
+        if base.is_symlink() or base.resolve() != base or base.stat().st_dev != device:
+            raise IntegrityError("Retired Delta directory crosses a mount or link")
+        for name in dirs:
+            child = base / name
+            if child.is_symlink() or child.stat().st_dev != device:
+                raise IntegrityError("Retired Delta directory crosses a mount or link")
+        for name in names:
+            path = base / name
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or info.st_dev != device:
+                raise IntegrityError("Retired Delta directory crosses a mount or link")
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            total += _span(info)
+            files.append(path)
+    return total, files
+
+
+def _remove_empty(directory):
+    for folder, dirs, names in os.walk(directory, topdown=False):
+        base = Path(folder)
+        for name in list(dirs) + list(names):
+            child = base / name
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if next(child.iterdir(), None) is None:
+                child.rmdir()
+    if (
+        directory.is_dir()
+        and not directory.is_symlink()
+        and next(directory.iterdir(), None) is None
+    ):
+        directory.rmdir()
+
+
+def _release_replaced_bases(root, current, sweep, now):
+    blocked, uncertain = _blocking_replaced_uris(root, current, now)
+    for uri in _accredited_replaced_bases(root, current):
+        directory = within(root, uri)
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        total, files = _directory_files(directory)
+        if uncertain or _covered(uri, blocked):
+            sweep.retained += total
+            continue
+        sweep.recoverable += total
+        for path in files:
+            if sweep.done:
+                break
+            sweep.unlink(path, retired=True)
+        if not sweep.done:
+            _remove_empty(directory)
 
 
 def _retire_live_tables(root, pinned, sweep):

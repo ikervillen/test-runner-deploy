@@ -1,5 +1,6 @@
 """Incremental writes and checked cutover of industrial calculation bases."""
 
+import shutil
 from collections import Counter
 
 import portalocker
@@ -20,7 +21,6 @@ from .industrial import (
     _sync_live_receipt,
     base_block,
     keep_base,
-    require_free,
 )
 
 MIGRATION = "industrial-base-blocks"
@@ -78,16 +78,20 @@ def upgrade(root, current):
         "base_publication_id": current.publication_id,
         "retired_refs": [{"name": BASES, "uri": original["uri"]}],
     }
-    if not path.is_file():
-        atomic_json(path, journal)
     source = current.table(BASES)
     active_bytes = sum(_local_file(uri).stat().st_size for uri in source.file_uris())
     target = within(root, BASES_URI)
+    copying = not (target / "_delta_log").is_dir()
+    # A second full copy must leave the 5 GiB reserve. Defer it, without a new
+    # PREPARED journal, so Live and deletion of already accredited tables continue.
+    if copying and shutil.disk_usage(root).free < FREE_BYTES + max(64 * 1024**2, active_bytes):
+        return False
+    if not path.is_file():
+        atomic_json(path, journal)
     dataset = source.to_pyarrow_dataset()
     starts = _score_starts(current, 2048)
     parts = _score_parts(current, 2048)
-    if not (target / "_delta_log").is_dir():
-        require_free(root, FREE_BYTES + max(64 * 1024**2, active_bytes))
+    if copying:
         target.parent.mkdir(parents=True, exist_ok=True)
         write_deltalake(
             target,
