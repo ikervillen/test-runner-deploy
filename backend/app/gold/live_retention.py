@@ -1176,8 +1176,9 @@ def _affected_results(root: Path, previous: dict | None, manifest: dict, *, chec
 
     def logical_refs(pin):
         refs = {table["name"]: table for table in pin["tables"]} if pin else {}
-        if pin and pin.get("industrial"):
-            return {name: refs[LEGACY.get(name, name)] for name in NEEDED}
+        for name in NEEDED:
+            if name not in refs and (physical := LEGACY.get(name)) in refs:
+                refs[name] = refs[physical]
         return refs
 
     if previous and manifest.get("industrial") and not previous.get("industrial"):
@@ -1200,7 +1201,13 @@ def _affected_results(root: Path, previous: dict | None, manifest: dict, *, chec
         new = after.get(name)
         if old == new:
             continue
-        changed = _changed_keys(root, name, key, old, new, check=check)
+        if old and new and old["name"] != new["name"]:
+            # A direct logical table and its packed representation have separate logs.
+            changed = _changed_keys(root, name, key, old, None, check=check) | _changed_keys(
+                root, name, key, None, new, check=check
+            )
+        else:
+            changed = _changed_keys(root, name, key, old, new, check=check)
         if key in {"id_resultado", "scope_id"}:
             affected.update(changed)
         else:
