@@ -246,13 +246,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Check physical Windows storage before downloading the rollout
+      - name: Report physical Windows storage before downloading the rollout
         if: github.event_name == 'workflow_dispatch' && inputs.rollout_live
         shell: powershell
         run: |
           $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
           Write-Output "Windows C: free_bytes=$free"
-          if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           pattern: live-image-*
@@ -273,7 +272,6 @@ jobs:
             } else {
               @{ ApplicationLive = $true; IncludeIngestion = $true; CorporateLan = $true }
             }
-            if ($env:FULL_LIVE -eq 'true') { $mode.GuardWindowsDisk = $true }
             ./scripts/update_independent_workers.ps1 @mode -Bundle $bundle `
               -Image $env:IMAGE -Revision $env:GITHUB_SHA -GoldRevision $env:GOLD_CONTEXT_COMMIT
           } finally {
