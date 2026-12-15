@@ -569,6 +569,7 @@ def _simulate(
     allow_reweight=False,
     line=None,
     select_window=None,
+    allow_aggregate=False,
 ):
     if (
         scope["estado"] != "READY"
@@ -602,7 +603,9 @@ def _simulate(
         score["corte"],
         score["seleccion_id"],
     )
-    if window.start != window.end - timedelta(hours=1) or window.identity != result:
+    if window.identity != result or (
+        not allow_aggregate and window.start != window.end - timedelta(hours=1)
+    ):
         raise _result_unavailable()
     retained = _reusable(by_name, original["score"], proposal) if allow_reweight else {}
     baseline = _totals(by_name, original["score"])

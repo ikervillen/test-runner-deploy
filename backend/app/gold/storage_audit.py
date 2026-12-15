@@ -78,8 +78,11 @@ def _historical_files(
         )
 
     for version in range(start, pins[-1] + 1):
-        remember(version - 1)
-        check()
+        try:
+            check()
+        except TimeoutError:
+            remember(version - 1)
+            raise
         log = directory / "_delta_log" / f"{version:020d}.json"
         if not log.is_file():
             return None  # No claim about historical reachability if there is a log gap.

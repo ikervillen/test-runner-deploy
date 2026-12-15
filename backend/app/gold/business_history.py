@@ -8,11 +8,13 @@ from time import monotonic
 import portalocker
 from deltalake import CommitProperties, DeltaTable, Transaction, write_deltalake
 
+from app.domain.errors import ApplicationError
+
 from .common import IntegrityError, atomic_json, canonical, digest, live_epoch, read_json, within
 from .compact_results import _basis_tables, _groups, _hour_rows, _typed, replay
 from .industrial import BASES, BASES_URI, LEGACY, PACKED, _pack, is_industrial, keep_base
-from .live_retention import DETAILS, _load_fragment
-from .publications import Snapshot, envelope, promote, reference
+from .live_retention import DETAILS, _load_fragment, _semantic
+from .publications import MissingDeltaData, Snapshot, envelope, promote, reference, table_revisions
 from .schemas import KEYS, SCHEMAS, check_row
 from .score_policy import configuration
 from .scoring import has_official_total
@@ -48,14 +50,26 @@ def _rows_for(snapshot, name, rows):
     }
 
 
-def _package(root, source, score, scope):
+def _package(root, source, score, scope, *, components=None, verify_aggregate=False):
     identity = score["id_resultado"]
     _, tables, reference_rows = next(
-        _basis_tables(root, source, [{**score, "basis_publication_id": None}])
+        _basis_tables(
+            root,
+            source,
+            [{**score, "basis_publication_id": None}],
+            components_by_result=None if components is None else {identity: components},
+        )
     )
     for name in DETAILS:
-        tables[name] = _groups(source, name, "id_resultado", {identity}).get(identity, [])
-    official = score["tipo_ventana"] == "HOUR" and has_official_total(score["formula_version"])
+        if name == "quality_score_components" and components is not None:
+            tables[name] = components
+        else:
+            tables[name] = _groups(
+                source, name, "id_resultado", {identity}, detail_components=components
+            ).get(identity, [])
+    official = has_official_total(score["formula_version"]) and (
+        verify_aggregate or score["tipo_ventana"] == "HOUR"
+    )
     if official:
         if scope is None or scope["period_end"] != score["corte"]:
             raise IntegrityError(f"Missing original scope for {identity}")
@@ -67,11 +81,23 @@ def _package(root, source, score, scope):
                 "reference": reference_rows,
                 "config": configuration(root, score["config_id"]),
                 "publication": source.publication_id,
-            }
+            },
+            allow_aggregate=verify_aggregate,
         )
     elif score.get("config_id"):
         configuration(root, score["config_id"])
     return {**tables, **reference_rows}
+
+
+def recover_components(root, original, current, score, scope):
+    """Accept replacement parts only if the original bases reproduce every component."""
+    if not has_official_total(score["formula_version"]):
+        raise IntegrityError("Historical components lack an official calculation to reproduce")
+    identity = score["id_resultado"]
+    parts = _groups(current, "quality_score_components", "id_resultado", {identity}).get(
+        identity, []
+    )
+    return _package(root, original, score, scope, components=parts, verify_aggregate=True)
 
 
 def _stage_period(root, head, start, end, floor, check, after=None):
@@ -83,6 +109,7 @@ def _stage_period(root, head, start, end, floor, check, after=None):
     staged = defaultdict(dict)
     sources = {}
     checked = 0
+    recovered = []
     last = after
     for score in sorted(scores, key=lambda row: (row["inicio"], row["id_resultado"])):
         key = [score["inicio"].isoformat(), score["id_resultado"]]
@@ -91,6 +118,7 @@ def _stage_period(root, head, start, end, floor, check, after=None):
         if score["corte"] <= floor or score.get("vigente") is False:
             continue
         batch = defaultdict(dict)
+        recovered_gap = None
         try:
             check()
             pin = score.get("basis_publication_id")
@@ -101,12 +129,51 @@ def _stage_period(root, head, start, end, floor, check, after=None):
                         root, publication_id=pin, scoped=True, table_cache_size=2
                     )
                 source = sources[pin]
-            package = _package(root, source, score, scopes.get(score["id_resultado"]))
+            scope = scopes.get(score["id_resultado"])
+            try:
+                package = _package(root, source, score, scope)
+            except MissingDeltaData as missing:
+                if source is head:
+                    raise
+                gap = {
+                    **missing.details,
+                    "publication": source.publication_id,
+                    "result_id": score["id_resultado"],
+                    "cutoff": score["corte"].isoformat(),
+                }
+                try:
+                    if missing.details["table"] not in {
+                        "quality_score_components",
+                        "score_components",
+                    }:
+                        raise IntegrityError("Original historical bases are missing")
+                    package = recover_components(root, source, head, score, scope)
+                except (ApplicationError, IntegrityError) as original_error:
+                    # This is the current accredited score, scope and producer. Its
+                    # own complete parts and bases can close the dependency if replay
+                    # independently matches every part and the original configuration.
+                    if not has_official_total(score["formula_version"]):
+                        return (
+                            staged,
+                            checked,
+                            last,
+                            recovered,
+                            {**gap, "reason": str(original_error)},
+                        )
+                    try:
+                        package = _package(root, head, score, scope, verify_aggregate=True)
+                    except (ApplicationError, IntegrityError) as error:
+                        gap["reason"] = str(error)
+                        if isinstance(error, MissingDeltaData):
+                            gap["retry_file"] = error.details["missing_file"]
+                        return staged, checked, last, recovered, gap
+                    source = head
+                recovered_gap = gap
             if source is not head:
                 _stage_package(head, score, package, batch, check)
         except TimeoutError:
             if checked:
-                return staged, checked, last
+                return staged, checked, last, recovered, None
             raise
         for name, additions in batch.items():
             for identity, row in additions.items():
@@ -115,8 +182,10 @@ def _stage_period(root, head, start, end, floor, check, after=None):
                         f"Conflicting historical basis for {score['id_resultado']}"
                     )
         checked += 1
+        if recovered_gap is not None:
+            recovered.append(recovered_gap)
         last = key
-    return staged, checked, None
+    return staged, checked, None, recovered, None
 
 
 def _stage_package(head, score, package, staged, check):
@@ -257,6 +326,12 @@ def _stage_archive(root, head, state, staged, check):
             check()
             if row["revision"] not in present:
                 record = _load_fragment(root, row)
+                if (
+                    digest(record["semantic"]) != row["revision"]
+                    or record["revision"] != row["revision"]
+                    or _semantic(record["score"]) != record["semantic"]["score"]
+                ):
+                    raise IntegrityError("Historical archive revision differs from its index")
                 score = _typed("quality_scores", [record["score"]])[0]
                 if score.get("config_id"):
                     try:
@@ -318,13 +393,20 @@ def _stage_archive(root, head, state, staged, check):
                             f"Archive-only score has no accredited scope: {identity}"
                         )
                     scope = matched[identity][0]
+                    try:
+                        package = _package(root, source, score, scope)
+                    except MissingDeltaData as missing:
+                        if missing.details["table"] not in {
+                            "quality_score_components",
+                            "score_components",
+                        }:
+                            raise
+                        parts = record["semantic"]["details"]["quality_score_components"]
+                        package = _package(root, source, score, scope, components=parts)
                     _stage_package(
                         head,
                         score,
-                        {
-                            **_package(root, source, score, scope),
-                            "publication_scope_status": [scope],
-                        },
+                        {**package, "publication_scope_status": [scope]},
                         staged,
                         check,
                     )
@@ -437,13 +519,22 @@ def _bound_limits(root, head, floor, check, state, progress):
     upper = datetime.fromisoformat(state["upper"]) if state.get("upper") else floor
     while index < len(files):
         check()
-        parquet = pq.ParquetFile(root / files[index])
-        for batch in parquet.iter_batches(batch_size=4096, columns=["inicio"]):
-            check()
-            starts = [value for value in batch.column("inicio").to_pylist() if value]
-            if starts:
-                upper = max([upper, *starts])
-                lower = min([lower, *starts])
+        with pq.ParquetFile(root / files[index]) as parquet:
+            column = parquet.schema.names.index("inicio")
+            for group in range(parquet.num_row_groups):
+                check()
+                stats = parquet.metadata.row_group(group).column(column).statistics
+                if stats is not None and stats.has_min_max:
+                    lower, upper = min(lower, stats.min), max(upper, stats.max)
+                    continue
+                for batch in parquet.iter_batches(
+                    batch_size=4096, row_groups=[group], columns=["inicio"]
+                ):
+                    check()
+                    starts = [value for value in batch.column("inicio").to_pylist() if value]
+                    if starts:
+                        upper = max([upper, *starts])
+                        lower = min([lower, *starts])
         index += 1
         state.update(bound_index=index, lower=lower.isoformat(), upper=upper.isoformat())
         atomic_json(progress, state)
@@ -527,16 +618,35 @@ def _advance(root, floor, check, progress, protected_clear, require_free):
     start, end = map(datetime.fromisoformat, (state["next_hour"], state["end"]))
     if start < end:
         stop = min(end, start + FLOOR_SLICE)
-        staged, count, after = _stage_period(
+        revisions = digest(
+            table_revisions(head, "calculation_bases", "score_components", "mia_references")
+        )
+        blocked = state.get("blocked")
+        if (
+            blocked
+            and state.get("blocked_revisions") == revisions
+            and not within(root, blocked["missing_file"]).is_file()
+            and not (blocked.get("retry_file") and within(root, blocked["retry_file"]).is_file())
+        ):
+            return {"status": "HISTORY_DATA_MISSING", **state}
+        staged, count, after, recovered, blocked = _stage_period(
             root, head, start, stop, floor, check, after=state.get("after_score")
         )
         _append(root, head, staged)
-        if after is None:
+        if after is None and not blocked:
             state["next_hour"] = stop.isoformat()
         state["after_score"] = after
         state["verified"] += count
+        state["recovered"] = state.get("recovered", 0) + len(recovered)
+        if recovered:
+            state["last_recovered_gap"] = recovered[-1]
+        if blocked:
+            state.update(blocked=blocked, blocked_revisions=revisions)
+        else:
+            state.pop("blocked", None)
+            state.pop("blocked_revisions", None)
         atomic_json(progress, state)
-        return {"status": "VERIFYING", **state}
+        return {"status": "HISTORY_DATA_MISSING" if blocked else "VERIFYING", **state}
     archive_root = root / "live-archive"
     if (archive_root / "root.json").is_file() or (archive_root / "pending.json").is_file():
         path = archive_root / "root.json"
@@ -551,7 +661,12 @@ def _advance(root, floor, check, progress, protected_clear, require_free):
         _append(root, head, staged)
         atomic_json(progress, state)
         return {"status": "IMPORTING_REVISIONS", **state}
-    certificate = {"schema_id": SCHEMA, "floor": state["floor"], "verified": state["verified"]}
+    certificate = {
+        "schema_id": SCHEMA,
+        "floor": state["floor"],
+        "verified": state["verified"],
+        "recovered": state.get("recovered", 0),
+    }
     _append(root, head, staged, certificate=certificate)
     return {"status": "INDEPENDENT", **certificate}
 

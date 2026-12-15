@@ -134,7 +134,7 @@ def test_vacuum_cursor_advances_and_then_frees_only_obsolete_bytes(tmp_path):
     assert DeltaTable(str(table)).to_pyarrow_table().num_rows == 1
 
 
-def test_live_maintenance_does_not_wait_and_keeps_the_industrial_store(tmp_path):
+def test_live_maintenance_does_not_wait_and_keeps_the_industrial_store(tmp_path, monkeypatch):
     published = tmp_path / "published"
     published.mkdir()
     (published / "current.json").write_text("{}", encoding="utf-8")
@@ -159,7 +159,21 @@ def test_live_maintenance_does_not_wait_and_keeps_the_industrial_store(tmp_path)
     orphan.write_bytes(b"x" * 4096)
     old = (datetime.now() - timedelta(days=3)).timestamp()
     os.utime(orphan, (old, old))
-    released = maintain_live(root, seconds=30, phase=3)
+    from app.gold import storage_audit
+
+    visited = []
+
+    def interrupt_once(path, *args, **kwargs):
+        visited.append(path)
+        if len(visited) == 1:
+            raise TimeoutError("Gold maintenance budget exhausted")
+        return _historical_files(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage_audit, "_historical_files", interrupt_once)
+    assert maintain_live(root, seconds=30, phase=3)["status"] == "PARTIAL"
+    assert orphan.exists()
+    released = maintain_live(root, seconds=30, phase=7)
+    assert visited[0] == visited[1] == table
     assert released["physical_bytes_released"] >= 4096
     assert not orphan.exists()
     again = maintain_live(root, seconds=30, phase=3)

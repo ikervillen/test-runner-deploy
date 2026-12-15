@@ -17,10 +17,17 @@ def recover(root, *, apply=False, turns=24):
     published, _ = _layout(root)
     current = Snapshot.open(published, require_gold_contract=True, scoped=True)
     if not apply:
+        progress = published / "history-cutover.json"
+        state = read_json(progress) if progress.is_file() else {}
         return {
             "status": "DRY_RUN",
             "publication": current.publication_id,
             "business_history": current.manifest.get("business_history"),
+            "history_progress": {
+                key: state[key]
+                for key in ("next_hour", "verified", "recovered", "last_recovered_gap", "blocked")
+                if key in state
+            },
             "tables": [ref["uri"] for ref in current.manifest["tables"]],
             "pending": [path.name for path, _ in _pending_operations(published)],
         }
@@ -54,7 +61,11 @@ def recover(root, *, apply=False, turns=24):
                     outcome = finish_archive(
                         published, budget=96, max_publications=96, seconds=45, plan=plan
                     )
-                elif outcome["status"] in {"PENDING_OPERATION", "MIGRATION_REQUIRED"}:
+                if outcome["status"] in {
+                    "HISTORY_DATA_MISSING",
+                    "PENDING_OPERATION",
+                    "MIGRATION_REQUIRED",
+                }:
                     return outcome
                 continue
             outcome = maintain_live(

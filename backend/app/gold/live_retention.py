@@ -27,7 +27,7 @@ from deltalake import DeltaTable
 from deltalake.exceptions import DeltaError
 
 from .common import IntegrityError, atomic_json, digest, read_json, utc_now, within
-from .publications import Snapshot, envelope
+from .publications import MissingDeltaData, Snapshot, envelope
 
 SCHEMA = "gold-live-archive-v1"
 WITHDRAWAL = "gold-live-withdrawal-v1"
@@ -169,7 +169,14 @@ def _migrate(
     pending_path = _archive(root) / "pending.json"
     queued = _queue_revision(pending_path)
     pointer, head = envelope(root)
-    if plan and plan["chain"]:
+    if plan and (gap := plan.get("gap")):
+        if (
+            gap["versions"] == _recovery_versions(head)
+            and not within(root, gap["missing_file"]).is_file()
+        ):
+            return _archive_gap(root, gap, started)
+        plan.pop("gap")
+    if plan and plan.get("chain"):
         while plan["chain"]:
             generation, _, manifest = plan["chain"][0]
             consumed = generation < cursor["generation"] or (
@@ -179,12 +186,17 @@ def _migrate(
             if not consumed:
                 break
             plan["chain"].popleft()
-    if not plan or not plan["chain"]:
+    if not plan or not plan.get("chain"):
         from collections import deque
 
-        chain = _publication_range(root, pointer, head, cursor, check=check)
+        scan = plan.setdefault("range", {}) if plan is not None else {}
+        try:
+            chain = _publication_range(root, pointer, head, cursor, check=check, scan=scan)
+        except TimeoutError:
+            return _measured(root, "PARTIAL", 0, cursor, started, 0)
         if plan is not None:
-            plan.update(chain=deque(chain), head=head["publication_id"])
+            plan.update(chain=deque(chain), head=scan["head"])
+            plan.pop("range")
     else:
         chain = plan["chain"]
     publications = list(chain)
@@ -203,6 +215,9 @@ def _migrate(
             ids = sorted(_affected_results(root, previous, manifest, check=check))
         except TimeoutError:
             return _measured(root, "PARTIAL", exported, _root_state(root)["cursor"], started, seen)
+        except MissingDeltaData as error:
+            gap = _remember_gap(root, plan, head, manifest, previous, error)
+            return _archive_gap(root, gap, started, exported=exported, seen=seen)
         remaining = [identity for identity in ids if after is None or identity > after]
         seen += 1
         while remaining:
@@ -214,7 +229,15 @@ def _migrate(
                     root, "PARTIAL", exported, _root_state(root)["cursor"], started, seen
                 )
             batch = remaining[:room]
-            exported += _apply_changes(root, manifest, previous, generation, batch)
+            try:
+                exported += _apply_changes(root, manifest, previous, generation, batch, check=check)
+            except TimeoutError:
+                return _measured(
+                    root, "PARTIAL", exported, _root_state(root)["cursor"], started, seen
+                )
+            except MissingDeltaData as error:
+                gap = _remember_gap(root, plan, head, manifest, previous, error)
+                return _archive_gap(root, gap, started, exported=exported, seen=seen)
             used += len(batch)
             after = batch[-1]
             remaining = remaining[len(batch) :]
@@ -244,9 +267,37 @@ def _migrate(
     return _measured(root, status, exported, _root_state(root)["cursor"], started, seen)
 
 
-def _apply_changes(root, manifest, previous, generation, identities):
+def _recovery_versions(head):
+    names = {"quality_scores", "quality_score_components", "score_components", "calculation_bases"}
+    return tuple(
+        (ref["table_id"], ref["delta_version"]) for ref in head["tables"] if ref["name"] in names
+    )
+
+
+def _remember_gap(root, plan, head, manifest, previous, error):
+    gap = {
+        **error.details,
+        "publication": manifest["publication_id"],
+        "previous_publication": previous["publication_id"] if previous else None,
+        "versions": _recovery_versions(head),
+    }
+    if plan is not None:
+        plan["gap"] = gap
+    return gap
+
+
+def _archive_gap(root, gap, started, *, exported=0, seen=0):
+    return {
+        **_measured(
+            root, "HISTORY_DATA_MISSING", exported, _root_state(root)["cursor"], started, seen
+        ),
+        "blocked": {key: value for key, value in gap.items() if key != "versions"},
+    }
+
+
+def _apply_changes(root, manifest, previous, generation, identities, *, check=lambda: None):
     raw = _load_scores(root, manifest, result_ids=identities)
-    tables = _tables_for(root, manifest, raw) if raw else {}
+    tables = _tables_for(root, manifest, raw, check=check) if raw else {}
     records = _records(root, tables, _eligible(tables))
     for record in records:
         record["generation"] = generation
@@ -738,7 +789,7 @@ def _manifest(root: Path, publication_id: str | None = None) -> dict:
     return read_json(root / "publications" / f"{publication_id}.json")
 
 
-def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
+def _tables_for(root: Path, manifest: dict, scores: list[dict], *, check=lambda: None) -> dict:
     """Load only the rows that belong to this batch."""
     from .industrial import readable
 
@@ -753,7 +804,12 @@ def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
         if not values:
             tables[name] = []
             continue
-        tables[name] = _rows_for(snapshot, name, column, values)
+        try:
+            tables[name] = _rows_for(snapshot, name, column, values)
+        except MissingDeltaData:
+            if name != "quality_score_components":
+                raise
+            tables[name] = _recover_archive_components(root, snapshot, scores, tables, check)
     bases = sorted(
         {
             basis
@@ -764,6 +820,32 @@ def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
     if "zc_window_bases" in names and bases:
         tables["zc_window_bases"] = _rows_for(snapshot, "zc_window_bases", "id_base_zc", bases)
     return tables
+
+
+def _recover_archive_components(root, original, scores, tables, check):
+    from app.domain.errors import ApplicationError
+
+    from .business_history import recover_components
+
+    current = Snapshot.open(root, scoped=True)
+    scopes = {row["scope_id"]: row for row in tables["publication_scope_status"]}
+    recovered = []
+    for score in scores:
+        check()
+        identity = score["id_resultado"]
+        try:
+            recovered.extend(
+                _rows_for(original, "quality_score_components", "id_resultado", [identity])
+            )
+        except MissingDeltaData as missing:
+            if current.publication_id == original.publication_id:
+                raise
+            try:
+                package = recover_components(root, original, current, score, scopes.get(identity))
+            except (ApplicationError, IntegrityError) as error:
+                raise missing from error
+            recovered.extend(package["quality_score_components"])
+    return recovered
 
 
 def _rows_for(snapshot, name, column, values):
@@ -824,7 +906,7 @@ def _measured(root, status, exported, cursor, started, seen) -> dict:
         "exported": exported,
         "cursor": cursor,
         "elapsed_seconds": round(perf_counter() - started, 6),
-        "archive_bytes": _archive_bytes(root),
+        "archive_bytes": _archive_bytes(root) if status == "COMPLETE" else None,
         "publications_seen": seen,
         "retention_days": None,
     }
@@ -1183,11 +1265,23 @@ def _result(record: dict):
     )
 
 
-def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict, *, check=lambda: None):
+def _publication_range(
+    root: Path, pointer: dict, head: dict, cursor: dict, *, check=lambda: None, scan=None
+):
     """Resolve only the live publication chain, excluding unpromoted manifests."""
-    chain = []
-    current = _archive_manifest(head)
-    generation = pointer["generation"] - 1
+    if scan is None:
+        scan = {}
+    if scan.get("cursor") != cursor:
+        scan.update(
+            chain=[],
+            current=_archive_manifest(head),
+            generation=pointer["generation"] - 1,
+            head=head["publication_id"],
+            cursor=cursor,
+        )
+    chain = scan["chain"]
+    current = scan["current"]
+    generation = scan["generation"]
     resume = cursor.get("publication_id")
     # The old completed cursor stored a count and no publication identity.
     completed_generation = cursor.get("generation", 0) - 1 if cursor.get("complete") else -1
@@ -1205,6 +1299,7 @@ def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict, *, c
             break
         current = previous
         generation -= 1
+        scan.update(current=current, generation=generation)
     if resume and current["publication_id"] != resume:
         raise IntegrityError("Archive cursor is outside the confirmed publication chain")
     if not resume and cursor.get("complete") and generation != completed_generation:
@@ -1398,6 +1493,9 @@ def _changed_keys(
     for files, sign in ((removed, -1), (added, 1 if new else -1)):
         for path in files:
             parquet = within(directory, unquote(path))
+            if not parquet.exists():
+                endpoint = (old if sign == -1 else new) or ref
+                raise MissingDeltaData({**endpoint, "name": name}, parquet.relative_to(root))
             partitions = added.get(path)
             if partitions is None:
                 partitions = dict(

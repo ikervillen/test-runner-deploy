@@ -165,6 +165,21 @@ def table_revisions(snapshot, *names):
     return tuple((ref["table_id"], ref["delta_version"], ref["operation_id"]) for ref in refs)
 
 
+class MissingDeltaData(IntegrityError):
+    """The confirmed Delta receipt is valid but a candidate Parquet is absent."""
+
+    def __init__(self, ref: dict, path: Path) -> None:
+        self.details = {
+            "table": ref["name"],
+            "delta_uri": ref["uri"],
+            "delta_version": ref["delta_version"],
+            "missing_file": path.as_posix(),
+        }
+        super().__init__(
+            f"{ref['name']} v{ref['delta_version']}: referenced Delta data is missing: {path}"
+        )
+
+
 @dataclass(frozen=True)
 class Snapshot:
     root: Path
@@ -301,8 +316,12 @@ class Snapshot:
     def _verify_files(self, name, paths):
         for uri in paths:
             path = Path(uri).resolve()
-            if not path.is_relative_to(self.root) or not path.is_file():
+            if not path.is_relative_to(self.root):
                 raise IntegrityError(f"{name}: referenced Delta data is missing/outside store")
+            if not path.is_file():
+                if path.exists():
+                    raise IntegrityError(f"{name}: referenced Delta data is not a regular file")
+                raise MissingDeltaData(self.ref(name), path.relative_to(self.root))
 
     def batches(
         self,

@@ -706,6 +706,34 @@ def test_archive_gap_preserves_confirmed_cursor_and_files(tmp_path):
     assert set(archive.rglob("*.parquet")) == fragments
 
 
+def test_missing_historical_delta_file_reports_version_and_resumes_after_restore(tmp_path):
+    root = tmp_path / "gold"
+    score = _score("hour-1", AFTER, 1.0, AFTER)
+    _publish(root, "pub-1", [score], [_component("hour-1", 1.0)], 1)
+    cursor = migrate(root)["cursor"]
+    table = Snapshot.open(root, scoped=True).table("quality_score_components")
+    former = Path(table.file_uris()[0])
+    _publish(root, "pub-2", [score], [_component("hour-1", 2.0)], 2, "pub-1")
+    hidden = former.with_suffix(".backup")
+    former.rename(hidden)
+    plan = {}
+    first = migrate(root, plan=plan)
+    assert first["status"] == "HISTORY_DATA_MISSING"
+    assert first["cursor"] == cursor
+    assert first["blocked"] == {
+        "publication": "pub-2",
+        "previous_publication": "pub-1",
+        "table": "quality_score_components",
+        "delta_uri": "tables/quality_score_components",
+        "delta_version": 0,
+        "missing_file": former.relative_to(root).as_posix(),
+    }
+    assert migrate(root, plan=plan)["cursor"] == cursor
+    hidden.rename(former)
+    assert migrate(root, plan=plan)["status"] == "COMPLETE"
+    assert read_official(root)[0]["components"] == [["MIA", 2.0, 1.0, 2.0]]
+
+
 def test_crossing_hour_and_original_presentation(tmp_path):
     from app.gold.live_archive import presented_detail
     from app.gold.live_view import presented_result

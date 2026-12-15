@@ -131,7 +131,7 @@ def _get(db, key):
     return result
 
 
-def _groups(snapshot, name, key, values, *, lower=None, upper=None):
+def _groups(snapshot, name, key, values, *, lower=None, upper=None, detail_components=None):
     if not values:
         return {}
     values = sorted(values)
@@ -147,6 +147,7 @@ def _groups(snapshot, name, key, values, *, lower=None, upper=None):
         file_pruning_predicate=bounds,
         pushdown=False,
         max_rows=ROWS_PER_BASIS,
+        detail_components=detail_components,
     ):
         for row in batch.to_pylist():
             grouped[row[key]].append(row)
@@ -168,7 +169,7 @@ def _hour_rows(snapshot, name, field, lower, upper):
     )
 
 
-def _basis_tables(root, snapshot, scores):
+def _basis_tables(root, snapshot, scores, *, components_by_result=None):
     """Read each referenced basis generation once per bounded time range."""
     generations = defaultdict(list)
     for score in scores:
@@ -183,7 +184,11 @@ def _basis_tables(root, snapshot, scores):
             else Snapshot.open(root, publication_id=pin, scoped=True, table_cache_size=2)
         )
         ids = {score["id_resultado"] for score in group}
-        components = _groups(pinned, "quality_score_components", "id_resultado", ids)
+        components = (
+            _groups(pinned, "quality_score_components", "id_resultado", ids)
+            if components_by_result is None
+            else components_by_result
+        )
         keys = {
             "MIA": {
                 row["basis_reference"]
@@ -296,7 +301,7 @@ def _typed(name, rows):
     ]
 
 
-def replay(record, changes=None):
+def replay(record, changes=None, *, allow_aggregate=False):
     """Run the existing simulator with an exact result package and no Delta reads."""
     score = _typed("quality_scores", [record["score"]])[0]
     tables = {name: _typed(name, rows) for name, rows in record["tables"].items()}
@@ -316,6 +321,7 @@ def replay(record, changes=None):
         lambda name, key, value: select(name, {key: value}),
         lambda _: record["config"],
         select_window=select,
+        allow_aggregate=allow_aggregate,
     )
 
 

@@ -49,7 +49,14 @@ def _maintenance_result(status, phase, sweep):
 
 
 def maintain_live(
-    root: Path, *, seconds: float, phase: int, now=None, offline=False, acknowledged=None
+    root: Path,
+    *,
+    seconds: float,
+    phase: int,
+    now=None,
+    offline=False,
+    acknowledged=None,
+    history_pending=False,
 ) -> dict:
     """Release unreachable storage after scoring, with no Delta data rewrite or new pin."""
     from .industrial import is_industrial
@@ -81,6 +88,7 @@ def maintain_live(
                     acknowledged,
                     cursor,
                     is_industrial,
+                    history_pending,
                 )
             except TimeoutError:
                 atomic_json(cursor_path, cursor)
@@ -92,7 +100,16 @@ def maintain_live(
 
 
 def _maintain_live(
-    published, inputs, sweep, phase, now, offline, acknowledged, cursor, is_industrial
+    published,
+    inputs,
+    sweep,
+    phase,
+    now,
+    offline,
+    acknowledged,
+    cursor,
+    is_industrial,
+    history_pending,
 ):
     _, current = envelope(published)
     if not is_industrial(current):
@@ -102,6 +119,9 @@ def _maintain_live(
     _release_replaced_bases(published, current, sweep, now)
     if offline and not current.get("business_history"):
         return _maintenance_result("BUSINESS_HISTORY_REQUIRED", phase, sweep)
+    if history_pending and not current.get("business_history"):
+        # A growing, unresolved archive chain cannot release the versions it names.
+        return _maintenance_result("BUSINESS_HISTORY_PENDING", phase, sweep)
     if _pending_operations(published, acknowledged):
         return _maintenance_result("PENDING_OPERATION", phase, sweep)
     if next((published / "readers").glob("*.json"), None) or any(
@@ -120,6 +140,15 @@ def _maintain_live(
         )
         floor = current["publication_id"]
     keep_previous = not offline and floor != current["publication_id"]
+    previous = None
+    if keep_previous and (parent := current.get("previous_publication_id")):
+        _, previous = envelope(published, parent)
+        if (
+            current.get("business_history")
+            and not previous.get("business_history")
+            and datetime.fromisoformat(previous["created_at"]).timestamp() < sweep.recent
+        ):
+            keep_previous = False
     pins = _pinned_publications(
         published,
         current,
@@ -128,8 +157,7 @@ def _maintain_live(
         acknowledged=acknowledged,
         cursor=cursor,
     )
-    if keep_previous and (parent := current.get("previous_publication_id")):
-        _, previous = envelope(published, parent)
+    if keep_previous and previous:
         pins.update(_basis_publications(published, previous, check=sweep.check))
         pins.update(_cdf_publications(published, previous))
     if not offline:
@@ -195,7 +223,8 @@ def _maintain_live(
         from .storage_audit import _historical_files
 
         refs = current["tables"]
-        ref = refs[(phase // 4) % len(refs)]
+        index = cursor.setdefault("vacuum_index", (phase // 4) % len(refs))
+        ref = refs[index]
         table = within(published, ref["uri"])
         historical = _historical_files(
             table,
@@ -206,6 +235,7 @@ def _maintain_live(
             uri=ref["uri"],
         )
         if historical is None:
+            cursor["vacuum_index"] = (index + 1) % len(refs)
             return {**_maintenance_result("VACUUM_LOG_GAP", phase, sweep), "table": ref["name"]}
         if not sweep.done:
             for file in DeltaTable(str(table)).vacuum(
@@ -222,6 +252,9 @@ def _maintain_live(
                     sweep.unlink(path)
                 if sweep.done:
                     break
+        if sweep.done:
+            return _maintenance_result("PARTIAL", phase, sweep)
+        cursor["vacuum_index"] = (index + 1) % len(refs)
     return _maintenance_result("MAINTAINED", phase, sweep)
 
 
@@ -482,6 +515,10 @@ def _remove_empty(directory):
 
 
 def _release_replaced_bases(root, current, sweep, now):
+    from .calculation_storage import OLD_BASES_URIS
+
+    if not any((root / uri).is_dir() for uri in OLD_BASES_URIS):
+        return
     blocked, uncertain = _blocking_replaced_uris(root, current, now)
     for uri in _accredited_replaced_bases(root, current):
         directory = within(root, uri)

@@ -323,27 +323,36 @@ class Worker:
 
         if self.lane != "live" or live_epoch() is None or monotonic() < self.maintenance_due:
             return
+        remaining = self.policy.latency_seconds - self.last_cycle_seconds
+        if remaining <= 5:
+            return
         self.maintenance_due = monotonic() + 60
         published = self.root / "published"
+        started = monotonic()
         try:
-            status = advance(published, seconds=20, protected_clear=True)
+            status = advance(published, seconds=min(20, remaining / 2), protected_clear=True)
             result["storage_history"] = status
             if status.get("status") == "ARCHIVE_CATCHUP":
                 result["storage_archive"] = migrate(
                     published,
                     budget=64,
                     max_publications=64,
-                    seconds=20,
+                    seconds=min(20, remaining / 2),
                     plan=self.archive_plan,
                 )
         except Exception as exc:
             result["storage_history"] = {"status": "DEFERRED", "reason": str(exc)}
+        left = remaining - (monotonic() - started)
+        if left <= 0:
+            return
         try:
             result["storage_maintenance"] = maintain_live(
                 self.root,
-                seconds=20,
+                seconds=min(20, left),
                 phase=self.maintenance_phase,
                 acknowledged=self.acknowledged,
+                history_pending=result["storage_history"]["status"]
+                in {"VERIFYING", "ARCHIVE_CATCHUP", "IMPORTING_REVISIONS", "HISTORY_DATA_MISSING"},
             )
         except Exception as exc:
             result["storage_maintenance"] = {"status": "DEFERRED", "reason": str(exc)}
