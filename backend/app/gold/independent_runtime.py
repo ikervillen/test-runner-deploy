@@ -48,6 +48,9 @@ class Worker:
         self.spill_root = self.root / "checkpoint" / "facts-work"
         self.reference = None
         self.acknowledged = set()
+        self.last_cycle_seconds = 0.0
+        self.maintenance_phase = 0
+        self.maintenance_due = 0.0
 
     def prepare_spill(self):
         self.spill_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -166,6 +169,15 @@ class Worker:
             if path in self.acknowledged:
                 continue
             operation = read_json(path)
+            # Industrial migration resumes against the legacy pin in pipeline.run().
+            if operation.get("kind") == "industrial-migration":
+                from .industrial import acknowledge_promoted_migration
+
+                if operation["state"] != "ACKNOWLEDGED":
+                    acknowledge_promoted_migration(output, path, operation)
+                if operation["state"] == "ACKNOWLEDGED":
+                    self.acknowledged.add(path)
+                continue
             if operation["state"] != "ACKNOWLEDGED":
                 pending.append((path, operation))
             else:
@@ -259,6 +271,7 @@ class Worker:
                 score_config_id=digest([self.score, self.catalogs])
                 if self.lane == "live"
                 else None,
+                last_cycle_seconds=self.last_cycle_seconds,
             )
         began_publish = monotonic()
         confirmed_cut = cutoff(evidence)
@@ -286,7 +299,32 @@ class Worker:
             export_seconds=round(began_publish - began_export, 3),
             calculation_and_publish_seconds=round(monotonic() - began_publish, 3),
         )
+        self.last_cycle_seconds = monotonic() - started
         return result
+
+    def maintain_storage(self, result):
+        from .common import live_epoch
+        from .maintenance import maintain_live
+
+        spare = 550.0 - self.last_cycle_seconds
+        if (
+            self.lane != "live"
+            or live_epoch() is None
+            or spare < 5
+            or monotonic() < self.maintenance_due
+            or result.get("status") not in {"PUBLISHED", "UNCHANGED"}
+            or not result.get("publication_id")
+        ):
+            return
+        self.maintenance_due = monotonic() + 60
+        try:
+            result["storage_maintenance"] = maintain_live(
+                self.root, seconds=min(spare, 20.0), phase=self.maintenance_phase
+            )
+        except Exception as exc:
+            result["storage_maintenance"] = {"status": "DEFERRED", "reason": str(exc)}
+        finally:
+            self.maintenance_phase += 1
 
     def health(self):
         marker = read_json(self.root / "checkpoint" / "identity.json")
@@ -347,6 +385,8 @@ class Worker:
                     if self.lane == "live":
                         with memory_stage("idle_allocator_release"):
                             release_idle_memory()
+                    if not once:
+                        self.maintain_storage(result)
                 result.update(lane=self.lane, time=utc_now())
                 atomic_json(self.root / "checkpoint" / "health.json", result)
                 if result["status"] in {"PUBLISHED", "UNCHANGED"} and result.get("publication_id"):

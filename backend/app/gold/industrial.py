@@ -509,6 +509,31 @@ def _sync_live_receipt(root: Path, previous_id: str, migrated_id: str) -> None:
         atomic_json(path, receipt)
 
 
+def acknowledge_promoted_migration(root, path, journal):
+    """Finish the durable handoff when the process stopped just after promotion."""
+    from .publications import Snapshot, envelope
+
+    identity = journal["operation_id"]
+    if (
+        not (root / "current.json").is_file()
+        or not (root / "publications" / f"{identity}.json").is_file()
+    ):
+        return
+    _, head = envelope(root)
+    if not is_industrial(head):
+        return
+    snap = Snapshot.open(root, publication_id=identity, require_gold_contract=True, scoped=True)
+    if (
+        not is_industrial(snap.manifest)
+        or snap.manifest.get("previous_publication_id") != journal["source_publication_id"]
+        or {ref["name"]: ref for ref in snap.manifest["tables"]} != journal["completed_tables"]
+    ):
+        raise IntegrityError("Migrated snapshot does not match its journal")
+    _sync_live_receipt(root, journal["source_publication_id"], identity)
+    journal.update(state="ACKNOWLEDGED", migrated_publication_id=identity)
+    atomic_json(path, journal)
+
+
 def migrate(
     root: Path,
     *,

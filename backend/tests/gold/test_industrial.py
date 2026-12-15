@@ -385,3 +385,37 @@ def test_pipeline_run_auto_migrates_existing_176_store_to_six_tables(tmp_path):
     )
     assert historical.rows("mia_inspections")
     assert (gold_root / "tables" / "dim_model").is_dir()
+
+
+def test_automatic_retirement_preserves_archive_cursor_and_score_data(tmp_path):
+    from datetime import UTC, timedelta
+
+    from app.gold.common import atomic_json
+    from app.gold.industrial import LEGACY_TABLES, migrate
+    from app.gold.maintenance import maintain_live
+    from app.gold.pipeline import run
+    from app.gold.publications import Snapshot
+
+    from .test_pipeline import CUTOFF, bundle
+
+    source, root, config, legacy = _create_legacy_176_store(tmp_path, name="retirement")
+    migrate(root, min_free_bytes=0, cleanup=False)
+    run(source, root, bundle=bundle(), config=config, cutoff=CUTOFF, environment="test", plant="AV")
+    snapshot = Snapshot.open(root, scoped=True)
+    assert snapshot.manifest["previous_publication_id"] != legacy["publication_id"]
+    before = {
+        name: snapshot.rows(name)
+        for name in (*INDUSTRIAL, "mia_reference_values", "mia_window_bases", "ar_window_bases")
+    }
+    now = datetime.now(UTC) + timedelta(days=2)
+    archive = root / "live-archive" / "root.json"
+    atomic_json(archive, {"cursor": {"publication_id": legacy["publication_id"]}})
+    assert maintain_live(root, seconds=30, phase=0, now=now)["files"] == 0
+    assert all((root / "tables" / name).is_dir() for name in LEGACY_TABLES)
+    atomic_json(archive, {"cursor": {"publication_id": snapshot.publication_id}})
+    assert maintain_live(root, seconds=30, phase=0, now=now)["files"] > 0
+    assert not any((root / "tables" / name).exists() for name in LEGACY_TABLES)
+    after = Snapshot.open(root, scoped=True)
+    assert after.publication_id == snapshot.publication_id
+    assert {name: after.rows(name) for name in before} == before
+    assert maintain_live(root, seconds=30, phase=0, now=now)["files"] == 0

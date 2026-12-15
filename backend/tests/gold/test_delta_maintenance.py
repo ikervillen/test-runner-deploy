@@ -150,6 +150,45 @@ def test_live_release_keeps_the_current_scores_and_shortens_retention(store):
     assert configuration["delta.logRetentionDuration"] == "interval 7 days"
 
 
+def test_bounded_evidence_sweep_keeps_tree_and_reports_hardlinks(tmp_path):
+    import os
+    from time import monotonic, time
+
+    from app.gold.evidence import SCHEMA
+    from app.gold.fragment_index import FragmentIndex
+    from app.gold.maintenance import _LiveSweep, _sweep_evidence
+
+    root = tmp_path / "input"
+    data = root / "data"
+    data.mkdir(parents=True)
+    live = data / ("a" * 64 + ".parquet")
+    dead = data / ("b" * 64 + ".parquet")
+    live.write_bytes(b"live")
+    dead.write_bytes(b"obsolete")
+    old = time() - 172800
+    os.utime(dead, (old, old))
+    sibling = tmp_path / "linked.parquet"
+    sibling.hardlink_to(dead)
+    tree = FragmentIndex(root).updated(
+        None,
+        {(10,): {"uri": f"data/{live.name}", "hash": live.stem, "rows": 1, "partition": [10]}},
+    )
+    doc = {"schema_id": SCHEMA, "tables": [{"name": "CONT_ZC", "parts_root": tree}]}
+    from app.gold.common import atomic_json, digest
+
+    identity = digest(doc)
+    atomic_json(root / f"{identity}.json", doc)
+    atomic_json(root / "current.json", {"publication_id": identity})
+    sweep = _LiveSweep(monotonic() + 10, time() - 86400)
+    _sweep_evidence(root, set(), sweep, pointer=True)
+    assert not dead.exists()
+    assert sibling.read_bytes() == b"obsolete"
+    assert live.is_file()
+    assert (root / tree["uri"]).is_file()
+    assert sweep.files == 1
+    assert sweep.physical == 0
+
+
 def _manifest(root, publication, previous, tables, dependencies, input_id="b" * 64):
     from app.gold.common import atomic_json, digest
     from app.gold.publications import MANIFEST_SCHEMA, POINTER_SCHEMA

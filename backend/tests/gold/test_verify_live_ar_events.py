@@ -17,6 +17,24 @@ def verifier():
     )
 
 
+def test_rollout_verifier_without_case_uses_the_mounted_data_root(verifier, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    inspect = verifier["inspect"]
+    monkeypatch.delenv("DATA_ROOT", raising=False)
+    monkeypatch.setattr(
+        verifier["Snapshot"],
+        "open",
+        lambda *args, **kwargs: SimpleNamespace(
+            publication_id="p", manifest={"input_publication_id": None}
+        ),
+    )
+    monkeypatch.setitem(inspect.__globals__, "expected_live_closures", lambda snap, cut: cut.hour)
+    result = inspect(tmp_path, None)
+    assert result["reason"] == "REFERENCE_CASE_FILE_REQUIRED"
+    assert 0 <= result["expected_official"] < 24
+
+
 def test_scope_requires_owner_close_and_hourly_selection(verifier):
     start = datetime(2026, 11, 27, 7)
     cutoff = start + timedelta(hours=1)

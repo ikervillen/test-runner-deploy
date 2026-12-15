@@ -285,12 +285,15 @@ def save(
     return evidence
 
 
-def _remember(root, ref, files: set[Path]) -> None:
+def _remember(root, ref, files: set[Path], check) -> None:
+    check()
     if not isinstance(ref, dict) or "uri" not in ref:
         return
     path = within(root, ref["uri"])
     if path in files:
         return
+    if not path.is_file():
+        raise IntegrityError("Gold input pin is incomplete")
     files.add(path)
     if path.suffix != ".json":
         return
@@ -298,9 +301,9 @@ def _remember(root, ref, files: set[Path]) -> None:
     if digest(node) != ref.get("hash"):
         raise IntegrityError("Gold input pin is corrupt")
     for part in node.get("parts", []):
-        _remember(root, part, files)
+        _remember(root, part, files, check)
     for child in node.get("children", {}).values():
-        _remember(root, child, files)
+        _remember(root, child, files, check)
 
 
 def _publication_id(value) -> str:
@@ -313,9 +316,9 @@ def _publication_id(value) -> str:
     raise IntegrityError("Gold input pin is incomplete")
 
 
-def referenced_files(root, identity: str) -> set[Path]:
+def referenced_files(root, identity: str, *, files=None, check=lambda: None) -> set[Path]:
     """Files one input publication needs, including packed pages and the fragment index."""
-    files: set[Path] = set()
+    files = set() if files is None else files
     manifest = root / f"{identity}.json"
     if not manifest.is_file():
         raise IntegrityError("Gold input pin is missing")
@@ -326,18 +329,15 @@ def referenced_files(root, identity: str) -> set[Path]:
     for ref in document["tables"]:
         if not isinstance(ref, dict):
             raise IntegrityError("Gold input pin is incomplete")
-        _remember(root, ref, files)
+        _remember(root, ref, files, check)
         for part in ref.get("parts", []):
-            _remember(root, part, files)
+            _remember(root, part, files, check)
         for page in ref.get("parts_pages", []):
-            _remember(root, page, files)
+            _remember(root, page, files, check)
         if ref.get("parts_root"):
-            _remember(root, ref["parts_root"], files)
+            _remember(root, ref["parts_root"], files, check)
         for node in ref.get("family_roots", {}).values():
-            _remember(root, node, files)
-    missing = [path for path in files if not path.is_file()]
-    if missing:
-        raise IntegrityError("Gold input pin is incomplete")
+            _remember(root, node, files, check)
     return files
 
 

@@ -1535,6 +1535,10 @@ class Publisher:
                         names = table.schema.names
                         keys = ("base_id",) if "base_id" in names else KEYS[name]
                         join = " AND ".join(f't."{k}" = s."{k}"' for k in keys)
+                        if predicate is None and keys == ("base_id",) and 0 < table.num_rows <= 256:
+                            # Packed keys are stable hashes. A bounded target predicate
+                            # lets Delta skip unrelated files even with a small source.
+                            join += " AND " + _sql_in("base_id", table["base_id"].to_pylist())
                         changed = " OR ".join(f'(t."{k}" IS DISTINCT FROM s."{k}")' for k in names)
                         delete_scope = predicate
                         # Equal rows are not updated. Unmatched rows stay unless this
@@ -1546,6 +1550,7 @@ class Publisher:
                                 join,
                                 source_alias="s",
                                 target_alias="t",
+                                writer_properties=_writer(name),
                                 commit_properties=properties,
                             )
                             .when_matched_update_all(predicate=changed)
@@ -1726,45 +1731,52 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
                 None if size is None else telemetry["new_physical_bytes"] + size
             )
 
-    def copy_tree(ref):
-        from ingesta_delta_lake.association_cas import sync
-
+    def copy_tree(ref, prior=None):
         from .evidence import checked_file
 
+        if ref["hash"] in verified_trees:
+            return
         marker = within(target, f"index/ack/{ref['hash']}.json")
-        page_path = within(target, ref["uri"])
-        if marker.exists():
-            if read_json(marker) != ref:
-                raise IntegrityError("Gold fragment accreditation differs")
+        if marker.is_file() and read_json(marker) != ref:
+            raise IntegrityError("Gold fragment accreditation differs")
+        # A store without a publication pointer has never run collection.
+        if prior == ref or (not has_head and within(target, ref["uri"]).is_file()):
             checked_file(target, ref)
+            verified_trees.add(ref["hash"])
             if telemetry is not None:
                 telemetry["accredited_subtrees"] += 1
             return
-        if page_path.is_file():
-            # Tree pages are published after every child and fragment is durable.
-            # On replay, sync the directory in case the original writer stopped
-            # between installing this page and syncing its directory.
-            checked_file(target, ref)
-            published_index.page(ref)
-            sync(page_path.parent)
-            if telemetry is not None:
-                telemetry["accredited_subtrees"] += 1
-            return
+        # A detached page may survive a bounded collection pass after a child is
+        # removed. Only the current published tree proves descendants are live.
+        prior_page = published_index.page(prior) if prior else {}
         page = snapshot.index.page(ref)
-        for child in page.get("children", {}).values():
-            copy_tree(child)
+        for key, child in page.get("children", {}).items():
+            copy_tree(child, prior_page.get("children", {}).get(key))
         for part in page.get("parts", []):
             copy(part)
         copy(ref)
+        verified_trees.add(ref["hash"])
         if telemetry is not None:
             telemetry["new_tree_pages"] += 1
 
+    prior_tables = {}
+    verified_trees: set[str] = set()
+    has_head = (root / "current.json").is_file()
+    if has_head:
+        _, head = envelope(root)
+        for dependency in head.get("dependencies", []):
+            if dependency.get("kind") == "independent-input":
+                prior = Evidence.open(target, dependency["evidence_id"])
+                prior_tables = {ref["name"]: ref for ref in prior.document["tables"]}
+                break
     for ref in snapshot.document["tables"]:
-        if "parts_root" in ref or "family_roots" in ref:
-            roots = [ref["parts_root"]] if "parts_root" in ref else ref["family_roots"].values()
-            for node in roots:
+        prior_ref = prior_tables.get(ref["name"], {})
+        if ref.get("parts_root"):
+            copy_tree(ref["parts_root"], prior_ref.get("parts_root"))
+        elif "family_roots" in ref:
+            for family, node in ref["family_roots"].items():
                 if node:
-                    copy_tree(node)
+                    copy_tree(node, prior_ref.get("family_roots", {}).get(family))
         else:
             for item in evidence_files(ref):
                 copy(item)

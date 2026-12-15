@@ -37,6 +37,18 @@ MIA_DEPENDENCIES = {
 }
 ZC_DEPENDENCIES = {"ZC_THEORETICAL_BASE_MISSING", "ZC_TRANSITION_SAMPLE_UNRESOLVED"}
 RECOVERY_BATCH = 24
+RECOVERY_MIN = 7
+
+
+def recovery_budget(last_seconds: float) -> int:
+    """Keep enough work for a plant-wide hour, with headroom before the next cut."""
+    if last_seconds >= 480:
+        return RECOVERY_MIN
+    if last_seconds >= 360:
+        return RECOVERY_BATCH // 2
+    if 0 < last_seconds < 180:
+        return RECOVERY_BATCH + 2 * RECOVERY_MIN
+    return RECOVERY_BATCH
 
 
 def reason_names(reason_code) -> set[str]:
@@ -80,6 +92,7 @@ def recover_closures(
     has_observations=None,
     after=None,
     telemetry=None,
+    positions=None,
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
@@ -148,6 +161,11 @@ def recover_closures(
             elif not owners:
                 discarded["NO_CANONICAL_OWNER"] += 1
         for identity, production in sorted(owners.items()):
+            if positions is not None:
+                positions[identity] = (
+                    production.get("origen_fenix") or production.get("linea") or identity,
+                    production.get("id_maquina_fenix"),
+                )
             if after is not None and (start.isoformat(), identity) <= tuple(after):
                 continue
             if telemetry is not None:

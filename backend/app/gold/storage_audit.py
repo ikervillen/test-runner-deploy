@@ -18,12 +18,13 @@ from .evidence_storage import OBJECT
 from .publications import Snapshot, envelope
 
 
-def _historical_files(directory, pins):
+def _historical_files(directory, pins, *, check=lambda: None):
     """Resolve the union of historical pins with one pass over Delta metadata."""
     if not pins:
         return set()
     active, referenced = {}, set()
     for version in range(pins[-1] + 1):
+        check()
         log = directory / "_delta_log" / f"{version:020d}.json"
         if not log.is_file():
             return None  # No claim about historical reachability if there is a log gap.

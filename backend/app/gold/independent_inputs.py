@@ -39,9 +39,29 @@ AUXILIARY = frozenset(
 )
 
 
-def _recovery_page(candidates, limit):
-    page = candidates[: max(0, limit)]
-    cursor = [page[-1][1], page[-1][0]] if page and len(page) < len(candidates) else None
+def _recovery_page(candidates, limit, positions=None):
+    limit = max(0, limit)
+    if not positions or len(candidates) <= limit or not limit:
+        page = candidates[:limit]
+        cursor = [page[-1][1], page[-1][0]] if page and len(page) < len(candidates) else None
+        return page, cursor
+    unique = {}
+    for row in candidates:
+        unique.setdefault(positions.get(row[0], row[0]), row)
+    page = list(unique.values())[:limit]
+    chosen = {(row[1], row[0]) for row in page}
+    for row in candidates:
+        if len(page) == limit:
+            break
+        if (row[1], row[0]) not in chosen:
+            chosen.add((row[1], row[0]))
+            page.append(row)
+    cursor = None
+    for row in candidates:
+        key = (row[1], row[0])
+        if key not in chosen:
+            break
+        cursor = list(key)
     return page, cursor
 
 
@@ -213,7 +233,9 @@ def _overlay_progress(storage, evidence) -> None:
     evidence.document.update({key: payload[key] for key in _PROGRESS_KEYS if key in payload})
 
 
-def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None):
+def export(
+    pipelines, lane, config, *, ar_categories=None, score_config_id=None, last_cycle_seconds=0.0
+):
     """Never reads foreign SQLite, changes a foreign pointer, or acquires its locks."""
     from ingesta_delta_lake import associations as native
     from ingesta_delta_lake.contracts import CONTRACTS
@@ -780,10 +802,12 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
             if has_publication(published):
                 from .live_hours import (
                     RECOVERY_BATCH,
+                    RECOVERY_MIN,
                     ar_revisions,
                     priority_band,
                     reason_names,
                     recover_closures,
+                    recovery_budget,
                     retry_closures,
                 )
                 from .publications import Snapshot
@@ -1087,6 +1111,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     ar_only=coverage_owner is not None and epoch is not None,
                 )
                 priority = []
+                positions: dict = {}
+                budget = recovery_budget(last_cycle_seconds)
+                # When both bands have work, reserve an hour's positions for T0 recovery.
+                reserved = RECOVERY_MIN if budget > RECOVERY_MIN else 0
+                recovery_stats["budget"] = budget
                 first_hour = None
                 if epoch is not None:
                     first_hour = epoch.replace(minute=0, second=0, microsecond=0)
@@ -1120,8 +1149,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             has_observations=observed.observable_components,
                             after=state.get("after"),
                             telemetry=diagnostic,
+                            positions=positions,
                         )
-                        priority, next_after = _recovery_page(candidates, RECOVERY_BATCH)
+                        priority, next_after = _recovery_page(
+                            candidates, budget - reserved, positions
+                        )
                         diagnostic["selected"] = len(priority)
                         diagnostic["deferred"] = len(candidates) - len(priority)
                         blocked = diagnostic["discarded"]
@@ -1164,8 +1196,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                                 has_observations=observed.observable_components,
                                 after=recent_after,
                                 telemetry=recent,
+                                positions=positions,
                             )
-                            priority, next_after = _recovery_page(candidates, RECOVERY_BATCH)
+                            priority, next_after = _recovery_page(
+                                candidates, budget - reserved, positions
+                            )
                             recent["selected"] = len(priority)
                             recent["deferred"] = len(candidates) - len(priority)
                             if next_after is not None:
@@ -1176,9 +1211,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     doc["priority_recovery"] = state
                     doc["recovery_scan"] = True
                 deferred_retries = [r for r in retries if r not in priority]
-                # Reserve two slots for the T0 sweep even during sustained outages.
-                retry_limit = (10 if coverage_owner is not None else 12) - len(priority)
-                retry_page, _ = _recovery_page(deferred_retries, retry_limit)
+                retry_limit = budget - reserved - len(priority)
+                retry_page, _ = _recovery_page(deferred_retries, retry_limit, positions)
                 doc["retry_closures"] = [*priority, *retry_page]
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
@@ -1214,14 +1248,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         upper = fence
                     lower = max(first_hour, upper - timedelta(hours=4))
                     historical = recovery_stats["historical"] = {"cursor": cursor}
-                    if coverage_owner is None and (priority or doc.get("priority_retry_scan")):
-                        historical["deferred"] = "PRIORITY_RECOVERY"
-                        if cursor:
-                            doc["older_retry_before"] = cursor
-                            if recovery.document.get("older_retry_after"):
-                                doc["older_retry_after"] = recovery.document["older_retry_after"]
-                        doc["older_retry_scan"] = lower < upper
-                    elif lower < upper:
+                    if lower < upper:
                         historical["slice"] = [lower.isoformat(), upper.isoformat()]
                         older_changed = (
                             ar_revisions(
@@ -1267,6 +1294,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             has_observations=observed.observable_components,
                             after=after,
                             telemetry=historical,
+                            positions=positions,
                         )
                         existing = {(r[1], r[0]) for r in doc["retry_closures"]}
                         candidates = {
@@ -1275,8 +1303,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             if (r[1], r[0]) not in existing
                             and (after is None or (r[1], r[0]) > tuple(after))
                         }
+                        old_limit = max(RECOVERY_MIN, budget - len(doc["retry_closures"]))
                         selected, next_after = _recovery_page(
-                            [candidates[key] for key in sorted(candidates)], RECOVERY_BATCH
+                            [candidates[key] for key in sorted(candidates)], old_limit, positions
                         )
                         doc["retry_closures"].extend(selected)
                         doc["ar_invalidations"].extend(old_invalidations[:RECOVERY_BATCH])
@@ -1290,8 +1319,8 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             next_cursor=doc["older_retry_before"],
                         )
                         if more_old:
-                            if selected:
-                                doc["older_retry_after"] = [selected[-1][1], selected[-1][0]]
+                            if next_after is not None:
+                                doc["older_retry_after"] = next_after
                             elif after is not None:
                                 doc["older_retry_after"] = after
                         doc["older_retry_scan"] = more_old or lower > first_hour
