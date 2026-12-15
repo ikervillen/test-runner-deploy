@@ -307,10 +307,12 @@ def check_row(name: str, row: dict) -> dict:
 
 
 def make_table(name: str, rows: list[dict]) -> pa.Table:
-    from .industrial import packed_schema
+    from .industrial import BASES, BASES_BLOCK, OLD_BASES_SCHEMA, packed_schema
 
     packed = packed_schema(name)
     if rows and "base_kind" in rows[0] and packed is not None:
+        if name == BASES and BASES_BLOCK not in rows[0]:
+            packed = OLD_BASES_SCHEMA
         if any(set(row) != set(packed.names) for row in rows):
             raise IntegrityError(f"{name}: columns differ")
         table = pa.Table.from_pylist(rows, schema=packed)

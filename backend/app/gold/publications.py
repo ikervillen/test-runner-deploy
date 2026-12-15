@@ -58,7 +58,11 @@ RETENTION = {
 
 def _packed_update(tables, legacy, industrial, pack):
     """Map a partial legacy publish onto the six physical tables."""
+    from .industrial import component_values, keep_base
+
     packed: dict = {}
+    starts = {row["id_resultado"]: row["inicio"] for row in tables.get("quality_scores", ())}
+    parts = component_values(tables.get("quality_score_components", ()))
     for name, values in tables.items():
         if name in industrial:
             packed.setdefault(name, []).extend(values)
@@ -66,7 +70,11 @@ def _packed_update(tables, legacy, industrial, pack):
         parent = legacy.get(name)
         if parent is None:
             continue
-        packed.setdefault(parent, []).extend(pack(parent, name, row) for row in values)
+        packed.setdefault(parent, []).extend(
+            pack(parent, name, row, starts=starts, parts=parts)
+            for row in values
+            if keep_base(name, row)
+        )
     for name in tables:
         parent = legacy.get(name)
         if parent is not None:
@@ -314,22 +322,52 @@ class Snapshot:
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         query_checkpoint(table=name)
-        from .industrial import LEGACY, OMITTED
+        from .industrial import (
+            BASE_COLUMNS_OMITTED,
+            BASES,
+            BASES_URI,
+            COMPONENT_VALUES,
+            DETAIL_COMPONENTS,
+            LEGACY,
+            OMITTED,
+            TRANSIENT_BASES,
+        )
 
         physical = {row["name"] for row in self.manifest["tables"]}
         six = "calculation_bases" in physical
         if not _physical and six and name not in physical and name in {*LEGACY, *OMITTED}:
-            if name in OMITTED:
+            legacy_inspections = name == TRANSIENT_BASES and self.ref(BASES)["uri"] != BASES_URI
+            if name in OMITTED and not legacy_inspections:
                 return
             from .schemas import SCHEMAS
 
+            physical_name = BASES if legacy_inspections else LEGACY[name]
             kind = ds.field("base_kind").cast("string") == name
             wanted = columns or [field.name for field in SCHEMAS[name]]
+            component_columns = (
+                set(wanted) & set(COMPONENT_VALUES)
+                if name in DETAIL_COMPONENTS and self.ref(BASES)["uri"] == BASES_URI
+                else set()
+            )
             # The kind test is a string. Pushing it fails on the string_view
             # values Delta MERGE writes, so only the caller's predicate is pushed.
-            yield from self.batches(
-                LEGACY[name],
-                columns=wanted,
+            excluded = (
+                (set(wanted) & BASE_COLUMNS_OMITTED)
+                - set(pa.schema(self.table(BASES).schema().to_arrow()).names)
+                if physical_name == BASES and set(wanted) & BASE_COLUMNS_OMITTED
+                else set()
+            )
+            read_columns = [column for column in wanted if column not in excluded]
+            if component_columns:
+                read_columns = list(
+                    dict.fromkeys(
+                        [*read_columns, "id_resultado"]
+                        + (["categoria"] if name == "aql_score_details" else [])
+                    )
+                )
+            for batch in self.batches(
+                physical_name,
+                columns=read_columns,
                 expression=kind if expression is None else kind & expression,
                 batch_size=batch_size,
                 max_rows=max_rows,
@@ -340,7 +378,20 @@ class Snapshot:
                 on_files=on_files,
                 pushdown=expression if pushdown is True else pushdown,
                 _physical=True,
-            )
+            ):
+                if component_columns:
+                    batch = self._restore_detail_components(name, batch, component_columns)
+                if excluded:
+                    batch = pa.RecordBatch.from_arrays(
+                        [
+                            pa.nulls(batch.num_rows, type=SCHEMAS[name].field(column).type)
+                            if column in excluded
+                            else batch[column]
+                            for column in wanted
+                        ],
+                        names=wanted,
+                    )
+                yield batch.select(wanted)
             return
         # The predicate prunes by partition value and by file statistics before decoding.
         # Timestamp pushdown skips the rest of a table. String filters stay after the
@@ -419,6 +470,31 @@ class Snapshot:
 
     def rows(self, name: str, **kwargs) -> list[dict]:
         return [r for batch in self.batches(name, **kwargs) for r in batch.to_pylist()]
+
+    def _restore_detail_components(self, name, batch, columns):
+        from .industrial import COMPONENT_VALUES, component_key, component_values
+
+        if not any(batch[field].null_count for field in columns):
+            return batch
+        rows = batch.to_pylist()
+        missing = [row for row in rows if any(row[field] is None for field in columns)]
+        identities = sorted({row["id_resultado"] for row in missing})
+        parts = component_values(
+            self.rows(
+                "quality_score_components",
+                columns=["id_resultado", "componente", *COMPONENT_VALUES],
+                expression=ds.field("id_resultado").cast("string").isin(identities),
+                file_pruning_predicate=[("id_resultado", "in", identities)],
+            )
+        )
+        for row in missing:
+            values = parts.get(component_key(name, row))
+            if values is None:
+                raise IntegrityError(f"{name}: compact detail has no accredited score component")
+            for column, value in zip(COMPONENT_VALUES, values, strict=True):
+                if column in columns and row[column] is None:
+                    row[column] = value
+        return pa.RecordBatch.from_pylist(rows, schema=batch.schema)
 
 
 def reference(
@@ -1313,6 +1389,7 @@ class Publisher:
         fact_bounds=None,
     ):
         from .contracts import CONTRACTS, ordered, validate
+        from .industrial import BASES, BASES_BLOCK, BASES_URI, OLD_BASES_SCHEMA
 
         if getattr(rows, "spilled", None) or (fact_bounds is not None and hasattr(rows, "spilled")):
             if scopes:
@@ -1370,11 +1447,25 @@ class Publisher:
         validation_start = time.perf_counter()
         validate(candidate, complete=set(candidate) == set(CONTRACTS))
         validation_ms = round((time.perf_counter() - validation_start) * 1000, 2)
+        old_scores = {}
         if previous:
             prior_by_name = {r["name"]: r for r in previous["tables"]}
             if "quality_scores" in rows and "quality_scores" in prior_by_name:
-                old = Snapshot(self.root, previous).rows("quality_scores")
+                identities = sorted(
+                    {row["id_resultado"] for row in rows["quality_scores"]}
+                    | set(getattr(rows, "withdrawn_scores", ()))
+                )
+                old = (
+                    Snapshot(self.root, previous, _scoped=True).rows(
+                        "quality_scores",
+                        expression=ds.field("id_resultado").cast("string").isin(identities),
+                        file_pruning_predicate=[("id_resultado", "in", identities)],
+                    )
+                    if identities
+                    else []
+                )
                 by_id = {r["id_resultado"]: r for r in old}
+                old_scores = by_id
                 for row in rows["quality_scores"]:
                     accepted = by_id.get(row["id_resultado"])
                     if accepted and all(
@@ -1395,6 +1486,13 @@ class Publisher:
                         row["last_successful_discovery"] = accepted["last_successful_discovery"]
         # Validate all tables before allowing the first write.
         tables = {name: make_table(name, values) for name, values in rows.items()}
+        if (
+            previous
+            and BASES in tables
+            and not tables[BASES].num_rows
+            and any(ref["name"] == BASES and ref["uri"] != BASES_URI for ref in previous["tables"])
+        ):
+            tables[BASES] = pa.Table.from_pylist([], schema=OLD_BASES_SCHEMA)
         hashes = {name: digest(values) for name, values in rows.items()}
         if pointer and pointer["publication_id"] == operation:
             journal = self.root / "operations" / f"{operation}.json"
@@ -1442,7 +1540,13 @@ class Publisher:
             strategy = "recovered"
             timings = {}
             table = tables[name]
-            rel = prior_refs[name]["uri"] if name in prior_refs else f"tables/{name}"
+            rel = (
+                prior_refs[name]["uri"]
+                if name in prior_refs
+                else BASES_URI
+                if name == BASES and BASES_BLOCK in table.schema.names
+                else f"tables/{name}"
+            )
             target = within(self.root, rel)
             scope = scopes.get(name, {})
             predicate = None
@@ -1524,12 +1628,43 @@ class Publisher:
                             target,
                             table,
                             mode="error",
-                            partition_by=partition_columns(name),
+                            partition_by=[BASES_BLOCK]
+                            if BASES_BLOCK in table.schema.names
+                            else partition_columns(name),
                             configuration=RETENTION,
                             writer_properties=_writer(name),
-                            target_file_size=48 * 1024 * 1024,
+                            target_file_size=2 * 1024 * 1024 if name == BASES else 48 * 1024 * 1024,
                             commit_properties=properties,
                         )
+                    elif (
+                        name == BASES
+                        and BASES_BLOCK in table.schema.names
+                        and not scope
+                        and (predicate is None or hours)
+                    ):
+                        from .calculation_storage import write_blocks
+
+                        with memory_stage("delta_base_blocks", table=name):
+                            strategy = write_blocks(
+                                current,
+                                table,
+                                properties,
+                                _writer(name),
+                                hours=hours or (),
+                                withdrawals=withdrawals,
+                                results=[
+                                    row["id_resultado"] for row in rows.get("quality_scores", ())
+                                ],
+                                starts={
+                                    row["id_resultado"]: row["inicio"]
+                                    for row in (
+                                        *old_scores.values(),
+                                        *rows.get("quality_scores", ()),
+                                    )
+                                },
+                            )
+                        if strategy == "reuse":
+                            ref = prior_refs[name]
                     else:
                         strategy = "merge"
                         names = table.schema.names

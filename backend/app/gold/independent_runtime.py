@@ -163,12 +163,20 @@ class Worker:
         return {"mia_reference_mode": "history"}
 
     def recover_publication(self):
+        from .calculation_storage import MIGRATION, acknowledge_upgrade
+
         output = self.root / "published"
         pending = []
         for path in sorted((output / "operations").glob("*.json")):
             if path in self.acknowledged:
                 continue
             operation = read_json(path)
+            if operation.get("kind") == MIGRATION:
+                if operation["state"] != "ACKNOWLEDGED":
+                    acknowledge_upgrade(output, path, operation)
+                if operation["state"] == "ACKNOWLEDGED":
+                    self.acknowledged.add(path)
+                continue
             # Industrial migration resumes against the legacy pin in pipeline.run().
             if operation.get("kind") == "industrial-migration":
                 from .industrial import acknowledge_promoted_migration

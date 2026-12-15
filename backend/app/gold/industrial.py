@@ -34,10 +34,22 @@ INDUSTRIAL = (
 FREE_BYTES = 5 * 1024**3
 LEGACY_CONTRACT_ID = "cbe74286ffae344459c87d455b8cd0f3b80796c4a0a6f2b3e97f409c9dcb8039"
 INDUSTRIAL_PREFIX = "tables/industrial"
+BASES = "calculation_bases"
+BASES_URI = f"{INDUSTRIAL_PREFIX}/calculation_bases-v2"
+BASES_BLOCK = "base_block"
+TRANSIENT_BASES = "inspection_bases"
+BASE_COLUMNS_OMITTED = {
+    "plant_key",
+    "machine_key",
+    "model_key",
+    "defect_key",
+    "date_key",
+}
+DETAIL_COMPONENTS = frozenset(("aql_score_details", "zc_score_details"))
+COMPONENT_VALUES = ("score", "peso", "contribucion")
 FOLDED = {
     "score_components": ("quality_score_components",),
     "calculation_bases": (
-        "inspection_bases",
         "mia_window_exposures",
         "mia_window_bases",
         "ar_window_exposures",
@@ -58,6 +70,7 @@ FOLDED = {
 }
 LEGACY = {name: table for table, names in FOLDED.items() for name in names}
 OMITTED = {
+    TRANSIENT_BASES,
     "mia_rejections",
     "mia_inspections",
     "ar_intervals",
@@ -86,6 +99,8 @@ PACKED: dict[str, pa.Schema] = {}
 
 def _register(name: str, fields: list[str], sources: tuple[str, ...]) -> None:
     packed = _typed(fields, sources)
+    if name == BASES:
+        packed = packed.append(pa.field(BASES_BLOCK, pa.string(), nullable=False))
     PACKED[name] = packed
     if name not in SCHEMAS:
         SCHEMAS[name] = packed
@@ -131,6 +146,8 @@ def _ensure() -> None:
         fields: list[str] = []
         for source in sources:
             for field in SCHEMAS[source].names:
+                if target == BASES and field in BASE_COLUMNS_OMITTED:
+                    continue
                 if field not in fields:
                     fields.append(field)
         _register(target, fields, sources)
@@ -138,6 +155,11 @@ def _ensure() -> None:
 
 _ensure()
 LEGACY_TABLES = frozenset(CONTRACTS) - (frozenset(PACKED) - {"productions"})
+_OLD_BASES_KINDS = (TRANSIENT_BASES, *FOLDED[BASES])
+OLD_BASES_SCHEMA = _typed(
+    list(dict.fromkeys(field for kind in _OLD_BASES_KINDS for field in SCHEMAS[kind].names)),
+    _OLD_BASES_KINDS,
+)
 
 
 def _rows(tables, name):
@@ -152,15 +174,44 @@ def packed_schema(name: str):
     return PACKED.get(name)
 
 
-def _pack(target: str, kind: str, row: dict) -> dict:
-    packed: dict[str, object] = {field: None for field in PACKED[target].names}
+def base_block(instant: datetime) -> str:
+    return instant.strftime("%Y-%m-%d-%H")
+
+
+def component_key(kind, row):
+    return row["id_resultado"], row["categoria"] if kind == "aql_score_details" else "ZC"
+
+
+def component_values(rows):
+    return {
+        (row["id_resultado"], row["componente"]): tuple(row[field] for field in COMPONENT_VALUES)
+        for row in rows
+        if row["componente"] != "MIA" and row["componente"] != "DAR"
+    }
+
+
+def _pack(
+    target: str, kind: str, row: dict, *, starts=None, parts=None, legacy_bases=False
+) -> dict:
+    physical = OLD_BASES_SCHEMA if target == BASES and legacy_bases else PACKED[target]
+    packed: dict[str, object] = dict.fromkeys(physical.names)
     packed.update({key: value for key, value in row.items() if key in packed})
     packed["base_kind"] = kind
     packed["base_id"] = digest([kind, *(row.get(key) for key in KEYS.get(kind, ()))])
+    if target == BASES and not legacy_bases:
+        instant = row.get("inicio") or (starts or {}).get(row.get("id_resultado"))
+        packed[BASES_BLOCK] = base_block(instant) if instant else "undated"
+        if (
+            parts
+            and kind in DETAIL_COMPONENTS
+            and parts.get(component_key(kind, row))
+            == tuple(row.get(field) for field in COMPONENT_VALUES)
+        ):
+            packed.update(dict.fromkeys(COMPONENT_VALUES))
     return packed
 
 
-def fold(tables) -> dict:
+def fold(tables, *, legacy_bases=False) -> dict:
     """Project one calculation onto the six persisted tables."""
     _ensure()
     productions = {row["id_produccion"]: row for row in _rows(tables, "productions")}
@@ -183,9 +234,19 @@ def fold(tables) -> dict:
             }
         )
     stored = {"quality_scores": scores}
+    starts = {row["id_resultado"]: row["inicio"] for row in scores}
+    components = _rows(tables, "quality_score_components")
+    parts = component_values(components)
     for target, sources in FOLDED.items():
+        if target == BASES and legacy_bases:
+            sources = _OLD_BASES_KINDS
         stored[target] = [
-            _pack(target, source, row) for source in sources for row in _rows(tables, source)
+            _pack(target, source, row, starts=starts, parts=parts, legacy_bases=legacy_bases)
+            for source in sources
+            for row in (
+                components if source == "quality_score_components" else _rows(tables, source)
+            )
+            if legacy_bases or keep_base(source, row)
         ]
     withdrawn = getattr(tables, "withdrawn_scores", ())
     if withdrawn:
@@ -197,6 +258,11 @@ def fold(tables) -> dict:
         out.withdrawn_scores = withdrawn
         return out
     return stored
+
+
+def keep_base(name, row):
+    # A zero numerator neither enters a reference sample nor produces a MIA detail.
+    return name != "mia_window_bases" or row["rechazos"] > 0
 
 
 def legacy_rows(parent_rows: list[dict], name: str) -> list[dict]:
@@ -229,6 +295,8 @@ def readable(manifest: dict) -> set[str]:
     names = persisted_names(manifest)
     if "calculation_bases" in names:
         names.update(LEGACY)
+        if any(ref["name"] == BASES and ref["uri"] != BASES_URI for ref in manifest["tables"]):
+            names.add(TRANSIENT_BASES)
     return names
 
 
@@ -395,6 +463,8 @@ def _stream_quality_scores(current, batch_size: int) -> Iterator[pa.RecordBatch]
 def _stream_packed(current, target: str, batch_size: int) -> Iterator[pa.RecordBatch]:
     source_names = persisted_names(current.manifest)
     target_schema = PACKED[target]
+    starts = _score_starts(current, batch_size) if target == BASES else None
+    parts = _score_parts(current, batch_size) if target == BASES else None
     # Resolve Delta datasets before write_deltalake enters its Tokio runtime.
     datasets = [
         (source, current.table(source).to_pyarrow_dataset())
@@ -406,11 +476,46 @@ def _stream_packed(current, target: str, batch_size: int) -> Iterator[pa.RecordB
         for source, dataset in datasets:
             scanner = dataset.scanner(batch_size=batch_size, use_threads=False)
             for batch in scanner.to_batches():
-                packed = [_pack(target, source, row) for row in batch.to_pylist()]
+                packed = [
+                    _pack(target, source, row, starts=starts, parts=parts)
+                    for row in batch.to_pylist()
+                    if keep_base(source, row)
+                ]
                 if packed:
                     yield pa.RecordBatch.from_pylist(packed, schema=target_schema)
 
     return generate()
+
+
+def _score_starts(current, batch_size):
+    if "quality_scores" not in persisted_names(current.manifest):
+        return {}
+    return {
+        row["id_resultado"]: row["inicio"]
+        for batch in current.batches(
+            "quality_scores",
+            columns=["id_resultado", "inicio"],
+            batch_size=batch_size,
+            max_rows=2**31,
+        )
+        for row in batch.to_pylist()
+    }
+
+
+def _score_parts(current, batch_size):
+    names = readable(current.manifest)
+    if "quality_score_components" not in names:
+        return {}
+    return component_values(
+        row
+        for batch in current.batches(
+            "quality_score_components",
+            columns=["id_resultado", "componente", *COMPONENT_VALUES],
+            batch_size=batch_size,
+            max_rows=2**31,
+        )
+        for row in batch.to_pylist()
+    )
 
 
 def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_size: int) -> int:
@@ -470,14 +575,18 @@ def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_s
             if source not in source_names:
                 continue
             key_col = KEYS[source][0]
+            columns = [key_col, "rechazos"] if source == "mia_window_bases" else [key_col]
             for batch in current.batches(
                 source,
-                columns=[key_col],
+                columns=columns,
                 batch_size=batch_size,
                 max_rows=2**31,
                 _physical=True,
             ):
-                expected[source] += batch.num_rows
+                if source == "mia_window_bases":
+                    expected[source] += sum(value > 0 for value in batch["rechazos"].to_pylist())
+                else:
+                    expected[source] += batch.num_rows
         target_ref = completed[target]
         target_dt = DeltaTable(
             str(within(root, target_ref["uri"])), version=target_ref["delta_version"]
@@ -622,7 +731,7 @@ def migrate(
     resumed: list[str] = []
     writer_props = WriterProperties(compression="ZSTD")
     for name in INDUSTRIAL:
-        rel = f"{INDUSTRIAL_PREFIX}/{name}"
+        rel = BASES_URI if name == BASES else f"{INDUSTRIAL_PREFIX}/{name}"
         if _verified_ref(root, name, completed.get(name), rel, operation_id):
             resumed.append(name)
             continue
@@ -647,7 +756,8 @@ def migrate(
             schema_mode="overwrite",
             configuration=RETENTION,
             writer_properties=writer_props,
-            target_file_size=48 * 1024 * 1024,
+            partition_by=[BASES_BLOCK] if name == BASES else None,
+            target_file_size=2 * 1024 * 1024 if name == BASES else 48 * 1024 * 1024,
             commit_properties=properties,
         )
         dt = DeltaTable(str(target))

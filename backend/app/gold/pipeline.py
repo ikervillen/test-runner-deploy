@@ -2498,10 +2498,15 @@ def _run(
                     else None
                 )
             if previous is not None and recovery is None:
+                from .calculation_storage import upgrade
                 from .industrial import is_industrial, migrate
 
                 if not is_industrial(previous.manifest):
                     migrate(output_root, cleanup=False)
+                    previous = Snapshot.open(
+                        output_root, table_cache_size=2 if lane == "live" else None
+                    )
+                elif upgrade(output_root, previous):
                     previous = Snapshot.open(
                         output_root, table_cache_size=2 if lane == "live" else None
                     )
@@ -2611,9 +2616,16 @@ def _run(
                                 failpoint=failpoint,
                                 verified_base=previous,
                             )
-                            from .industrial import fold
+                            from .industrial import BASES, BASES_URI, fold
 
-                            published_tables = fold(tables)
+                            published_tables = fold(
+                                tables,
+                                legacy_bases=(
+                                    recovery is not None
+                                    and previous is not None
+                                    and previous.ref(BASES)["uri"] != BASES_URI
+                                ),
+                            )
                             result = publisher.publish(
                                 snap,
                                 published_tables,

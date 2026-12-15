@@ -1172,7 +1172,22 @@ def _archive_manifest(manifest: dict) -> dict:
 
 
 def _affected_results(root: Path, previous: dict | None, manifest: dict, *, check=lambda: None):
+    from .calculation_storage import MIGRATION
     from .industrial import LEGACY
+
+    migration = root / "operations" / f"bases-{manifest['publication_id']}.json"
+    if migration.is_file():
+        journal = read_json(migration)
+        if (
+            not previous
+            or journal.get("kind") != MIGRATION
+            or journal.get("state") != "ACKNOWLEDGED"
+            or journal.get("base_publication_id") != previous["publication_id"]
+            or journal.get("receipt") not in manifest["tables"]
+            or not journal.get("verified")
+        ):
+            raise IntegrityError("Archive cannot cross an unaccredited bases migration")
+        return set()
 
     def logical_refs(pin):
         refs = {table["name"]: table for table in pin["tables"]} if pin else {}
@@ -1354,6 +1369,7 @@ def _changed_keys(
                         if name == "quality_scores" and not _eligible({"quality_scores": [row]}):
                             continue
                         values = _plain(row) if plain else _semantic(row)
+                        values.pop("base_block", None)
                         # Parquet column order and Delta commit bookkeeping are not revisions.
                         fingerprint = digest(values)
                         counts = changes[identity]

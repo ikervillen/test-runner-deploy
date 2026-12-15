@@ -182,24 +182,50 @@ class _LiveSweep:
 
 
 def _retire_live_tables(root, pinned, sweep):
+    from itertools import chain
+
+    from .calculation_storage import MIGRATION, OLD_BASES_URIS
     from .industrial import LEGACY_TABLES, is_industrial
 
-    for path in (root / "operations").glob("migrate-*.json"):
+    operations = root / "operations"
+    for path in chain(operations.glob("migrate-*.json"), operations.glob("bases-*.json")):
         if path.stat().st_mtime >= sweep.recent:
             continue
         journal = read_json(path)
-        if journal.get("kind") != "industrial-migration" or journal.get("state") != "ACKNOWLEDGED":
+        if journal.get("state") != "ACKNOWLEDGED":
             continue
         _, migrated = envelope(root, journal["migrated_publication_id"])
+        compacted = journal.get("kind") == MIGRATION
+        refs = {ref["name"]: ref for ref in migrated["tables"]}
         if (
             not is_industrial(migrated)
-            or migrated.get("previous_publication_id") != journal.get("source_publication_id")
-            or {ref["name"]: ref for ref in migrated["tables"]} != journal["completed_tables"]
+            or (
+                compacted
+                and (
+                    refs.get("calculation_bases") != journal["receipt"]
+                    or migrated.get("previous_publication_id") != journal["base_publication_id"]
+                    or not journal.get("verified")
+                )
+            )
+            or (
+                not compacted
+                and (
+                    journal.get("kind") != "industrial-migration"
+                    or migrated.get("previous_publication_id")
+                    != journal.get("source_publication_id")
+                    or refs != journal["completed_tables"]
+                )
+            )
         ):
             raise IntegrityError("Retirement has no verified industrial publication")
         for ref in journal.get("retired_refs", []):
             name, uri = ref["name"], ref["uri"]
-            if name not in LEGACY_TABLES or uri != f"tables/{name}":
+            allowed = (
+                name == "calculation_bases" and uri in OLD_BASES_URIS
+                if compacted
+                else name in LEGACY_TABLES and uri == f"tables/{name}"
+            )
+            if not allowed:
                 raise IntegrityError("Retired Delta path differs from the migration contract")
             directory = root / uri
             if directory.is_symlink() or within(root, uri) != directory:
