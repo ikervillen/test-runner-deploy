@@ -11,6 +11,7 @@ import pyarrow as pa
 from deltalake import DeltaTable
 
 from .common import IntegrityError, canonical, digest, now, slot_stamp
+from .exchange_storage import compacted_path, open_document
 from .lista_ar import CODE_FIELDS
 from .runtime import atomic_json
 
@@ -20,7 +21,7 @@ def schema_hash(schema):
 
 
 def _read(path):
-    with path.open(encoding="utf-8") as stream:
+    with open_document(path) as stream:
         return json.load(stream)
 
 
@@ -35,7 +36,7 @@ def _inside(root, relative):
 
 
 def immutable_json(path, value):
-    if path.exists():
+    if path.exists() or compacted_path(path).is_file():
         if canonical(_read(path)) != canonical(value):
             raise IntegrityError("Immutable publication identity was reused")
         return

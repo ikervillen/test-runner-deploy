@@ -1,5 +1,6 @@
 """Lane-owned lot journal and immutable handoff; no shared mutable control database."""
 
+import itertools
 import json
 import os
 from contextlib import contextmanager
@@ -208,6 +209,84 @@ def release_lot_files(root, *, apply=False, limit=None):
             if apply:
                 path.unlink()
     return removed, logical, physical
+
+
+def _reachable_lots(root, pins):
+    seen = set()
+    todo = [(root, identity) for identity in pins]
+    while todo:
+        folder, identity = todo.pop()
+        if (folder, identity) in seen:
+            continue
+        seen.add((folder, identity))
+        if not valid_hash(identity):
+            raise IntegrityError("Invalid Exchange lot dependency")
+        path = folder / f"{identity}.json"
+        if path.is_symlink() or not path.is_file():
+            raise IntegrityError(f"Exchange lot dependency is missing: {identity}")
+        if folder != root / "records":
+            value = checked_json(folder, identity)
+            if folder == root:
+                # V2 reads only its index. Its legacy id records provenance.
+                if value["schema_id"] == LOT_SCHEMA:
+                    if value["lots_root"]:
+                        todo.append((root / "pages", value["lots_root"][0]))
+                elif value["schema_id"] == "fenix-lots-v1":
+                    todo.extend((root / "records", row["hash"]) for row in value.get("lots", []))
+                else:
+                    raise IntegrityError("Invalid Exchange lot publication")
+            elif "records" in value:
+                todo.extend((root / "records", row[0]) for row in value["records"].values())
+            else:
+                todo.extend((root / "pages", row[0]) for row in value["children"].values())
+        yield path
+
+
+def maintain_lots(root, plan, *, before, limit, check):
+    """Run after publishing, resuming the graph and directory iteration next turn."""
+    pointer = root / "current.json"
+    if not pointer.is_file():
+        return 0
+    directories = (root, root / "records", root / "pages")
+    if any(path.is_symlink() for path in directories):
+        raise IntegrityError("Unsafe Exchange lot path")
+    head = json.loads(pointer.read_text(encoding="utf-8"))
+    pins = {head["publication_id"], *_reader_pins(root)}
+    if head.get("previous_publication_id"):
+        pins.add(head["previous_publication_id"])
+    if plan.get("roots") != pins:
+        plan.clear()
+        plan.update(roots=pins, walk=_reachable_lots(root, pins), live=set())
+    if plan.get("blocked"):
+        return 0
+    released = 0
+    for _ in range(limit):
+        if not check():
+            break
+        if "walk" in plan:
+            try:
+                path = next(plan["walk"], None)
+            except (OSError, ValueError, IntegrityError, KeyError, TypeError):
+                plan.clear()
+                plan.update(roots=pins, blocked=True)
+                raise
+            if path is not None:
+                plan["live"].add(path)
+                continue
+            plan.pop("walk")
+            plan["files"] = itertools.chain(*(folder.glob("*.json") for folder in directories))
+        path = next(plan["files"], None)
+        if path is None:
+            plan.clear()
+            break
+        if path in plan["live"] or not valid_hash(path.stem) or path.is_symlink():
+            continue
+        info = path.lstat()
+        if info.st_mtime < before and path.is_file():
+            path.unlink()
+            if info.st_nlink == 1:
+                released += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+    return released
 
 
 def _commit_pointer(root, publication_id):
