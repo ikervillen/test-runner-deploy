@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import portalocker
@@ -20,12 +20,14 @@ from .catalog_storage import historical_mp9
 from .common import LIVE_SLOT_FAMILIES, IntegrityError, canonical, digest, now
 from .config import load_config
 from .contracts import CONTRACTS
+from .exchange_storage import compact_bronze, compact_silver
 from .live_epoch import BOOTSTRAP, epoch
 from .pipeline_archive import Archive
 from .pipeline_archive_queue import ArchiveQueue
 from .pipeline_coverage import SCAN_KEY, journal_rows
 from .pipeline_handoff import BronzeHandoff
 from .pipeline_intake import Intake, discover_lanes
+from .pipeline_lots import maintain_lots
 from .pipeline_policy import LANES, STORES, IndependentPipelines
 from .pipeline_publications import SilverSnapshot, publish_coverage, publish_family
 from .pipeline_retirement_queue import RetirementQueue
@@ -148,6 +150,9 @@ class PipelineWorker:
         self.discovery_cache = {}
         self.ar_discovery = None
         self.ar_result = (None, None)
+        self.exchange_maintenance = {}
+        self.lot_maintenance = {}
+        self.maintenance_phase = 0
 
     def resolve_identity(self):
         context = [
@@ -709,6 +714,38 @@ class PipelineWorker:
             result.setdefault("timing_zc", {}).update(timing)
         return result, seconds
 
+    def maintain_exchange(self, intake, *, seconds):
+        if self.lane != "live" or self.t0 is None or seconds <= 0:
+            return
+        deadline = time.monotonic() + min(seconds, 0.25)
+        before = (datetime.now(UTC) - timedelta(days=1)).timestamp()
+        phase = self.maintenance_phase % 3
+        self.maintenance_phase += 1
+        root = self.storage.exchange
+
+        def check():
+            return not self.stop.is_set() and time.monotonic() < deadline
+
+        try:
+            if phase == 0:
+                physical = maintain_lots(
+                    root / "lots", self.lot_maintenance, before=before, limit=4096, check=check
+                )
+            elif phase == 1:
+                physical = compact_silver(
+                    root / "silver", self.exchange_maintenance, before=before, limit=32, check=check
+                )
+            else:
+                through = int(intake.setting(SCAN_KEY) or 0)
+                physical = compact_bronze(root / "bronze", intake, before=before, through=through)
+        except (OSError, ValueError, IntegrityError, KeyError, TypeError) as error:
+            self.event({"event": "EXCHANGE_MAINTENANCE_ERROR", "phase": phase, "error": str(error)})
+            return
+        if physical:
+            self.event(
+                {"event": "EXCHANGE_MAINTENANCE", "phase": phase, "physical_bytes": physical}
+            )
+
     def cycle(self, intake, *, phases=PHASES, executor=run_phase):
         """One-shot operation shares intake and confirmation with the continuous scheduler."""
         self.archive_turn()
@@ -737,6 +774,7 @@ class PipelineWorker:
                 for f, r in results.items()
             },
         )
+        self.maintain_exchange(intake, seconds=0.25)
         return results
 
     def continuous(self, intake, *, phases=PHASES, executor=run_phase):
@@ -914,6 +952,10 @@ class PipelineWorker:
                     workers=[{"family": f} for f in active],
                     last_capture=captured,
                 )
+                if len(active) < self.parallel:
+                    self.maintain_exchange(
+                        intake, seconds=self.policy.poll_seconds - (time.monotonic() - began)
+                    )
                 self.stop.wait(max(0, self.policy.poll_seconds - (time.monotonic() - began)))
             for future, _ in active.values():
                 future.result()

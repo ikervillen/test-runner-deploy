@@ -1,11 +1,13 @@
 """Bounded readers of a lane's immutable captured-Bronze feed."""
 
+import gzip
 import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
 from .common import IntegrityError, digest
+from .exchange_storage import bronze_block
 from .pipeline_policy import LANES
 from .sources import Snapshot, _read_limited, capture_identity
 
@@ -37,8 +39,20 @@ class BronzeFeed:
     def captures(self, *, after, limit):
         if type(after) is not int or after < 0 or type(limit) is not int or limit < 1:
             raise IntegrityError("Bronze feed requires an explicit cursor and positive limit")
+        packed_start, packed = None, []
         for sequence in range(after + 1, min(self.sequence, after + limit) + 1):
-            value = json.loads((self.root / "entries" / (str(sequence) + ".json")).read_text())
+            try:
+                value = json.loads((self.root / "entries" / f"{sequence}.json").read_text())
+            except FileNotFoundError:
+                path, start = bronze_block(self.root, sequence)
+                if start != packed_start:
+                    with gzip.open(path, "rt", encoding="utf-8") as stream:
+                        packed = json.load(stream)
+                    packed_start = start
+                index = sequence - start
+                if index >= len(packed):
+                    raise IntegrityError("Compacted Bronze Exchange block is incomplete") from None
+                value = packed[index]
             payload = {k: v for k, v in value.items() if k != "capture_id"}
             if digest(payload) != value.get("capture_id") or (
                 value.get("schema_id") != "fenix-bronze-capture-v1"

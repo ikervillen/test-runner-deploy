@@ -190,6 +190,7 @@ class Intake:
         return recovered
 
     def publish_captures(self, exchange, *, limit):
+        from .exchange_storage import bronze_document
         from .pipeline_publications import immutable_json
         from .runtime import atomic_json
 
@@ -206,16 +207,7 @@ class Intake:
             "SELECT rowid,* FROM inputs WHERE rowid>? ORDER BY rowid LIMIT ?", (cursor, limit)
         ).fetchall()
         for row in rows:
-            payload = {
-                "schema_id": "fenix-bronze-capture-v1",
-                "identity": identity,
-                "lane": self.lane,
-                "sequence": row["rowid"],
-                "input_id": row["input_id"],
-                "family": row["family"],
-                "snapshot": json.loads(row["descriptor"]),
-            }
-            value = {**payload, "capture_id": digest(payload)}
+            value = bronze_document(identity, self.lane, row)
             immutable_json(entries / (str(row["rowid"]) + ".json"), value)
             atomic_json(
                 root / "current.json",

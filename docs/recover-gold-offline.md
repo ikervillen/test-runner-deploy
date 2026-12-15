@@ -2,16 +2,22 @@
 
 Pega el bloque en PowerShell en el servidor Windows, con el motor Docker operativo. Gold Live y el resto de consumidores del volumen tienen que estar parados. No hace falta Ubuntu, una imagen nueva ni dependencias nuevas.
 
-El contenedor temporal reutiliza la imagen, el Python y el `uv.lock` ya instalados. Si esa imagen ya es la revisión Gold de esta PR, no escribe nada en C:. Si la revisión es otra y el lock coincide, superpone solo el código fijado desde un ZIP temporal y lo borra al salir. El volumen Gold no se copia: se monta en su sitio. `--pull never` y `--rm` evitan capas y contenedores residuales. El scratch del proceso es un tmpfs de 64 MiB en RAM.
+El contenedor temporal reutiliza la imagen y el Python locales. Si la imagen tiene otra revisión Gold con el mismo lock de dependencias, monta el código fijado desde un ZIP temporal y lo borra al salir. Monta el volumen Gold existente. El espacio temporal interno está limitado a 64 MiB en RAM.
 
 Pon `$Apply = $false` para el diagnóstico en solo lectura. Con `$Apply = $true` el bloque exige 5 GiB libres en C: antes de escribir y vuelve a medir C: al terminar. Repite el mismo bloque para reanudar. Después valida el histórico desde T0 y el simulador antes de devolver el servicio.
+
+Si aparece `HISTORY_DATA_MISSING`, el campo `blocked` identifica la publicación, tabla, versión Delta y ruta ausente. El progreso también indica cuántos resultados se recuperaron mediante las bases acreditadas. Si falta evidencia única, la retirada queda detenida para esa dependencia hasta restaurar los archivos o disponer de una copia verificable. Los bytes liberados dentro de Docker se miden por separado del espacio físico de C:.
+
+El mantenimiento ordinario separa los pines del archivo histórico de la limpieza de los inputs de Gold, la evidencia copiada y los registros técnicos. El cursor Delta conserva por tabla la versión mínima que el archivo puede necesitar y guarda el avance cuando se agota el turno. Las referencias recientes, los lectores y las operaciones activas mantienen sus protecciones. Los Parquet del log Delta y los datos originales de Bronze y Silver quedan fuera de este barrido.
+
+El propietario de Exchange elimina lotes técnicos inalcanzables y compacta los documentos Silver y los descriptores Bronze de más de 24 horas. Los lectores conservan los mismos identificadores, verifican el mismo contenido y pueden leer las copias compactadas. El despliegue posterior debe coordinar Ingesta y Gold antes de permitir la compactación. Tras compactar, cualquier rollback debe usar lectores compatibles con los documentos comprimidos. El CSV original de Bronze permanece intacto.
 
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
     $Context = 'desktop-linux'
     $Project = 'fenix-aiala-independent'
-    $GoldRevision = 'e781a20e0392b3ac5650c009d936837ecaaebe48'
+    $GoldRevision = '120334a818ba65382b3f5076c9f0cc370f3c9086'
     $Turns = 24
     $Apply = $true
 
@@ -102,7 +108,10 @@ Pon `$Apply = $false` para el diagnóstico en solo lectura. Con `$Apply = $true`
         }
     } finally {
         if ($scratch -and (Test-Path -LiteralPath $scratch -PathType Container)) {
-            Remove-Item -LiteralPath $scratch -Recurse -Force
+            $resolved = (Resolve-Path -LiteralPath $scratch).ProviderPath
+            $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([char]'\')
+            if ((Split-Path -LiteralPath $resolved) -ne $temp) { throw 'Ruta temporal inesperada.' }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
         }
     }
 }

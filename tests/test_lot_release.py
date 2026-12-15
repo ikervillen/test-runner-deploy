@@ -1,10 +1,18 @@
 """Superseded Exchange lot generations are measurable and removable."""
 
 import json
+from time import time
 
-from ingesta_delta_lake.common import digest
+import pytest
+
+from ingesta_delta_lake.common import IntegrityError, digest
 from ingesta_delta_lake.pipeline_lot_index import LOT_SCHEMA, LotIndex
-from ingesta_delta_lake.pipeline_lots import _commit_pointer, pin_reader, release_lot_files
+from ingesta_delta_lake.pipeline_lots import (
+    _commit_pointer,
+    maintain_lots,
+    pin_reader,
+    release_lot_files,
+)
 from ingesta_delta_lake.pipeline_publications import immutable_json
 from ingesta_delta_lake.runtime import atomic_json
 
@@ -121,3 +129,42 @@ def test_gold_reads_generation_a_while_ingesta_publishes_b_and_c(tmp_path, monke
         assert checked_json(root, generation_a)["lots_root"] == root_a
     release_lot_files(root, apply=True)
     assert not (root / f"{generation_a}.json").exists()
+
+
+def test_automatic_cleanup_is_bounded_despite_a_missing_legacy_lot_manifest(tmp_path, monkeypatch):
+    monkeypatch.setenv("FENIX_RELEASE", "off")
+    root = tmp_path / "lots"
+    index = LotIndex(root / "pages")
+    records = root / "records"
+    records.mkdir(parents=True)
+    orphan = records / f"{digest('orphan')}.json"
+    orphan.write_bytes(b"x" * 8192)
+    first = digest("missing legacy publication")
+    tree = None
+    plan = {}
+    for number in range(12):
+        record = {"lot_id": "lot", "number": number}
+        key = digest(record)
+        immutable_json(records / f"{key}.json", record)
+        tree = index.update(tree, {digest("lot"): [key, False]})
+        value = {
+            "schema_id": LOT_SCHEMA,
+            "owner": "producer",
+            "frontier": None,
+            "lots_root": tree,
+            "legacy_publication": first,
+        }
+        publication = digest(value)
+        immutable_json(root / f"{publication}.json", value)
+        _commit_pointer(root, publication)
+        for _ in range(15):
+            maintain_lots(root, plan, before=time() + 1, limit=2, check=lambda: True)
+        assert (records / f"{key}.json").is_file()
+        assert len(list(records.glob("*.json"))) <= 2
+        assert not orphan.exists()
+    missing = records / f"{key}.json"
+    missing.unlink()
+    orphan.write_bytes(b"orphan")
+    with pytest.raises(IntegrityError, match="dependency is missing"):
+        maintain_lots(root, {}, before=time() + 1, limit=128, check=lambda: True)
+    assert orphan.exists()

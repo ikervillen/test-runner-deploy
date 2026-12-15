@@ -1,0 +1,198 @@
+"""Bounded maintenance of Exchange metadata, preserving the original wire format."""
+
+import gzip
+import hashlib
+import itertools
+import json
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+from .common import IntegrityError, digest
+
+BRONZE_BLOCK = 64
+
+
+def bronze_block(root, sequence):
+    start = sequence - (sequence - 1) % BRONZE_BLOCK
+    return root / "packs" / f"{start}.json.gz", start
+
+
+def compacted_path(path):
+    return path.with_suffix(path.suffix + ".gz")
+
+
+def open_document(path):
+    try:
+        return path.open(encoding="utf-8")
+    except FileNotFoundError:
+        return gzip.open(compacted_path(path), "rt", encoding="utf-8")
+
+
+def bronze_document(identity, lane, row):
+    payload = {
+        "schema_id": "fenix-bronze-capture-v1",
+        "identity": identity,
+        "lane": lane,
+        "sequence": row["rowid"],
+        "input_id": row["input_id"],
+        "family": row["family"],
+        "snapshot": json.loads(row["descriptor"]),
+    }
+    return {**payload, "capture_id": digest(payload)}
+
+
+def _span(stat):
+    if stat.st_nlink != 1:
+        return 0
+    return stat.st_blocks * 512 if hasattr(stat, "st_blocks") else stat.st_size
+
+
+def _content_hash(stream):
+    return hashlib.file_digest(stream, "sha256").digest()
+
+
+def _sync_directory(path):
+    if os.name != "nt":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _compact(path):
+    info = path.lstat()
+    if path.is_symlink() or info.st_nlink != 1:
+        return 0
+    target = compacted_path(path)
+    if target.is_symlink():
+        raise IntegrityError("Silver archive metadata escapes its store")
+    extra = 0
+    if not target.is_file():
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                with (
+                    path.open("rb") as source,
+                    gzip.GzipFile(
+                        filename="", fileobj=pending, mode="wb", compresslevel=3, mtime=0
+                    ) as compressed,
+                ):
+                    shutil.copyfileobj(source, compressed, length=64 * 1024)
+                pending.flush()
+                os.fsync(pending.fileno())
+                extra = _span(os.fstat(pending.fileno()))
+            except BaseException:
+                pending.close()
+                temporary.unlink(missing_ok=True)
+                raise
+        try:
+            if extra >= _span(info):
+                return 0
+            os.replace(temporary, target)
+            _sync_directory(target.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+    with path.open("rb") as source, gzip.open(target, "rb") as archived:
+        if _content_hash(source) != _content_hash(archived):
+            raise IntegrityError("Compressed Silver metadata differs from the original")
+    path.unlink()
+    return _span(info) - extra
+
+
+def compact_silver(root, plan, *, before, limit, check):
+    """Keep immutable Silver pins readable, replacing only byte-identical copies."""
+    directories = (root / "publications", root / "controls")
+    if any(path.is_symlink() for path in (root, *directories)):
+        raise IntegrityError("Unsafe Silver Exchange path")
+    if "silver_paths" not in plan:
+        plan["silver_paths"] = itertools.chain(*(path.glob("*.json") for path in directories))
+    released = 0
+    for _ in range(limit):
+        if not check():
+            break
+        path = next(plan["silver_paths"], None)
+        if path is None:
+            plan.pop("silver_paths")
+            break
+        if len(path.stem) != 64 or any(c not in "0123456789abcdef" for c in path.stem):
+            continue
+        if path.stat().st_mtime < before and path.stat().st_size > 4096:
+            released += _compact(path)
+    return released
+
+
+def compact_bronze(root, intake, *, before, through):
+    """Replace a consumed block of Exchange descriptors, retaining the raw Bronze."""
+    setting = "exchange_bronze_compacted_through"
+    first = int(intake.setting(setting) or 0) + 1
+    last = first + BRONZE_BLOCK - 1
+    if last > through:
+        return 0
+    target, _ = bronze_block(root, first)
+    paths = [root / "entries" / f"{sequence}.json" for sequence in range(first, last + 1)]
+    if any(path.is_symlink() for path in (root, root / "entries", target.parent, target, *paths)):
+        raise IntegrityError("Unsafe Bronze Exchange path")
+    if any(path.is_file() and path.stat().st_mtime >= before for path in paths):
+        return 0
+    published = json.loads((root / "current.json").read_text(encoding="utf-8"))
+    owner = json.loads(intake.setting("identity"))
+    if owner.get("identity") != published["identity"] or owner.get("lane") != published["lane"]:
+        raise IntegrityError("Bronze maintenance belongs to another Exchange")
+    if published["sequence"] <= last:
+        return 0
+    extra = 0
+    if not target.is_file():
+        rows = intake.db.execute(
+            "SELECT rowid, input_id, family, descriptor FROM inputs WHERE rowid BETWEEN ? AND ? "
+            "ORDER BY rowid",
+            (first, last),
+        )
+        records = [bronze_document(published["identity"], published["lane"], row) for row in rows]
+        _verify_bronze_block(records, first, published)
+        _same_bronze_entries(paths, records)
+        target.parent.mkdir(exist_ok=True)
+        temporary = target.with_suffix(".tmp")
+        with temporary.open("wb") as stream:
+            with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as compressed:
+                compressed.write(json.dumps(records, ensure_ascii=False).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        extra = _span(temporary.stat())
+        os.replace(temporary, target)
+        _sync_directory(target.parent)
+    with gzip.open(target, "rt", encoding="utf-8") as stream:
+        records = json.load(stream)
+    _verify_bronze_block(records, first, published)
+    _same_bronze_entries(paths, records)
+    released = 0
+    for path in paths:
+        if path.is_file():
+            released += _span(path.stat())
+            path.unlink()
+    if (root / "entries").is_dir():
+        _sync_directory(root / "entries")
+    intake.set(setting, str(last))
+    return max(0, released - extra)
+
+
+def _same_bronze_entries(paths, records):
+    for path, record in zip(paths, records, strict=True):
+        if path.is_file() and json.loads(path.read_text(encoding="utf-8")) != record:
+            raise IntegrityError("Compacted Bronze Exchange descriptor differs")
+
+
+def _verify_bronze_block(records, first, pointer):
+    if len(records) != BRONZE_BLOCK:
+        raise IntegrityError("Compacted Bronze Exchange block is incomplete")
+    for sequence, value in enumerate(records, first):
+        payload = {key: item for key, item in value.items() if key != "capture_id"}
+        if (
+            value["sequence"] != sequence
+            or value["identity"] != pointer["identity"]
+            or value["lane"] != pointer["lane"]
+            or digest(payload) != value["capture_id"]
+        ):
+            raise IntegrityError("Compacted Bronze Exchange capture is not accredited")
