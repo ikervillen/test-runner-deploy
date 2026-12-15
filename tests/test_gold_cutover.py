@@ -49,6 +49,29 @@ def test_promoted_publication_can_be_acknowledged_without_replaying_input(gold):
     assert json.loads(pending.read_bytes())["state"] == "VERIFIED"
 
 
+def test_preflight_hands_historical_append_to_the_resume_path(gold):
+    base, identity = "c" * 64, "b" * 64
+    directory = gold / "published" / "publications"
+    directory.mkdir()
+    (directory / f"{base}.json").write_text("{}", encoding="utf-8")
+    path = gold / "published" / "operations" / f"business-{identity}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "kind": "gold-business-history-append",
+                "operation_id": identity,
+                "state": "PREPARED",
+                "base_publication_id": base,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pending_publication(gold) == identity
+    (directory / f"{base}.json").unlink()
+    with pytest.raises(ValueError, match="Unrecognized Gold maintenance"):
+        pending_publication(gold)
+
+
 @pytest.mark.parametrize("reason", ["missing", "unknown", "multiple"])
 def test_cutover_stops_on_unrecognized_or_ambiguous_recovery(gold, reason):
     journal(gold, "b" * 64, state="OTHER" if reason == "unknown" else "PREPARED")

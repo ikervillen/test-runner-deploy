@@ -11,12 +11,29 @@ def pending_publication(root: Path) -> str:
     if not operations.is_dir():
         raise ValueError("Gold Live has no operations directory at its declared mount")
     pending = []
+    technical = {
+        "industrial-migration": ("migrate-", {"IN_PROGRESS"}, "source_publication_id"),
+        "industrial-base-blocks": ("bases-", {"PREPARED", "VERIFIED"}, "operation_id"),
+        "gold-business-history-append": ("business-", {"PREPARED", "VERIFIED"}, "operation_id"),
+    }
     for path in operations.glob("*.json"):
         operation = json.loads(path.read_text(encoding="utf-8"))
         state = operation["state"]
         if state == "ACKNOWLEDGED":
             continue
         identity = operation["operation_id"]
+        if layout := technical.get(operation.get("kind")):
+            prefix, allowed, key = layout
+            base = operation["base_publication_id"]
+            if (
+                state not in allowed
+                or path.stem != prefix + operation[key]
+                or any(re.fullmatch(r"[a-f0-9]{64}", value) is None for value in (identity, base))
+                or not (root / "published" / "publications" / f"{base}.json").is_file()
+            ):
+                raise ValueError(f"Unrecognized Gold maintenance journal: {path.name}")
+            pending.append((identity, None))
+            continue
         source = operation["input_publication_id"]
         if (
             state not in {"PREPARED", "VERIFIED"}
@@ -38,7 +55,7 @@ def pending_publication(root: Path) -> str:
         pointer.exists()
         and json.loads(pointer.read_text(encoding="utf-8"))["publication_id"] == identity
     )
-    if not promoted and not (root / "inputs" / f"{source}.json").is_file():
+    if source and not promoted and not (root / "inputs" / f"{source}.json").is_file():
         raise ValueError(f"Gold publication {identity} is missing its original input {source}")
     return identity
 
