@@ -39,6 +39,7 @@ def recover(root, *, apply=False, turns=24):
     reclaimed = 0
     phase = 0
     plan: dict = {}
+    maintenance: dict = {}
     with portalocker.Lock(worker / "worker.lock", timeout=0):
         for path, pending in _pending_operations(published, acknowledged):
             if pending.get("kind") == OPERATION:
@@ -69,7 +70,12 @@ def recover(root, *, apply=False, turns=24):
                     return outcome
                 continue
             outcome = maintain_live(
-                published, seconds=30, phase=phase, offline=True, acknowledged=acknowledged
+                published,
+                seconds=30,
+                phase=phase,
+                offline=True,
+                acknowledged=acknowledged,
+                plan=maintenance,
             )
             reclaimed += outcome.get("physical_bytes_released", 0)
             phase += 1

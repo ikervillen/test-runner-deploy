@@ -341,6 +341,53 @@ def referenced_files(root, identity: str, *, files=None, check=lambda: None) -> 
     return files
 
 
+def walk_references(root, identity, paths, complete):
+    """Provide checkpoints during an immutable graph walk.
+
+    A path is reusable only after all of its children have been checked. The
+    caller can interrupt the generator between objects or abandon an old root.
+    """
+    manifest = within(root, f"{_publication_id(identity)}.json")
+    if not manifest.is_file():
+        raise IntegrityError("Gold input pin is missing")
+    document = read_json(manifest, max_bytes=MAX_MANIFEST_BYTES)
+    if digest(document) != identity or "tables" not in document:
+        raise IntegrityError("Gold input pin is corrupt")
+    paths.add(manifest)
+
+    def visit(ref):
+        if not isinstance(ref, dict) or "uri" not in ref:
+            return
+        path = within(root, ref["uri"])
+        if not path.is_file():
+            raise IntegrityError("Gold input pin is incomplete")
+        if path in complete:
+            if path.suffix == ".json" and complete[path] != ref.get("hash"):
+                raise IntegrityError("Gold input pin confirms a different immutable object")
+            return
+        paths.add(path)
+        yield
+        if path.suffix == ".json":
+            node = read_json(path, max_bytes=max(PAGE_LIMIT, MAX_MANIFEST_BYTES))
+            if digest(node) != ref.get("hash"):
+                raise IntegrityError("Gold input pin is corrupt")
+            for child in (*node.get("parts", ()), *node.get("children", {}).values()):
+                yield from visit(child)
+        complete[path] = ref.get("hash")
+
+    yield
+    for ref in document["tables"]:
+        if not isinstance(ref, dict):
+            raise IntegrityError("Gold input pin is incomplete")
+        yield from visit(ref)
+        for child in (*ref.get("parts", ()), *ref.get("parts_pages", ())):
+            yield from visit(child)
+        if ref.get("parts_root"):
+            yield from visit(ref["parts_root"])
+        for child in ref.get("family_roots", {}).values():
+            yield from visit(child)
+
+
 def reader_pins(root) -> set[str]:
     """Publication ids held by a concurrent reader. An unreadable pin blocks deletion."""
     folder = root / "readers"

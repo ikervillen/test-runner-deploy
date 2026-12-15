@@ -52,6 +52,7 @@ class Worker:
         self.maintenance_phase = 0
         self.maintenance_due = 0.0
         self.archive_plan = {}
+        self.storage_plan = {}
 
     def prepare_spill(self):
         self.spill_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -353,6 +354,7 @@ class Worker:
                 acknowledged=self.acknowledged,
                 history_pending=result["storage_history"]["status"]
                 in {"VERIFYING", "ARCHIVE_CATCHUP", "IMPORTING_REVISIONS", "HISTORY_DATA_MISSING"},
+                plan=self.storage_plan,
             )
         except Exception as exc:
             result["storage_maintenance"] = {"status": "DEFERRED", "reason": str(exc)}

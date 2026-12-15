@@ -1093,6 +1093,8 @@ class Publisher:
                     "replaying it would roll the current pointer back"
                 )
         else:
+            if (self.root / "publications" / f"{operation}.json").is_file():
+                raise IntegrityError("Operation was already published and has been superseded")
             pending = [
                 p
                 for p in (self.root / "operations").glob("*.json")
@@ -1566,6 +1568,8 @@ class Publisher:
                     "replaying it would roll the current pointer back"
                 )
         else:
+            if (self.root / "publications" / f"{operation}.json").is_file():
+                raise IntegrityError("Operation was already published and has been superseded")
             pending = [
                 p
                 for p in (self.root / "operations").glob("*.json")

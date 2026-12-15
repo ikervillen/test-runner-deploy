@@ -64,7 +64,10 @@ def test_missing_historical_components_recover_and_release_without_changing_scor
     assert blocked["blocked"]["publication"] == legacy["publication_id"]
     assert "business_history" not in Snapshot.open(root, scoped=True).manifest
     held = maintain_live(root, seconds=30, phase=0, history_pending=True)
-    assert held["status"] == "BUSINESS_HISTORY_PENDING"
+    assert held["status"] == "MAINTAINED"
+    assert held["isolated_dependencies"] == [
+        {"scope": "historical_delta", "reason": "archive_pending"}
+    ]
     assert held["files"] == 0
     hidden.rename(fragment)
 

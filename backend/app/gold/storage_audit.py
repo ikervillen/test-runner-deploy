@@ -20,7 +20,14 @@ from .publications import Snapshot, envelope
 
 
 def _historical_files(
-    directory, pins, *, check=lambda: None, start_at_pin=False, cursor=None, uri=None
+    directory,
+    pins,
+    *,
+    check=lambda: None,
+    start_at_pin=False,
+    cursor=None,
+    uri=None,
+    protected_from=None,
 ):
     """Resolve the union of historical pins with one pass over Delta metadata.
 
@@ -31,11 +38,14 @@ def _historical_files(
         return set()
     directory = Path(directory)
     pins = list(pins)
+    if protected_from is not None and protected_from not in pins:
+        pins = sorted([protected_from, *pins])
     if (
         cursor is not None
         and cursor.get("vacuum_done")
         and cursor.get("vacuum_uri") == uri
         and cursor.get("vacuum_pins") == pins
+        and cursor.get("vacuum_range_floor") == protected_from
     ):
         return {directory / path for path in cursor.get("vacuum_referenced", [])}
     active, referenced = {}, set()
@@ -45,6 +55,7 @@ def _historical_files(
         cursor is not None
         and uri
         and cursor.get("vacuum_uri") == uri
+        and cursor.get("vacuum_range_floor") == protected_from
         and isinstance(saved, list)
         and saved
         and saved == pins[: len(saved)]
@@ -68,6 +79,7 @@ def _historical_files(
             return
         cursor.update(
             vacuum_uri=uri,
+            vacuum_range_floor=protected_from,
             vacuum_pins=pins,
             vacuum_version=version,
             vacuum_done=False,
@@ -96,7 +108,10 @@ def _historical_files(
                     removes.append(unquote(action["remove"]["path"]))
         for file in removes:
             first = active.pop(file, None)
-            if first is not None and pins[bisect_left(pins, first)] < version:
+            if first is not None and (
+                (protected_from is not None and protected_from < version)
+                or pins[bisect_left(pins, first)] < version
+            ):
                 referenced.add(directory / file)
         active.update((file, version) for file in adds)
     referenced.update(directory / file for file in active)

@@ -1151,9 +1151,7 @@ def export(
                             telemetry=diagnostic,
                             positions=positions,
                         )
-                        priority, next_after = _recovery_page(
-                            candidates, budget - reserved, positions
-                        )
+                        priority, next_after = _recovery_page(candidates, budget - reserved)
                         diagnostic["selected"] = len(priority)
                         diagnostic["deferred"] = len(candidates) - len(priority)
                         blocked = diagnostic["discarded"]
@@ -1198,9 +1196,7 @@ def export(
                                 telemetry=recent,
                                 positions=positions,
                             )
-                            priority, next_after = _recovery_page(
-                                candidates, budget - reserved, positions
-                            )
+                            priority, next_after = _recovery_page(candidates, budget - reserved)
                             recent["selected"] = len(priority)
                             recent["deferred"] = len(candidates) - len(priority)
                             if next_after is not None:

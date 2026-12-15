@@ -82,6 +82,158 @@ def test_historical_bounds_resume_without_rereading_finished_files(tmp_path):
         pq.ParquetFile = real
 
 
+def test_archive_reachability_resumes_without_materializing_a_million_publication_ids(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from app.gold import maintenance
+
+    head = 1_000_003
+    visits = []
+
+    def manifest(n):
+        return {
+            "publication_id": str(n),
+            "previous_publication_id": str(n - 1) if n else None,
+            "tables": [{"uri": "scores", "delta_version": n}],
+        }
+
+    def read(_root, publication):
+        visits.append(int(publication))
+        return {}, manifest(int(publication))
+
+    monkeypatch.setattr(maintenance, "envelope", read)
+    atomic_json(
+        tmp_path / "live-archive" / "root.json",
+        {"cursor": {"publication_id": "1", "generation": 1, "complete": True}},
+    )
+    cursor = {}
+    for _ in range(3):
+        began = len(visits)
+
+        def check(began=began):
+            if len(visits) - began == 4:
+                raise TimeoutError
+
+        with pytest.raises(TimeoutError):
+            maintenance._archive_delta_floors(
+                tmp_path, {"generation": head + 1}, manifest(head), cursor, check
+            )
+    assert visits == list(range(head, head - 12, -1))
+    assert cursor["archive_delta"]["next"] == str(head - 12)
+    assert cursor["archive_delta"]["floor"] == {"scores": head - 11}
+
+
+def test_cleanup_releases_independent_files_with_a_broken_historical_pin(tmp_path):
+    from datetime import UTC
+
+    from app.gold.common import digest
+    from app.gold.industrial import migrate
+    from app.gold.publications import Snapshot, envelope, promote
+
+    from .test_industrial import _create_legacy_176_store
+
+    _, root, _, legacy = _create_legacy_176_store(tmp_path, historical_pins=True)
+    migrate(root, min_free_bytes=0, cleanup=False)
+    empty = {"tables": []}
+    identity = digest(empty)
+    for dependency in ([{"kind": "independent-input", "evidence_id": "a" * 64}], []):
+        pointer, head = envelope(root)
+        promote(
+            root,
+            head["tables"],
+            environment=head["environment"],
+            plant=head["plant"],
+            input_id=identity,
+            operation_id=digest([pointer["publication_id"], dependency]),
+            generation=pointer["generation"] + 1,
+            previous=pointer["publication_id"],
+            coverage=head["coverage"],
+            contract=head["contract"],
+            dependencies=dependency,
+        )
+    head = Snapshot.open(root, scoped=True)
+    before = head.rows("quality_scores")
+    atomic_json(
+        root / "live-archive" / "root.json",
+        {"cursor": {"publication_id": legacy["publication_id"], "generation": 0, "complete": True}},
+    )
+    inputs = root.parent / "inputs"
+    atomic_json(inputs / f"{identity}.json", empty)
+    atomic_json(inputs / "current.json", {"publication_id": identity})
+    old_run = root / "runs" / "retired.json"
+    atomic_json(old_run, {"lane": "live", "status": "ACKNOWLEDGED", "publication_id": "retired"})
+    evidence = root / "evidence" / "data" / f"{digest('orphan')}.parquet"
+    exchange = inputs / "data" / f"{digest('orphan')}.parquet"
+    table = root / head.ref(head.manifest["tables"][0]["name"])["uri"] / "orphan.parquet"
+    for path in (evidence, exchange, table):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 8192)
+    old = (datetime.now(UTC) - timedelta(days=2)).timestamp()
+    for path in (old_run, evidence, exchange, table):
+        os.utime(path, (old, old))
+    plan = {}
+    for phase, path in enumerate((old_run, exchange, evidence, table)):
+        result = maintain_live(root, seconds=30, phase=phase, history_pending=True, plan=plan)
+        assert result["physical_bytes_released"] > 0
+        assert not path.exists()
+    assert Snapshot.open(root, scoped=True).rows("quality_scores") == before
+    assert (inputs / f"{identity}.json").is_file()
+    assert any((root / "tables" / "quality_scores").glob("**/*.parquet"))
+
+
+def test_evidence_walk_preserves_verified_progress_across_budget_interruptions(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from app.gold import evidence, maintenance
+    from app.gold.common import digest
+
+    root = tmp_path.resolve()
+    blobs = root / "data"
+    blobs.mkdir()
+    refs = []
+    for index in range(12):
+        blob = blobs / f"{digest(index)}.parquet"
+        blob.write_bytes(bytes([index]))
+        refs.append({"uri": blob.relative_to(root).as_posix()})
+    manifest = {"tables": [{"parts": refs}]}
+    pin = digest(manifest)
+    atomic_json(root / f"{pin}.json", manifest)
+    orphan = blobs / f"{digest('orphan')}.parquet"
+    orphan.write_bytes(b"obsolete")
+    reads = []
+    load = evidence.read_json
+
+    def measured(path, **kwargs):
+        reads.append(path)
+        return load(path, **kwargs)
+
+    monkeypatch.setattr(evidence, "read_json", measured)
+    plan = {}
+    for _ in range(3):
+        sweep = maintenance._LiveSweep(monotonic() + 10, time_limit := orphan.stat().st_mtime + 1)
+        calls = 0
+
+        def stop():
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise TimeoutError
+
+        monkeypatch.setattr(sweep, "check", stop)
+        with pytest.raises(TimeoutError):
+            maintenance._sweep_evidence(root, {pin}, sweep, plan=plan)
+        assert orphan.exists()
+    sweep = maintenance._LiveSweep(monotonic() + 10, time_limit)
+    maintenance._sweep_evidence(root, {pin}, sweep, plan=plan)
+    assert reads == [root / f"{pin}.json"]
+    assert not orphan.exists()
+    assert all((root / ref["uri"]).exists() for ref in refs)
+
+
 def test_vacuum_cursor_advances_and_then_frees_only_obsolete_bytes(tmp_path):
     table = tmp_path / "table"
     _scores(table, 1)
