@@ -1573,6 +1573,7 @@ class Publisher:
             strategy = "recovered"
             timings = {}
             table = tables[name]
+            keys = ("base_id",) if "base_id" in table.schema.names else KEYS[name]
             rel = (
                 prior_refs[name]["uri"]
                 if name in prior_refs
@@ -1684,7 +1685,7 @@ class Publisher:
                             current,
                             name,
                             table,
-                            KEYS[name],
+                            keys,
                             properties,
                             _writer(name),
                             scope=owned,
@@ -1739,7 +1740,6 @@ class Publisher:
                     else:
                         strategy = "merge"
                         names = table.schema.names
-                        keys = ("base_id",) if "base_id" in names else KEYS[name]
                         join = " AND ".join(f't."{k}" = s."{k}"' for k in keys)
                         if predicate is None and keys == ("base_id",) and 0 < table.num_rows <= 256:
                             # Packed keys are stable hashes. A bounded target predicate
