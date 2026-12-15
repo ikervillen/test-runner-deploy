@@ -4,6 +4,9 @@ from contextlib import closing
 from time import time
 from types import SimpleNamespace
 
+import pytest
+
+from ingesta_delta_lake import pipeline_publications
 from ingesta_delta_lake.common import digest
 from ingesta_delta_lake.exchange_storage import BRONZE_BLOCK, compact_bronze, compact_silver
 from ingesta_delta_lake.pipeline_bronze import BronzeFeed
@@ -48,6 +51,38 @@ def test_silver_compacts_publications_and_controls_without_changing_pins(tmp_pat
     assert before.manifest == after.manifest and after.control("LISTA_AR") == proof
     immutable_json(control, proof)
     assert not control.exists() and not publication.exists()
+
+
+def test_silver_pointer_retries_windows_sharing_failure_without_relaxing_validation(
+    tmp_path, monkeypatch
+):
+    pointer = tmp_path / "current.json"
+    atomic_json(pointer, {"publication_id": "expected"})
+    attempts = 0
+    waits = []
+    real_read = pipeline_publications._read
+
+    def intermittent(path):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise PermissionError(13, "sharing conflict")
+        return real_read(path)
+
+    monkeypatch.setattr(pipeline_publications, "_WINDOWS", True)
+    monkeypatch.setattr(pipeline_publications.time, "sleep", waits.append)
+    monkeypatch.setattr(pipeline_publications, "_read", intermittent)
+    assert pipeline_publications._read_pointer(pointer) == {"publication_id": "expected"}
+    assert waits == [0.01]
+
+    def denied(_):
+        raise PermissionError(13, "permanent access denial")
+
+    waits.clear()
+    monkeypatch.setattr(pipeline_publications, "_read", denied)
+    with pytest.raises(PermissionError, match="permanent access denial"):
+        pipeline_publications._read_pointer(pointer)
+    assert waits == [0.01, 0.02, 0.03, 0.04]
 
 
 def test_bronze_restores_a_missing_exchange_descriptor_from_its_owner(tmp_path):

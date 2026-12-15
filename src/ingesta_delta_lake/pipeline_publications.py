@@ -1,7 +1,9 @@
 """Producer-owned immutable Silver snapshots; readers never open active SQLite."""
 
 import json
+import os
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +17,9 @@ from .exchange_storage import compacted_path, open_document
 from .lista_ar import CODE_FIELDS
 from .runtime import atomic_json
 
+_WINDOWS = os.name == "nt"
+_POINTER_ATTEMPTS = 5
+
 
 def schema_hash(schema):
     return digest([(f.name, str(f.type), f.nullable) for f in schema])
@@ -23,6 +28,21 @@ def schema_hash(schema):
 def _read(path):
     with open_document(path) as stream:
         return json.load(stream)
+
+
+def _read_pointer(path):
+    for attempt in range(_POINTER_ATTEMPTS):
+        try:
+            return _read(path)
+        except PermissionError as error:
+            # NTFS may briefly deny the open while the producer replaces the pointer.
+            if (
+                not _WINDOWS
+                or getattr(error, "winerror", None) not in (None, 5, 32, 33)
+                or attempt == _POINTER_ATTEMPTS - 1
+            ):
+                raise
+            time.sleep(0.01 * (attempt + 1))
 
 
 def _inside(root, relative):
@@ -56,7 +76,7 @@ class SilverSnapshot:
     def open(cls, storage, *, publication_id=None):
         root = storage.exchange / "silver"
         if publication_id is None:
-            pointer = _read(root / "current.json")
+            pointer = _read_pointer(root / "current.json")
             publication_id = pointer["publication_id"]
         if (
             not isinstance(publication_id, str)

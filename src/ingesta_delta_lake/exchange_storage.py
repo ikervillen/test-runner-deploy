@@ -172,6 +172,8 @@ def compact_bronze(root, intake, *, before, through):
         if path.is_file():
             released += _span(path.stat())
             path.unlink()
+    if (root / "entries").is_dir():
+        _sync_directory(root / "entries")
     intake.set(setting, str(last))
     return max(0, released - extra)
 
