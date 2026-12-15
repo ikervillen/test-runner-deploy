@@ -606,16 +606,16 @@ def _verify_equivalence(root: Path, current, completed: dict[str, dict], batch_s
 
 
 def _sync_live_receipt(root: Path, previous_id: str, migrated_id: str) -> None:
-    path = root / "lanes" / "live.json"
-    if not path.is_file():
-        return
-    try:
-        receipt = read_json(path)
-    except (OSError, ValueError, IntegrityError):
-        return
-    if isinstance(receipt, dict) and receipt.get("publication_id") == previous_id:
-        receipt["publication_id"] = migrated_id
-        atomic_json(path, receipt)
+    for path in (root / "lanes" / "live.json", root / "score-policy" / "effective.json"):
+        if not path.is_file():
+            continue
+        try:
+            receipt = read_json(path)
+        except (OSError, ValueError, IntegrityError):
+            continue
+        if isinstance(receipt, dict) and receipt.get("publication_id") == previous_id:
+            receipt["publication_id"] = migrated_id
+            atomic_json(path, receipt)
 
 
 def acknowledge_promoted_migration(root, path, journal):

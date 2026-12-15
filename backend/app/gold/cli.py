@@ -105,6 +105,11 @@ def main(argv=None):
         action="store_true",
         help="Report recoverable physical bytes without deleting files.",
     )
+    recovery = commands.add_parser("recover-storage")
+    recovery.add_argument("--root", type=Path, required=True)
+    recovery.add_argument("--offline", action="store_true", required=True)
+    recovery.add_argument("--apply", action="store_true")
+    recovery.add_argument("--turns", type=int, default=24)
     check = commands.add_parser("validate-gold")
     check.add_argument("--root", type=Path, required=True)
     check.add_argument("--max-rows", type=int, default=250_000)
@@ -184,6 +189,10 @@ def main(argv=None):
             from .maintenance import release_space
 
             result = release_space(args.root, dry_run=args.dry_run)
+        elif args.command == "recover-storage":
+            from .offline_storage import recover
+
+            result = recover(args.root, apply=args.apply, turns=args.turns)
         elif args.command == "inventory":
             from .publications import Snapshot
 

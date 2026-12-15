@@ -51,6 +51,7 @@ class Worker:
         self.last_cycle_seconds = 0.0
         self.maintenance_phase = 0
         self.maintenance_due = 0.0
+        self.archive_plan = {}
 
     def prepare_spill(self):
         self.spill_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -163,6 +164,7 @@ class Worker:
         return {"mia_reference_mode": "history"}
 
     def recover_publication(self):
+        from .business_history import OPERATION, resume
         from .calculation_storage import MIGRATION, acknowledge_upgrade
 
         output = self.root / "published"
@@ -171,6 +173,9 @@ class Worker:
             if path in self.acknowledged:
                 continue
             operation = read_json(path)
+            if operation.get("kind") == OPERATION and operation["state"] != "ACKNOWLEDGED":
+                with portalocker.Lock(output / "live.priority.lock", timeout=0):
+                    resume(output, path, operation)
             if operation.get("kind") == MIGRATION:
                 if operation["state"] != "ACKNOWLEDGED":
                     acknowledge_upgrade(output, path, operation)
@@ -311,8 +316,8 @@ class Worker:
         return result
 
     def maintain_storage(self, result):
+        from .business_history import advance
         from .common import live_epoch
-        from .industrial import require_free
         from .live_retention import migrate
         from .maintenance import maintain_live
 
@@ -329,16 +334,24 @@ class Worker:
         self.maintenance_due = monotonic() + 60
         try:
             published = self.root / "published"
-            archive = published / "live-archive" / "root.json"
-            if self.maintenance_phase % 8 == 4 and spare >= 120 and archive.is_file():
-                # Resume an existing archive, keeping its reader and retention policy.
-                require_free(published)
-                result["storage_archive"] = migrate(
-                    published, budget=8, max_publications=1, seconds=20
-                )
-                return
+            if self.maintenance_phase % 2 == 0 and spare >= 25:
+                status = advance(published, seconds=20, protected_clear=True)
+                result["storage_history"] = status
+                if status["status"] == "ARCHIVE_CATCHUP" and spare >= 60:
+                    result["storage_archive"] = migrate(
+                        published,
+                        budget=64,
+                        max_publications=64,
+                        seconds=20,
+                        plan=self.archive_plan,
+                    )
+                if status["status"] != "INDEPENDENT":
+                    return
             result["storage_maintenance"] = maintain_live(
-                self.root, seconds=min(spare, 20.0), phase=self.maintenance_phase
+                self.root,
+                seconds=min(spare, 20.0),
+                phase=self.maintenance_phase,
+                acknowledged=self.acknowledged,
             )
         except Exception as exc:
             result["storage_maintenance"] = {"status": "DEFERRED", "reason": str(exc)}

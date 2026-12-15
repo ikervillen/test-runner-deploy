@@ -4,7 +4,9 @@ from .presentation import score_payload
 
 
 def project(query, score, production, tables, *, config=None, catalogs=None):
-    source = query.fork(score.get("basis_publication_id"))
+    from .business_history import basis_publication
+
+    source = query.fork(basis_publication(query.snapshot, score))
     if config is None or catalogs is None:
         stored = source.config(score["config_id"])
         if config is None:

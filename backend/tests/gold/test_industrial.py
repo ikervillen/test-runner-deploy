@@ -105,7 +105,7 @@ def test_referenced_files_includes_a_direct_uri(tmp_path):
     assert target.resolve() in referenced_files(tmp_path, identity)
 
 
-def _create_legacy_176_store(tmp_path, *, name="gold"):
+def _create_legacy_176_store(tmp_path, *, name="gold", historical_pins=False):
     """Materialize a real #176 36-table Gold Delta store (partitioned old quality_scores)."""
     from pathlib import Path
 
@@ -151,6 +151,8 @@ def _create_legacy_176_store(tmp_path, *, name="gold"):
         for table_name in sorted(LEGACY_TABLES):
             rows = list(tables[table_name]) if table_name in tables else []
             if table_name == "quality_scores":
+                if historical_pins:
+                    rows = [{**row, "basis_publication_id": operation_id} for row in rows]
                 prepared = [
                     {
                         k: v
@@ -439,3 +441,108 @@ def test_automatic_retirement_preserves_archive_cursor_and_score_data(tmp_path):
     assert maintain_live(root, seconds=30, phase=3)["files"] == 0
     after_vacuum = Snapshot.open(root, scoped=True)
     assert {name: after_vacuum.rows(name) for name in before} == before
+
+
+def test_offline_cutover_removes_legacy_storage_and_preserves_simulation(tmp_path, monkeypatch):
+    from datetime import UTC, timedelta
+
+    import pytest
+    from deltalake import CommitProperties, DeltaTable
+    from deltalake.exceptions import TableNotFoundError
+
+    from app.config import Settings
+    from app.gold.business_history import advance, basis_publication
+    from app.gold.common import atomic_json
+    from app.gold.industrial import LEGACY_TABLES, migrate
+    from app.gold.live_archive import archive
+    from app.gold.maintenance import _carried_dependencies, maintain_live
+    from app.gold.publications import Snapshot, envelope, promote, reference
+    from app.gold.score_simulation import simulate
+    from app.infrastructure.cache import LruCache
+
+    _, root, _, legacy = _create_legacy_176_store(tmp_path, historical_pins=True)
+    migrate(root, min_free_bytes=0, cleanup=False)
+    current = Snapshot.open(root, scoped=True)
+    score = next(
+        row
+        for row in current.rows("quality_scores")
+        if row["tipo_ventana"] == "HOUR" and row["formula_version"] == "shared-score-math-v1"
+    )
+    floor = min(row["inicio"] for row in current.rows("quality_scores"))
+    monkeypatch.setenv("FENIX_LIVE_T0", floor.isoformat())
+    settings = Settings(data_root=tmp_path / "source", data_backend="gold", gold_root=root)
+    when = (score["fin"] + timedelta(days=1)).replace(tzinfo=UTC)
+    before = simulate(
+        settings, current.publication_id, score["id_resultado"], {"weights.dar": 12}, moment=when
+    )
+    assert basis_publication(current, score) == legacy["publication_id"]
+    assert maintain_live(root, seconds=20, phase=0, offline=True)["status"] == (
+        "BUSINESS_HISTORY_REQUIRED"
+    )
+    # This accepted legacy score needs an exact numerator unavailable in the six-table head.
+    base = next(
+        row
+        for row in current.rows("calculation_bases")
+        if row["base_kind"] == "mia_window_bases"
+        and row["id_produccion"] == score["id_produccion"]
+        and row["inicio"] == score["inicio"]
+    )
+    pointer, manifest = envelope(root)
+    refs = {ref["name"]: ref for ref in manifest["tables"]}
+    uri = refs["calculation_bases"]["uri"]
+    operation = digest(["legacy-basis-only", base["base_id"]])
+    table = DeltaTable(str(root / uri))
+    table.delete(
+        f"base_id = '{base['base_id']}'",
+        commit_properties=CommitProperties(custom_metadata={"gold_operation_id": operation}),
+    )
+    refs["calculation_bases"] = reference(
+        root, "calculation_bases", uri, DeltaTable(str(root / uri)).version(), operation
+    )
+    promote(
+        root,
+        list(refs.values()),
+        environment=manifest["environment"],
+        plant=manifest["plant"],
+        input_id=manifest["input_publication_id"],
+        operation_id=operation,
+        generation=pointer["generation"] + 1,
+        previous=manifest["publication_id"],
+        coverage=manifest["coverage"],
+        dependencies=_carried_dependencies(manifest, refs),
+        contract=manifest["contract"],
+    )
+
+    reader = root / "readers" / "active.json"
+    atomic_json(reader, {"publication_id": current.publication_id})
+    for _ in range(24):
+        state = advance(root, seconds=30, floor=floor)
+        if state["status"] == "INDEPENDENT":
+            break
+    assert state["status"] == "INDEPENDENT"
+    assert maintain_live(root, seconds=20, phase=0, offline=True)["status"] == "READER_PINNED"
+    reader.unlink()
+    pending = root / "operations" / "pending.json"
+    atomic_json(pending, {"state": "PREPARED", "base_publication_id": current.publication_id})
+    assert maintain_live(root, seconds=20, phase=0, offline=True)["status"] == "PENDING_OPERATION"
+    pending.unlink()
+    assert maintain_live(root, seconds=20, phase=0, offline=True)["files"] > 0
+    assert not any((root / "tables" / name).exists() for name in LEGACY_TABLES)
+    snap = Snapshot.open(root, scoped=True)
+    assert basis_publication(snap, score) is None
+    assert base["base_id"] in {row["base_id"] for row in snap.rows("calculation_bases")}
+    with pytest.raises(TableNotFoundError):
+        Snapshot.open(root, publication_id=legacy["publication_id"]).table("quality_scores")
+    after = simulate(
+        settings, snap.publication_id, score["id_resultado"], {"weights.dar": 12}, moment=when
+    )
+    assert {k: v for k, v in before.items() if k != "publication_id"} == {
+        k: v for k, v in after.items() if k != "publication_id"
+    }
+    shifts = archive(settings, LruCache(1), moment=when)["shifts"]
+    assert any(
+        result["result_id"] == score["id_resultado"]
+        for shift in shifts
+        for hour in shift["hours"]
+        for result in hour["results"]
+    )

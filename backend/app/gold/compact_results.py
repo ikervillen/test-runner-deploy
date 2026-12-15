@@ -172,7 +172,10 @@ def _basis_tables(root, snapshot, scores):
     """Read each referenced basis generation once per bounded time range."""
     generations = defaultdict(list)
     for score in scores:
-        generations[score.get("basis_publication_id") or snapshot.publication_id].append(score)
+        pin = (
+            None if snapshot.manifest.get("business_history") else score.get("basis_publication_id")
+        )
+        generations[pin or snapshot.publication_id].append(score)
     for pin, group in generations.items():
         pinned = (
             snapshot

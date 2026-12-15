@@ -33,13 +33,15 @@ MAX_KEEP_DAYS = 3650
 LIVE_GRACE = timedelta(hours=24)
 
 
-def maintain_live(root: Path, *, seconds: float, phase: int, now=None) -> dict:
+def maintain_live(
+    root: Path, *, seconds: float, phase: int, now=None, offline=False, acknowledged=None
+) -> dict:
     """Release unreachable storage after scoring, with no Delta data rewrite or new pin."""
     from .industrial import is_industrial
 
     published, inputs = _layout(root)
     now = now or datetime.now(UTC)
-    recent = (now - LIVE_GRACE).timestamp()
+    recent = (now if offline else now - LIVE_GRACE).timestamp()
     sweep = _LiveSweep(monotonic() + seconds, recent)
     with (
         portalocker.Lock(published / "live.priority.lock", timeout=0),
@@ -49,32 +51,50 @@ def maintain_live(root: Path, *, seconds: float, phase: int, now=None) -> dict:
         _, current = envelope(published)
         if not is_industrial(current):
             return {"status": "LEGACY"}
-        if any(
-            read_json(path).get("state") != "ACKNOWLEDGED"
-            for path in (published / "operations").glob("*.json")
-        ):
+        if offline and not current.get("business_history"):
+            return {"status": "BUSINESS_HISTORY_REQUIRED"}
+        if _pending_operations(published, acknowledged):
             return {"status": "PENDING_OPERATION"}
         if next((published / "readers").glob("*.json"), None) or any(
             _live_lease(path, now) for path in (published / "leases").glob("*.json")
         ):
             # Explicit readers may fork from their pin during a request.
             return {"status": "READER_PINNED"}
-        pins = _pinned_publications(published, current, check=sweep.check)
-        if parent := current.get("previous_publication_id"):
+        floor = _technical_floor(published)
+        if offline and floor != current["publication_id"]:
+            atomic_json(
+                published / "technical-retention.json",
+                {
+                    "schema_id": "gold-offline-technical-floor-v1",
+                    "publication_id": current["publication_id"],
+                },
+            )
+            floor = current["publication_id"]
+        keep_previous = not offline and floor != current["publication_id"]
+        pins = _pinned_publications(
+            published,
+            current,
+            check=sweep.check,
+            previous=keep_previous,
+            acknowledged=acknowledged,
+        )
+        if keep_previous and (parent := current.get("previous_publication_id")):
             _, previous = envelope(published, parent)
             pins.update(_basis_publications(published, previous, check=sweep.check))
             pins.update(_cdf_publications(published, previous))
-        for path in (published / "publications").glob("*.json"):
-            sweep.check()
-            if path.stat().st_mtime >= recent:
-                pins.add(path.stem)
+        if not offline:
+            pins.update(
+                _recent_publications(published, current, recent, sweep.check, stop_at=floor)
+            )
         by_uri = defaultdict(set)
         evidence = set()
         required_evidence = set()
         input_only = set()
+        archive_needed = False
         for identity in pins:
             sweep.check()
             _, manifest = envelope(published, identity)
+            archive_needed |= not bool(manifest.get("business_history"))
             if (
                 inputs is not None
                 and (source := manifest.get("input_publication_id"))
@@ -94,6 +114,8 @@ def maintain_live(root: Path, *, seconds: float, phase: int, now=None) -> dict:
         # Rotate even if a retained archive cursor prevents one of the phases.
         if phase % 4 == 0:
             _retire_live_tables(published, by_uri, sweep)
+            if not archive_needed:
+                _retire_archive_payloads(published, sweep)
             for path in (published / "runs").glob("*.json"):
                 if sweep.done:
                     break
@@ -107,7 +129,10 @@ def maintain_live(root: Path, *, seconds: float, phase: int, now=None) -> dict:
                         sweep.unlink(path)
         elif phase % 4 == 1 and inputs is not None:
             _sweep_evidence(
-                inputs, _input_keep(published, inputs) | input_only, sweep, pointer=True
+                inputs,
+                _input_keep(published, inputs, acknowledged=acknowledged) | input_only,
+                sweep,
+                pointer=True,
             )
         elif phase % 4 == 2 and (published / "evidence").is_dir():
             copied = published / "evidence"
@@ -122,12 +147,14 @@ def maintain_live(root: Path, *, seconds: float, phase: int, now=None) -> dict:
             refs = current["tables"]
             ref = refs[(phase // 4) % len(refs)]
             table = within(published, ref["uri"])
-            historical = _historical_files(table, sorted(by_uri[ref["uri"]]), check=sweep.check)
+            historical = _historical_files(
+                table, sorted(by_uri[ref["uri"]]), check=sweep.check, start_at_pin=True
+            )
             if historical is None:
                 return {"status": "VACUUM_LOG_GAP", "table": ref["name"]}
             if not sweep.done:
                 for file in DeltaTable(str(table)).vacuum(
-                    retention_hours=24,
+                    retention_hours=0 if offline else 24,
                     enforce_retention_duration=False,
                     dry_run=True,
                     full=True,
@@ -152,6 +179,48 @@ def _live_lease(path, now):
     lease = read_json(path)
     expiry = datetime.fromisoformat(lease["expires_at"])
     return expiry.replace(tzinfo=expiry.tzinfo or UTC) > now
+
+
+def _technical_floor(root):
+    marker = root / "technical-retention.json"
+    if marker.is_file():
+        value = read_json(marker)
+        if value.get("schema_id") != "gold-offline-technical-floor-v1":
+            raise IntegrityError("Technical retention marker is unreadable")
+        _, record = envelope(root, value["publication_id"])
+        if not record.get("business_history"):
+            raise IntegrityError("Technical retention marker has no business history proof")
+        return value["publication_id"]
+    return None
+
+
+def _recent_publications(root, manifest, boundary, check, *, stop_at=None):
+    seen = set()
+    while datetime.fromisoformat(manifest["created_at"]).timestamp() >= boundary:
+        check()
+        identity = manifest["publication_id"]
+        if identity in seen:
+            raise IntegrityError("Cycle in the retained publication chain")
+        seen.add(identity)
+        previous = manifest.get("previous_publication_id")
+        if previous is None or identity == stop_at:
+            break
+        _, manifest = envelope(root, previous)
+    return seen
+
+
+def _pending_operations(root, acknowledged=None):
+    pending = []
+    for path in (root / "operations").glob("*.json"):
+        if acknowledged is not None and path in acknowledged:
+            continue
+        state = read_json(path)
+        if state.get("state") == "ACKNOWLEDGED":
+            if acknowledged is not None:
+                acknowledged.add(path)
+        else:
+            pending.append((path, state))
+    return pending
 
 
 class _LiveSweep:
@@ -253,6 +322,24 @@ def _retire_live_tables(root, pinned, sweep):
                 directory.rmdir()
         if sweep.done:
             return
+
+
+def _retire_archive_payloads(root, sweep):
+    from .live_retention import _archive_lock
+
+    archive = root / "live-archive"
+    if not archive.is_dir():
+        return
+    with _archive_lock(root):
+        for folder in ("days", "shared", "withdrawals"):
+            directory = archive / folder
+            if directory.is_symlink() or directory.resolve() != directory:
+                raise IntegrityError("Unsafe historical archive directory")
+            for path in directory.rglob("*"):
+                if sweep.done:
+                    return
+                if path.suffix in {".parquet", ".json"} and path.resolve() == path:
+                    sweep.unlink(path)
 
 
 def _sweep_evidence(root, keep, sweep, *, pointer=False):
@@ -474,15 +561,14 @@ def _retained_versions(root: Path, horizon: datetime, current: str, only) -> dic
     return keep
 
 
-def _pinned_publications(root: Path, manifest: dict, *, check=lambda: None) -> set[str]:
+def _pinned_publications(
+    root: Path, manifest: dict, *, check=lambda: None, previous=True, acknowledged=None
+) -> set[str]:
     pinned = {manifest["publication_id"]}
-    previous = manifest.get("previous_publication_id")
-    if isinstance(previous, str):
-        pinned.add(previous)
-    for path in sorted((root / "operations").glob("*.json")):
-        state = read_json(path)
-        if state.get("state") == "ACKNOWLEDGED":
-            continue
+    parent = manifest.get("previous_publication_id")
+    if previous and isinstance(parent, str):
+        pinned.add(parent)
+    for _, state in _pending_operations(root, acknowledged):
         base = state.get("base_publication_id")
         if not isinstance(base, str):
             raise IntegrityError("Pending operation does not name its base publication")
@@ -519,7 +605,7 @@ def _layout(root: Path) -> tuple[Path, Path | None]:
     return published, inputs if (inputs / "current.json").is_file() else None
 
 
-def _input_keep(published: Path, inputs: Path | None = None) -> set[str]:
+def _input_keep(published: Path, inputs: Path | None = None, *, acknowledged=None) -> set[str]:
     """Inputs still required to publish, recover, or resume a CDF cursor."""
     keep: set[str] = set()
     try:
@@ -537,14 +623,9 @@ def _input_keep(published: Path, inputs: Path | None = None) -> set[str]:
             raise IntegrityError("Independent input dependency is incomplete")
         if inputs is not None and (inputs / f"{evidence}.json").is_file():
             keep.add(evidence)
-    operations = published / "operations"
-    if operations.is_dir():
-        for path in sorted(operations.glob("*.json")):
-            try:
-                state = read_json(path)
-            except (OSError, ValueError, IntegrityError) as exc:
-                raise IntegrityError("Pending operation pin is unreadable") from exc
-            if state.get("schema_id") == SCHEMA or state.get("state") == "ACKNOWLEDGED":
+    if (published / "operations").is_dir():
+        for _, state in _pending_operations(published, acknowledged):
+            if state.get("schema_id") == SCHEMA:
                 continue
             base = state.get("input_publication_id")
             if not isinstance(base, str):
@@ -691,6 +772,8 @@ def _require_evidence(root: Path, dependencies: list[dict]) -> None:
 
 
 def _basis_publications(root: Path, manifest: dict, *, check=lambda: None) -> set[str]:
+    if manifest.get("business_history"):
+        return set()
     ref = next((item for item in manifest["tables"] if item["name"] == "quality_scores"), None)
     if ref is None:
         return set()
@@ -710,6 +793,8 @@ def _basis_publications(root: Path, manifest: dict, *, check=lambda: None) -> se
 
 
 def _archive_publications(root: Path, manifest: dict, *, check=lambda: None) -> set[str]:
+    if manifest.get("business_history"):
+        return set()
     archive = root / "live-archive"
     pinned = _archive_markers(root, archive)
     cursor_path = archive / "root.json"

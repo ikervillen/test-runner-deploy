@@ -588,7 +588,7 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
     live = live_view.live_scores(settings, LruCache(1), moment=moment)
     result = next(row for hour in live.hours for row in hour.results if "ZC" in row.contributions)
     assert result.result_id
-    from app.gold.industrial import _pack
+    from app.gold.industrial import BASES_BLOCK, _pack, base_block
 
     snap = Snapshot.open(root, scoped=True)
     ref = snap.ref("calculation_bases")
@@ -605,7 +605,9 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
             "corte": hour + timedelta(hours=1),
         }
         first, last = "0" + f"{i:063x}", "f" + f"{i:063x}"
-        path = location / f"historical-{i:04}.parquet"
+        block = base_block(hour)
+        path = location / f"{BASES_BLOCK}={block}" / f"historical-{i:04}.parquet"
+        path.parent.mkdir(exist_ok=True)
         pq.write_table(
             pa.Table.from_pylist(
                 [
@@ -617,7 +619,7 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
                     for identity in (first, last)
                 ],
                 schema=SCHEMAS["calculation_bases"],
-            ),
+            ).drop([BASES_BLOCK]),
             path,
         )
         stats = {
@@ -631,7 +633,16 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
                 stats[field][key] = stamp.isoformat(timespec="microseconds")
             stats["nullCount"][key] = 0
         stats["nullCount"]["id_base_zc"] = 0
-        actions.append(AddAction(path.name, path.stat().st_size, {}, i, True, json.dumps(stats)))
+        actions.append(
+            AddAction(
+                path.relative_to(location).as_posix(),
+                path.stat().st_size,
+                {BASES_BLOCK: block},
+                i,
+                True,
+                json.dumps(stats),
+            )
+        )
 
     operation = digest(["synthetic-history", count])
     delta.create_write_transaction(

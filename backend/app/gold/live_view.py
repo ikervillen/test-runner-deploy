@@ -327,7 +327,7 @@ def _read_error(exc):
     )
 
 
-def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
+def _rows(q, name, expression, pruning, *, pushdown=False, files=None, detail_components=None):
     timings = getattr(q, "timings", None)
     budget = getattr(q, "physical_budget", None)
     started = perf_counter() if timings is not None else 0
@@ -354,6 +354,7 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None):
             max_rows=q.max_rows,
             on_scan=q.record_scan,
             pushdown=pushdown,
+            detail_components=detail_components,
             **(
                 {"on_decode": count, "on_candidates": candidate_count}
                 if timings is not None or budget is not None
@@ -850,8 +851,8 @@ def _result_unavailable():
     return ApplicationError("RESULT_NOT_FOUND", "Resultado horario no disponible.", status_code=404)
 
 
-def _by_key(q, name, field, value):
-    return _rows(q, name, ds.field(field).cast("string") == value, [(field, "=", value)])
+def _by_key(q, name, field, value, **options):
+    return _rows(q, name, ds.field(field).cast("string") == value, [(field, "=", value)], **options)
 
 
 def hourly_result(q, result, right, floor, *, left=None):
@@ -961,7 +962,9 @@ def result_details(q, result, score, *, reads=None, components=None):
         ("zc_score_details", {"ZC"}),
     ):
         tables[name] = (
-            _by_key(q, name, "id_resultado", result) if components is None or active & codes else []
+            _by_key(q, name, "id_resultado", result, detail_components=parts)
+            if components is None or active & codes
+            else []
         )
 
     def labels():

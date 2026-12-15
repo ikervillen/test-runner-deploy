@@ -7,6 +7,7 @@ import stat
 import sys
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -18,12 +19,22 @@ from .evidence_storage import OBJECT
 from .publications import Snapshot, envelope
 
 
-def _historical_files(directory, pins, *, check=lambda: None):
+def _historical_files(directory, pins, *, check=lambda: None, start_at_pin=False):
     """Resolve the union of historical pins with one pass over Delta metadata."""
     if not pins:
         return set()
     active, referenced = {}, set()
-    for version in range(pins[-1] + 1):
+    start = 0
+    if start_at_pin:
+        from .maintenance import _local_file
+
+        start = pins[0] + 1
+        baseline = DeltaTable(str(directory), version=pins[0])
+        active = {
+            _local_file(uri).resolve().relative_to(directory).as_posix(): pins[0]
+            for uri in baseline.file_uris()
+        }
+    for version in range(start, pins[-1] + 1):
         check()
         log = directory / "_delta_log" / f"{version:020d}.json"
         if not log.is_file():
@@ -56,19 +67,42 @@ def measure(root, *, previous=None, verify_evidence=False):
         for path in snapshot.table(ref["name"]).file_uris()
     }
     pins = defaultdict(set)
-    parent = manifest["previous_publication_id"]
-    visited = {latest}
-    while parent:
-        if parent in visited:
-            raise IntegrityError("Cycle in Gold publication history")
-        visited.add(parent)
-        _, record = envelope(published, parent)
-        for ref in record["tables"]:
-            pins[ref["uri"]].add(ref["delta_version"])
-        parent = record["previous_publication_id"]
+    if manifest.get("business_history"):
+        from .maintenance import (
+            LIVE_GRACE,
+            _pinned_publications,
+            _recent_publications,
+            _technical_floor,
+        )
+
+        recent = (datetime.now(UTC) - LIVE_GRACE).timestamp()
+        floor = _technical_floor(published)
+        retained = _pinned_publications(published, manifest, previous=latest != floor)
+        retained.update(
+            _recent_publications(published, manifest, recent, lambda: None, stop_at=floor)
+        )
+        for identity in retained - {latest}:
+            _, record = envelope(published, identity)
+            for ref in record["tables"]:
+                pins[ref["uri"]].add(ref["delta_version"])
+    else:
+        parent = manifest["previous_publication_id"]
+        visited = {latest}
+        while parent:
+            if parent in visited:
+                raise IntegrityError("Cycle in Gold publication history")
+            visited.add(parent)
+            _, record = envelope(published, parent)
+            for ref in record["tables"]:
+                pins[ref["uri"]].add(ref["delta_version"])
+            parent = record["previous_publication_id"]
     historical, gaps = set(), []
     for uri, versions in sorted(pins.items()):
-        files = _historical_files(within(published, uri), sorted(versions))
+        files = _historical_files(
+            within(published, uri),
+            sorted(versions),
+            start_at_pin=bool(manifest.get("business_history")),
+        )
         if files is None:
             gaps.append(uri)
         else:

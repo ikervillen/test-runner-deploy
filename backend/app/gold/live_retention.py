@@ -80,6 +80,9 @@ NEEDED = frozenset(
 
 def note_capture(root: Path) -> None:
     """Keep only the latest archive hint. The publication chain owns the work."""
+    _, manifest = envelope(root)
+    if manifest.get("business_history"):
+        return
     path = _archive(root) / "pending.json"
     with portalocker.Lock(path.with_suffix(".lock"), timeout=5):
         pin = read_json(root / "current.json")["publication_id"]
@@ -133,9 +136,12 @@ def migrate(
     budget: int = BUDGET,
     max_publications: int | None = None,
     seconds: float | None = None,
+    plan=None,
 ) -> dict:
     """Follow acknowledged publications and apply only changes to archived closures."""
     root = Path(root)
+    if envelope(root)[1].get("business_history"):
+        return {"status": "DELTA_HISTORY", "exported": 0}
     started = perf_counter()
     if budget < 1 or (max_publications is not None and max_publications < 1):
         raise IntegrityError("Archive budget must be positive")
@@ -145,18 +151,46 @@ def migrate(
             raise TimeoutError("Gold archive budget exhausted")
 
     with _archive_lock(root):
-        return _migrate(root, budget, started, max_publications=max_publications, check=check)
+        return _migrate(
+            root, budget, started, max_publications=max_publications, check=check, plan=plan
+        )
 
 
 def _migrate(
-    root: Path, budget: int, started: float, *, max_publications=None, check=lambda: None
+    root: Path,
+    budget: int,
+    started: float,
+    *,
+    max_publications=None,
+    check=lambda: None,
+    plan=None,
 ) -> dict:
     cursor = _root_state(root)["cursor"]
     pending_path = _archive(root) / "pending.json"
     queued = _queue_revision(pending_path)
     pointer, head = envelope(root)
-    publications = _publication_range(root, pointer, head, cursor, check=check)
+    if plan and plan["chain"]:
+        while plan["chain"]:
+            generation, _, manifest = plan["chain"][0]
+            consumed = generation < cursor["generation"] or (
+                manifest["publication_id"] == cursor.get("publication_id")
+                and cursor.get("complete")
+            )
+            if not consumed:
+                break
+            plan["chain"].popleft()
+    if not plan or not plan["chain"]:
+        from collections import deque
+
+        chain = _publication_range(root, pointer, head, cursor, check=check)
+        if plan is not None:
+            plan.update(chain=deque(chain), head=head["publication_id"])
+    else:
+        chain = plan["chain"]
+    publications = list(chain)
     remaining_publications = max_publications is not None and len(publications) > max_publications
+    if plan and publications and plan["head"] != head["publication_id"]:
+        remaining_publications = True
     if remaining_publications:
         publications = publications[:max_publications]
     exported = 0
@@ -165,7 +199,10 @@ def _migrate(
     for generation, previous, manifest in publications:
         publication = manifest["publication_id"]
         after = cursor.get("after") if publication == cursor.get("publication_id") else None
-        ids = sorted(_affected_results(root, previous, manifest, check=check))
+        try:
+            ids = sorted(_affected_results(root, previous, manifest, check=check))
+        except TimeoutError:
+            return _measured(root, "PARTIAL", exported, _root_state(root)["cursor"], started, seen)
         remaining = [identity for identity in ids if after is None or identity > after]
         seen += 1
         while remaining:
@@ -182,6 +219,8 @@ def _migrate(
             after = batch[-1]
             remaining = remaining[len(batch) :]
             _save_cursor(root, publication, generation, after, complete=False)
+        if max_publications is not None:
+            _save_cursor(root, publication, generation, None, complete=True)
     if remaining_publications:
         generation, _, manifest = publications[-1]
         _save_cursor(root, manifest["publication_id"], generation, None, complete=True)
@@ -296,7 +335,11 @@ def read_official(root: Path, *, production_id: str | None = None) -> list[dict]
     """Official closures. The archive is used only after an explicit adoption."""
     root = Path(root)
     marker = _archive(root) / "reader.json"
-    if marker.is_file() and read_json(marker).get("source") == "archive":
+    if (
+        not envelope(root)[1].get("business_history")
+        and marker.is_file()
+        and read_json(marker).get("source") == "archive"
+    ):
         if not reader_ready(root):
             raise IntegrityError("Accredited archive fragment is missing")
         rows = _archive_records(root)
@@ -309,6 +352,13 @@ def read_official(root: Path, *, production_id: str | None = None) -> list[dict]
 
 def audit_revision(root: Path, revision: str) -> dict:
     """A withdrawn revision stays readable. Official views do not return it."""
+    from .business_history import revision as within_delta
+
+    if envelope(root)[1].get("business_history"):
+        record = within_delta(root, revision)
+        if record is None:
+            raise IntegrityError("Accredited revision is not in the Delta history")
+        return record
     for record in _fragments(root):
         if record["revision"] == revision:
             return record
@@ -903,6 +953,8 @@ def _canon(value):
 
 
 def reader_ready(root: Path) -> bool:
+    if (root / "current.json").is_file() and envelope(root)[1].get("business_history"):
+        return False
     """Read-only check. The backend must not lock or create files on the Gold volume."""
     archive = root / "live-archive"
     marker = archive / "reader.json"

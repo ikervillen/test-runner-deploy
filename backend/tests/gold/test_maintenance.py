@@ -84,14 +84,16 @@ def test_restore_drill_fails_on_a_corrupt_backup_without_leftovers(gold_api, tmp
 
 
 def test_history_tables_are_partitioned_by_production_and_pruned_on_read(gold_api):
-    from app.gold.industrial import INDUSTRIAL
+    from app.gold.industrial import BASES, BASES_BLOCK, INDUSTRIAL
     from app.gold.query import Query
 
     _, root = gold_api
     snapshot = Snapshot.open(root, require_gold_contract=True)
     assert {row["name"] for row in snapshot.manifest["tables"]} == set(INDUSTRIAL)
     for name in INDUSTRIAL:
-        assert snapshot.table(name).metadata().partition_columns == []
+        assert snapshot.table(name).metadata().partition_columns == (
+            [BASES_BLOCK] if name == BASES else []
+        )
     assert "mia_inspections" not in {row["name"] for row in snapshot.manifest["tables"]}
     query = Query(root)
     productions = [p["id_produccion"] for p in query.rows("productions")]

@@ -319,6 +319,7 @@ class Snapshot:
         on_files=None,
         pushdown: bool | ds.Expression = False,
         _physical: bool = False,
+        detail_components=None,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         query_checkpoint(table=name)
@@ -380,7 +381,9 @@ class Snapshot:
                 _physical=True,
             ):
                 if component_columns:
-                    batch = self._restore_detail_components(name, batch, component_columns)
+                    batch = self._restore_detail_components(
+                        name, batch, component_columns, detail_components
+                    )
                 if excluded:
                     batch = pa.RecordBatch.from_arrays(
                         [
@@ -471,22 +474,22 @@ class Snapshot:
     def rows(self, name: str, **kwargs) -> list[dict]:
         return [r for batch in self.batches(name, **kwargs) for r in batch.to_pylist()]
 
-    def _restore_detail_components(self, name, batch, columns):
+    def _restore_detail_components(self, name, batch, columns, components):
         from .industrial import COMPONENT_VALUES, component_key, component_values
 
         if not any(batch[field].null_count for field in columns):
             return batch
         rows = batch.to_pylist()
         missing = [row for row in rows if any(row[field] is None for field in columns)]
-        identities = sorted({row["id_resultado"] for row in missing})
-        parts = component_values(
-            self.rows(
+        if components is None:
+            identities = sorted({row["id_resultado"] for row in missing})
+            components = self.rows(
                 "quality_score_components",
                 columns=["id_resultado", "componente", *COMPONENT_VALUES],
                 expression=ds.field("id_resultado").cast("string").isin(identities),
                 file_pruning_predicate=[("id_resultado", "in", identities)],
             )
-        )
+        parts = component_values(components)
         for row in missing:
             values = parts.get(component_key(name, row))
             if values is None:
@@ -608,6 +611,7 @@ def promote(
     dependencies: list[dict] | None = None,
     source_mode: str = "confirmed",
     contract: dict | None = None,
+    business_history: dict | None = None,
 ) -> dict:
     manifest: dict[str, Any] = {
         "schema_id": MANIFEST_SCHEMA,
@@ -625,9 +629,22 @@ def promote(
     if contract is not None:
         manifest["contract"] = contract
     path = root / "publications" / f"{operation_id}.json"
+    if business_history is None and previous:
+        parent = root / "publications" / f"{previous}.json"
+        if parent.is_file():
+            business_history = read_json(parent).get("business_history")
+    if business_history is not None:
+        manifest["business_history"] = business_history
     if path.exists():
         existing = read_json(path)
-        for key in ("tables", "input_publication_id", "coverage", "dependencies", "contract"):
+        for key in (
+            "tables",
+            "input_publication_id",
+            "coverage",
+            "dependencies",
+            "contract",
+            "business_history",
+        ):
             if existing.get(key) != manifest.get(key):
                 raise IntegrityError("Same publication ID has different contents")
         manifest = existing
@@ -1389,7 +1406,7 @@ class Publisher:
         fact_bounds=None,
     ):
         from .contracts import CONTRACTS, ordered, validate
-        from .industrial import BASES, BASES_BLOCK, BASES_URI, OLD_BASES_SCHEMA
+        from .industrial import BASES, BASES_BLOCK, BASES_URI, INDUSTRIAL, OLD_BASES_SCHEMA
 
         if getattr(rows, "spilled", None) or (fact_bounds is not None and hasattr(rows, "spilled")):
             if scopes:
@@ -1472,6 +1489,22 @@ class Publisher:
                         row.get(k) == v for k, v in accepted.items() if k != "fecha_calculo"
                     ):
                         row["fecha_calculo"] = accepted["fecha_calculo"]
+                if (
+                    previous.get("business_history")
+                    and "processing_state" in rows
+                    and pointer["publication_id"] != operation
+                ):
+                    from .business_history import previous_revisions
+
+                    rows["processing_state"].extend(
+                        previous_revisions(
+                            self.root,
+                            Snapshot(self.root, previous, _scoped=True),
+                            old_scores,
+                            rows,
+                            cutoff,
+                        )
+                    )
             if "processing_state" in rows and "processing_state" in prior_by_name:
                 old_scopes = {
                     r["scope_id"]: r
@@ -1622,7 +1655,45 @@ class Publisher:
                         },
                         app_transactions=[Transaction(f"gold:{operation}:{name}", 1)],
                     )
-                    if current is None:
+                    incremental = None
+                    if (
+                        current is not None
+                        and previous is not None
+                        and name in INDUSTRIAL
+                        and name != BASES
+                        and (
+                            predicate is None
+                            or (hours and name in {"quality_scores", "score_components"})
+                        )
+                        and prior_refs[name]["delta_version"] == current.version()
+                    ):
+                        from .sparse_writes import hour_score_ids, write_rows
+
+                        base = Snapshot(self.root, previous, _scoped=True)
+                        owned = None
+                        if predicate is not None and name == "score_components" and result_ids:
+                            owned = ("id_resultado", set(result_ids) | set(withdrawals))
+                        if predicate is not None and name == "quality_scores":
+                            ids = hour_score_ids(base, hours) | set(withdrawals)
+                            ids.update(table["id_resultado"].to_pylist())
+                            owned = ("id_resultado", ids)
+                        if predicate is not None and owned is None:
+                            owned = ("id_resultado", set())
+                        incremental = write_rows(
+                            base,
+                            current,
+                            name,
+                            table,
+                            KEYS[name],
+                            properties,
+                            _writer(name),
+                            scope=owned,
+                        )
+                    if incremental:
+                        strategy = incremental
+                        if strategy == "reuse":
+                            ref = prior_refs[name]
+                    elif current is None:
                         strategy = "create"
                         write_deltalake(
                             target,

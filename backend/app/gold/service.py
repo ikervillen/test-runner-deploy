@@ -254,7 +254,12 @@ class GoldService:
     def _scenario(q, p, own, payload, config, stored, mappings, scopes, tables, branches, valid):
         """Recalculate against the publication that produced the stored score."""
         basis = next(
-            (r.get("basis_publication_id") for r in own if r["tipo_ventana"] == "PRODUCTION"),
+            (
+                r.get("basis_publication_id")
+                for r in own
+                if r["tipo_ventana"] == "PRODUCTION"
+                and not q.snapshot.manifest.get("business_history")
+            ),
             None,
         )
         scenario = q.fork(basis)
