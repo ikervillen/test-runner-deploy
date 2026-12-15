@@ -130,6 +130,7 @@ def maintain_live(root: Path, *, seconds: float, phase: int, now=None) -> dict:
                     retention_hours=24,
                     enforce_retention_duration=False,
                     dry_run=True,
+                    full=True,
                 ):
                     path = _local_file(file)
                     path = path if path.is_absolute() else table / path

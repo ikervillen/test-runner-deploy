@@ -388,6 +388,7 @@ def test_pipeline_run_auto_migrates_existing_176_store_to_six_tables(tmp_path):
 
 
 def test_automatic_retirement_preserves_archive_cursor_and_score_data(tmp_path):
+    import os
     from datetime import UTC, timedelta
 
     from app.gold.common import atomic_json
@@ -426,3 +427,15 @@ def test_automatic_retirement_preserves_archive_cursor_and_score_data(tmp_path):
     assert after.publication_id == snapshot.publication_id
     assert {name: after.rows(name) for name in before} == before
     assert maintain_live(root, seconds=30, phase=0, now=now)["files"] == 0
+
+    physical = root / after.manifest["tables"][0]["uri"]
+    orphan = physical / "orphan.parquet"
+    orphan.write_bytes(b"synthetic abandoned write")
+    old = (datetime.now(UTC) - timedelta(days=2)).timestamp()
+    os.utime(orphan, (old, old))
+    vacuum = maintain_live(root, seconds=30, phase=3)
+    assert vacuum["files"] == 1
+    assert not orphan.is_file()
+    assert maintain_live(root, seconds=30, phase=3)["files"] == 0
+    after_vacuum = Snapshot.open(root, scoped=True)
+    assert {name: after_vacuum.rows(name) for name in before} == before
