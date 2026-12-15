@@ -1855,7 +1855,7 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
         ),
     )
     with monkeypatch.context() as patch:
-        patch.setenv("FENIX_LIVE_T0", (close - timedelta(hours=5)).isoformat())
+        patch.setenv("FENIX_LIVE_T0", (close - timedelta(hours=9)).isoformat())
         patch.setattr(SilverSnapshot, "open", lambda *args, **kwargs: PinnedSilver())
         patch.setattr(SilverView, "rows", confirmed_rows)
         patch.setattr(exporter, "_source_horizon", lambda _: old_horizon)
@@ -1881,11 +1881,14 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
         assert len(scheduled) == len(set(scheduled))
         recovery_stats = automatic.document["silver_read"]["hour_recovery"]
         assert recovery_stats["priority"]["selected"] > 0
-        assert recovery_stats["historical"] == {
-            "cursor": historical_cursor.isoformat(),
-            "deferred": "PRIORITY_RECOVERY",
-        }
-        assert automatic.document["older_retry_before"] == historical_cursor.isoformat()
+        historical = recovery_stats["historical"]
+        lower = historical_cursor - timedelta(hours=4)
+        assert historical["cursor"] == historical_cursor.isoformat()
+        assert historical["selected"] > 0
+        assert any(
+            lower.isoformat() <= item[1] < historical_cursor.isoformat() for item in scheduled
+        )
+        assert automatic.document["older_retry_before"] == lower.isoformat()
         assert automatic.document["older_retry_scan"]
         advanced = exporter.export(
             plan,
