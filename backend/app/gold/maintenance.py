@@ -190,7 +190,11 @@ def _retire_live_tables(root, pinned, sweep):
         if journal.get("kind") != "industrial-migration" or journal.get("state") != "ACKNOWLEDGED":
             continue
         _, migrated = envelope(root, journal["migrated_publication_id"])
-        if not is_industrial(migrated):
+        if (
+            not is_industrial(migrated)
+            or migrated.get("previous_publication_id") != journal.get("source_publication_id")
+            or {ref["name"]: ref for ref in migrated["tables"]} != journal["completed_tables"]
+        ):
             raise IntegrityError("Retirement has no verified industrial publication")
         for ref in journal.get("retired_refs", []):
             name, uri = ref["name"], ref["uri"]
@@ -688,9 +692,11 @@ def _archive_publications(root: Path, manifest: dict, *, check=lambda: None) -> 
         state = read_json(cursor_path)
     except (OSError, ValueError, IntegrityError) as exc:
         raise IntegrityError("Archive cursor is unreadable") from exc
-    identity = (state.get("cursor") or {}).get("publication_id")
-    if not isinstance(identity, str):
-        return pinned
+    cursor = state.get("cursor") or {}
+    identity = cursor.get("publication_id")
+    ordinal = cursor.get("generation", 0) - 1 if not identity and cursor.get("complete") else -1
+    pointer, _ = envelope(root)
+    generation = pointer["generation"] - 1
     current = manifest["publication_id"]
     seen: set[str] = set()
     while isinstance(current, str) and current not in seen:
@@ -699,10 +705,13 @@ def _archive_publications(root: Path, manifest: dict, *, check=lambda: None) -> 
         if not (root / "publications" / f"{current}.json").is_file():
             raise IntegrityError("Archive cursor publication is missing")
         pinned.add(current)
-        if current == identity:
+        if current == identity or (identity is None and generation == ordinal):
             return pinned
         _, record = envelope(root, current)
         current = record.get("previous_publication_id")
+        generation -= 1
+    if identity is None and ordinal == generation == -1:
+        return pinned
     raise IntegrityError("Archive cursor is outside the confirmed publication chain")
 
 

@@ -127,32 +127,49 @@ def capture_operation(root: Path, *, result_ids=None, hours=None, budget: int = 
         }
 
 
-def migrate(root: Path, *, budget: int = BUDGET) -> dict:
+def migrate(
+    root: Path,
+    *,
+    budget: int = BUDGET,
+    max_publications: int | None = None,
+    seconds: float | None = None,
+) -> dict:
     """Follow acknowledged publications and apply only changes to archived closures."""
     root = Path(root)
     started = perf_counter()
-    if budget < 1:
+    if budget < 1 or (max_publications is not None and max_publications < 1):
         raise IntegrityError("Archive budget must be positive")
+
+    def check():
+        if seconds is not None and perf_counter() - started >= seconds:
+            raise TimeoutError("Gold archive budget exhausted")
+
     with _archive_lock(root):
-        return _migrate(root, budget, started)
+        return _migrate(root, budget, started, max_publications=max_publications, check=check)
 
 
-def _migrate(root: Path, budget: int, started: float) -> dict:
+def _migrate(
+    root: Path, budget: int, started: float, *, max_publications=None, check=lambda: None
+) -> dict:
     cursor = _root_state(root)["cursor"]
     pending_path = _archive(root) / "pending.json"
     queued = _queue_revision(pending_path)
     pointer, head = envelope(root)
-    publications = _publication_range(root, pointer, head, cursor)
+    publications = _publication_range(root, pointer, head, cursor, check=check)
+    remaining_publications = max_publications is not None and len(publications) > max_publications
+    if remaining_publications:
+        publications = publications[:max_publications]
     exported = 0
     used = 0
     seen = 0
     for generation, previous, manifest in publications:
         publication = manifest["publication_id"]
         after = cursor.get("after") if publication == cursor.get("publication_id") else None
-        ids = sorted(_affected_results(root, previous, manifest))
+        ids = sorted(_affected_results(root, previous, manifest, check=check))
         remaining = [identity for identity in ids if after is None or identity > after]
         seen += 1
         while remaining:
+            check()
             room = budget - used
             if room == 0:
                 _save_cursor(root, publication, generation, after, complete=False)
@@ -165,6 +182,10 @@ def _migrate(root: Path, budget: int, started: float) -> dict:
             after = batch[-1]
             remaining = remaining[len(batch) :]
             _save_cursor(root, publication, generation, after, complete=False)
+    if remaining_publications:
+        generation, _, manifest = publications[-1]
+        _save_cursor(root, manifest["publication_id"], generation, None, complete=True)
+        return _measured(root, "PARTIAL", exported, _root_state(root)["cursor"], started, seen)
     # A concurrent writer may have advanced current.json. The cursor only certifies
     # the immutable prefix pinned at the start of this pass.
     if publications or not cursor.get("publication_id"):
@@ -669,21 +690,20 @@ def _manifest(root: Path, publication_id: str | None = None) -> dict:
 
 def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
     """Load only the rows that belong to this batch."""
+    from .industrial import readable
+
     ids = [row["id_resultado"] for row in scores]
     productions = sorted({row["id_produccion"] for row in scores})
     references = sorted({row["reference_id"] for row in scores if row.get("reference_id")})
     tables: dict[str, list[dict]] = {"quality_scores": scores}
     snapshot = Snapshot.open(root, publication_id=manifest["publication_id"], scoped=True)
-    for ref in manifest["tables"]:
-        name = ref["name"]
-        if name not in NEEDED or name in {"quality_scores", "zc_window_bases"}:
-            continue
+    names = readable(snapshot.manifest)
+    for name in sorted(NEEDED & names - {"quality_scores", "zc_window_bases"}):
         column, values = _filter_for(name, ids, productions, references)
         if not values:
             tables[name] = []
             continue
         tables[name] = _rows_for(snapshot, name, column, values)
-    zc = next((item for item in manifest["tables"] if item["name"] == "zc_window_bases"), None)
     bases = sorted(
         {
             basis
@@ -691,7 +711,7 @@ def _tables_for(root: Path, manifest: dict, scores: list[dict]) -> dict:
             if isinstance(basis := row.get("basis_reference"), str)
         }
     )
-    if zc is not None and bases:
+    if "zc_window_bases" in names and bases:
         tables["zc_window_bases"] = _rows_for(snapshot, "zc_window_bases", "id_base_zc", bases)
     return tables
 
@@ -1111,7 +1131,7 @@ def _result(record: dict):
     )
 
 
-def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict) -> list:
+def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict, *, check=lambda: None):
     """Resolve only the live publication chain, excluding unpromoted manifests."""
     chain = []
     current = _archive_manifest(head)
@@ -1120,6 +1140,7 @@ def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict) -> l
     # The old completed cursor stored a count and no publication identity.
     completed_generation = cursor.get("generation", 0) - 1 if cursor.get("complete") else -1
     while generation >= 0:
+        check()
         identity = current["publication_id"]
         if (
             resume == identity or (not resume and generation == completed_generation)
@@ -1140,16 +1161,38 @@ def _publication_range(root: Path, pointer: dict, head: dict, cursor: dict) -> l
 
 
 def _archive_manifest(manifest: dict) -> dict:
+    from .industrial import INDUSTRIAL, is_industrial
+
     return {
         "publication_id": manifest["publication_id"],
         "previous_publication_id": manifest.get("previous_publication_id"),
-        "tables": [ref for ref in manifest["tables"] if ref["name"] in NEEDED],
+        "industrial": is_industrial(manifest),
+        "tables": [ref for ref in manifest["tables"] if ref["name"] in NEEDED | set(INDUSTRIAL)],
     }
 
 
-def _affected_results(root: Path, previous: dict | None, manifest: dict) -> set[str]:
-    before = {table["name"]: table for table in previous["tables"]} if previous else {}
-    after = {table["name"]: table for table in manifest["tables"]}
+def _affected_results(root: Path, previous: dict | None, manifest: dict, *, check=lambda: None):
+    from .industrial import LEGACY
+
+    def logical_refs(pin):
+        refs = {table["name"]: table for table in pin["tables"]} if pin else {}
+        if pin and pin.get("industrial"):
+            return {name: refs[LEGACY.get(name, name)] for name in NEEDED}
+        return refs
+
+    if previous and manifest.get("industrial") and not previous.get("industrial"):
+        journal = read_json(root / "operations" / f"migrate-{previous['publication_id']}.json")
+        if (
+            journal.get("kind") != "industrial-migration"
+            or journal.get("state") != "ACKNOWLEDGED"
+            or journal.get("migrated_publication_id") != manifest["publication_id"]
+            or journal.get("completed_tables") != {ref["name"]: ref for ref in manifest["tables"]}
+        ):
+            raise IntegrityError("Archive cannot cross an unaccredited industrial migration")
+        # Migration carries the same business reviews and withdrawals.
+        return set()
+    before = logical_refs(previous)
+    after = logical_refs(manifest)
     affected: set[str] = set()
     related: dict[str, set[str]] = defaultdict(set)
     for name, key in CHANGE_KEYS.items():
@@ -1157,7 +1200,7 @@ def _affected_results(root: Path, previous: dict | None, manifest: dict) -> set[
         new = after.get(name)
         if old == new:
             continue
-        changed = _changed_keys(root, name, key, old, new)
+        changed = _changed_keys(root, name, key, old, new, check=check)
         if key in {"id_resultado", "scope_id"}:
             affected.update(changed)
         else:
@@ -1224,7 +1267,9 @@ def _verify_receipt(root: Path, reference: dict) -> None:
             raise IntegrityError("Archive Delta receipt does not match publication")
 
 
-def _changed_keys(root: Path, name: str, key: str, old: dict | None, new: dict | None) -> set[str]:
+def _changed_keys(
+    root: Path, name: str, key: str, old: dict | None, new: dict | None, *, check=lambda: None
+):
     if old and new and any(old[k] != new[k] for k in ("uri", "table_id", "schema_id")):
         raise IntegrityError(f"{name}: archive Delta identity or schema changed")
     if old and new and old["delta_version"] == new["delta_version"]:
@@ -1249,6 +1294,7 @@ def _changed_keys(root: Path, name: str, key: str, old: dict | None, new: dict |
             pass
     data_change = False
     for version in range(start, end + 1):
+        check()
         for action in _commit_actions(directory, version, ref if version == end else None):
             for kind in ("remove", "add"):
                 change = action.get(kind)
@@ -1288,7 +1334,10 @@ def _changed_keys(root: Path, name: str, key: str, old: dict | None, new: dict |
                 )
             with pq.ParquetFile(parquet) as source:
                 for batch in source.iter_batches(batch_size=8192, use_threads=False):
+                    check()
                     for row in batch.to_pylist():
+                        if "base_kind" in row and row["base_kind"] != name:
+                            continue
                         row.update(partitions)
                         identity = row.get(key)
                         if not isinstance(identity, str):

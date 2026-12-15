@@ -392,6 +392,7 @@ def test_automatic_retirement_preserves_archive_cursor_and_score_data(tmp_path):
 
     from app.gold.common import atomic_json
     from app.gold.industrial import LEGACY_TABLES, migrate
+    from app.gold.live_retention import migrate as migrate_archive
     from app.gold.maintenance import maintain_live
     from app.gold.pipeline import run
     from app.gold.publications import Snapshot
@@ -409,10 +410,16 @@ def test_automatic_retirement_preserves_archive_cursor_and_score_data(tmp_path):
     }
     now = datetime.now(UTC) + timedelta(days=2)
     archive = root / "live-archive" / "root.json"
-    atomic_json(archive, {"cursor": {"publication_id": legacy["publication_id"]}})
+    atomic_json(archive, {"cursor": {"publication_id": legacy["publication_id"], "complete": True}})
     assert maintain_live(root, seconds=30, phase=0, now=now)["files"] == 0
     assert all((root / "tables" / name).is_dir() for name in LEGACY_TABLES)
-    atomic_json(archive, {"cursor": {"publication_id": snapshot.publication_id}})
+    # The existing archive cursor must traverse the accredited transition first.
+    for _ in range(3):
+        progress = migrate_archive(root, max_publications=1)
+        if progress["status"] == "COMPLETE":
+            break
+    assert progress["status"] == "COMPLETE"
+    assert progress["cursor"]["publication_id"] == snapshot.publication_id
     assert maintain_live(root, seconds=30, phase=0, now=now)["files"] > 0
     assert not any((root / "tables" / name).exists() for name in LEGACY_TABLES)
     after = Snapshot.open(root, scoped=True)

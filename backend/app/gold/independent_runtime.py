@@ -304,6 +304,8 @@ class Worker:
 
     def maintain_storage(self, result):
         from .common import live_epoch
+        from .industrial import require_free
+        from .live_retention import migrate
         from .maintenance import maintain_live
 
         spare = 550.0 - self.last_cycle_seconds
@@ -318,6 +320,15 @@ class Worker:
             return
         self.maintenance_due = monotonic() + 60
         try:
+            published = self.root / "published"
+            archive = published / "live-archive" / "root.json"
+            if self.maintenance_phase % 8 == 4 and spare >= 120 and archive.is_file():
+                # Resume an existing archive, keeping its reader and retention policy.
+                require_free(published)
+                result["storage_archive"] = migrate(
+                    published, budget=8, max_publications=1, seconds=20
+                )
+                return
             result["storage_maintenance"] = maintain_live(
                 self.root, seconds=min(spare, 20.0), phase=self.maintenance_phase
             )
