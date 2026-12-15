@@ -1,36 +1,109 @@
 # Recuperación offline de Gold Live
 
-Usa el contexto Gold fijado en la PR #183, el checkout de Ingesta correspondiente y un entorno Linux con las dependencias bloqueadas. Prepara estos tres elementos en almacenamiento con espacio libre, fuera del volumen productivo.
+Pega el bloque en PowerShell en el servidor Windows, con el motor Docker operativo. Gold Live y el resto de consumidores del volumen tienen que estar parados. No hace falta Ubuntu, una imagen nueva ni dependencias nuevas.
 
-Con Docker Desktop cerrado y el disco desasociado, identifica el VHDX de datos exacto. En PowerShell elevado, adjunta el disco con `wsl.exe --mount $Vhdx --vhd --bare`. Identifica el dispositivo con `wsl.exe -d $Distro -- lsblk -o NAME,SIZE,FSTYPE,UUID,MOUNTPOINTS`. Monta el dispositivo o la partición ext4 verificada desde la distribución de mantenimiento. [Montaje de discos y VHD en WSL 2](https://learn.microsoft.com/en-us/windows/wsl/wsl2-mount-disk)
+El contenedor temporal reutiliza la imagen, el Python y el `uv.lock` ya instalados. Si esa imagen ya es la revisión Gold de esta PR, no escribe nada en C:. Si la revisión es otra y el lock coincide, superpone solo el código fijado desde un ZIP temporal y lo borra al salir. El volumen Gold no se copia: se monta en su sitio. `--pull never` y `--rm` evitan capas y contenedores residuales. El scratch del proceso es un tmpfs de 64 MiB en RAM.
 
-Bajo el montaje, identifica el directorio `_data` del volumen `live-gold` de la generación existente. Debe contener `published/current.json` y `checkpoint/identity.json`. Haz accesibles las rutas del código y del entorno Linux para el propietario del volumen, UID 10001.
+Pon `$Apply = $false` para el diagnóstico en solo lectura. Con `$Apply = $true` el bloque exige 5 GiB libres en C: antes de escribir y vuelve a medir C: al terminar. Repite el mismo bloque para reanudar. Después valida el histórico desde T0 y el simulador antes de devolver el servicio.
 
 ```powershell
-$Distro = 'Ubuntu'
-$GoldVolume = Read-Host 'Ruta Linux absoluta al _data de Gold Live montado'
-$GoldCode = Read-Host 'Ruta Linux absoluta al checkout Gold fijado en la PR'
-$IngestaCode = Read-Host 'Ruta Linux absoluta al checkout de Ingesta de la PR'
-$Python = Read-Host 'Ruta Linux absoluta al Python del entorno Gold'
-$PythonPath = '{0}/backend:{1}/src' -f $GoldCode, $IngestaCode
-$T0 = '2026-11-24T10:20:00'
-$FreeC = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
-Write-Output "C: $FreeC bytes libres"
+& {
+    $ErrorActionPreference = 'Stop'
+    $Context = 'desktop-linux'
+    $Project = 'fenix-aiala-independent'
+    $GoldRevision = 'e781a20e0392b3ac5650c009d936837ecaaebe48'
+    $Turns = 24
+    $Apply = $true
 
-$op = @('sudo','setpriv','--reuid=10001','--regid=10001','--clear-groups',
-        'env',"PYTHONPATH=$PythonPath","FENIX_LIVE_T0=$T0",
-        $Python,'-B','-m','app.gold','recover-storage','--root',$GoldVolume,'--offline')
-wsl.exe -d $Distro -- @op
-if ($LASTEXITCODE -ne 0) { throw 'El diagnóstico offline ha fallado' }
-if ($FreeC -lt 5GB) { throw 'Libera 5 GiB en C: antes de ejecutar fases con escritura' }
-wsl.exe -d $Distro -- @op --apply --turns 24
-if ($LASTEXITCODE -ne 0) { throw 'La recuperación se ha detenido. Revisa la causa antes de repetir.' }
+    function Invoke-Docker {
+        & docker --context $Context @args
+        if ($LASTEXITCODE -ne 0) { throw "Docker fallo al ejecutar $($args[0])." }
+    }
+    function Assert-GoldOffline([string]$Volume) {
+        if (@(Invoke-Docker ps -q --filter "volume=$Volume").Count -ne 0) {
+            throw 'Hay un contenedor activo con acceso al volumen Gold. Deten los escritores y lectores.'
+        }
+    }
+
+    $owners = @(Invoke-Docker ps -a -q --filter "label=com.docker.compose.project=$Project" `
+        --filter 'label=com.docker.compose.service=gold-live')
+    if ($owners.Count -ne 1) { throw 'No se ha identificado un unico contenedor Gold Live.' }
+    $gold = Invoke-Docker inspect --format '{{json .}}' $owners[0] | ConvertFrom-Json
+    if ($gold.State.Status -cne 'exited') { throw 'Gold Live debe estar detenido.' }
+    $mount = @($gold.Mounts | Where-Object {
+        $_.Type -ceq 'volume' -and $_.RW -eq $true -and $_.Destination -cmatch '/live/gold/?$'
+    })
+    if ($mount.Count -ne 1 -or $mount[0].Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]+$') {
+        throw 'No se ha identificado el volumen existente de Gold Live.'
+    }
+    $volume = $mount[0].Name
+    $null = Invoke-Docker volume inspect $volume
+    Assert-GoldOffline $volume
+    $t0 = @($gold.Config.Env | Where-Object { $_ -clike 'FENIX_LIVE_T0=?*' })
+    if ($t0.Count -ne 1 -or $gold.Config.User -cnotmatch '^[1-9][0-9]*:[1-9][0-9]*$') {
+        throw 'No se ha podido conservar el T0 o el usuario efectivo de Gold Live.'
+    }
+    $image = Invoke-Docker image inspect --format '{{json .}}' $gold.Image | ConvertFrom-Json
+    $imageRevision = $image.Config.Labels.'es.fenix.ingesta.gold.revision'
+    $memory = [long]$gold.HostConfig.Memory
+    if ($memory -le 0 -or $memory -gt 4GB) { $memory = 4GB }
+
+    $scratch = $null
+    try {
+        $runtime = @(
+            'run', '--rm', '--name', "$Project-gold-recover", '--pull', 'never',
+            '--network', 'none', '--read-only', '--no-healthcheck', '--cap-drop', 'ALL',
+            '--security-opt', 'no-new-privileges:true', '--user', $gold.Config.User,
+            '--memory', "$memory", '--memory-swap', "$memory", '--cpus', '1', '--pids-limit', '256',
+            '--tmpfs', '/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777',
+            '--env', $t0[0], '--env', 'TMPDIR=/tmp',
+            '--env', 'RAYON_NUM_THREADS=1', '--env', 'TOKIO_WORKER_THREADS=1',
+            '--env', 'OPENBLAS_NUM_THREADS=1'
+        )
+        if ($imageRevision -cne $GoldRevision) {
+            if ($imageRevision -cnotmatch '^[0-9a-f]{40}$') { throw 'La imagen Gold carece de revision acreditada.' }
+            $api = 'https://api.github.com/repos/ikervillen/test-runner-deploy/contents/uv.lock'
+            $installed = Invoke-RestMethod -Uri "${api}?ref=$imageRevision"
+            $required = Invoke-RestMethod -Uri "${api}?ref=$GoldRevision"
+            if (!$installed.sha -or $installed.sha -cne $required.sha) {
+                throw 'Las dependencias de la imagen no coinciden con las del codigo de recuperacion.'
+            }
+            $scratch = Join-Path ([IO.Path]::GetTempPath()) "fenix-gold-recover-$([guid]::NewGuid())"
+            $null = New-Item -ItemType Directory -Path $scratch
+            $zip = Join-Path $scratch 'gold.zip'
+            Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/ikervillen/test-runner-deploy/zip/$GoldRevision" -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $scratch
+            Remove-Item -LiteralPath $zip -Force
+            $source = @(Get-ChildItem -LiteralPath $scratch -Directory)
+            if ($source.Count -ne 1) { throw 'El ZIP Gold no tiene un unico directorio raiz.' }
+            $code = Join-Path $source[0].FullName 'backend/app'
+            $config = Join-Path $source[0].FullName 'config'
+            if (!(Test-Path -LiteralPath (Join-Path $code 'gold/offline_storage.py') -PathType Leaf)) {
+                throw 'El contexto Gold fijado no contiene recover-storage.'
+            }
+            $runtime += @(
+                '--mount', "type=bind,source=$code,target=/opt/quality/backend/app,readonly",
+                '--mount', "type=bind,source=$config,target=/opt/quality/config,readonly"
+            )
+        }
+        $goldMount = "type=volume,source=$volume,target=/recovery-gold,volume-nocopy"
+        $command = @('--entrypoint', '/opt/venv/bin/python', $image.Id, '-B', '-m',
+            'app.gold', 'recover-storage', '--root', '/recovery-gold', '--offline')
+        Invoke-Docker @runtime --mount "$goldMount,readonly" @command
+        if ($Apply) {
+            $free = (Get-PSDrive -Name C -PSProvider FileSystem).Free
+            Write-Host "C: $free bytes libres antes de la recuperacion."
+            if ($free -lt 5GB) { throw 'La recuperacion requiere al menos 5 GiB libres en C:.' }
+            Assert-GoldOffline $volume
+            Invoke-Docker @runtime --mount $goldMount @command --apply --turns $Turns
+            $free = (Get-PSDrive -Name C -PSProvider FileSystem).Free
+            Write-Host "C: $free bytes libres despues de la recuperacion."
+            if ($free -lt 5GB) { throw 'C: ha quedado por debajo de la reserva. No repitas la operacion.' }
+        }
+    } finally {
+        if ($scratch -and (Test-Path -LiteralPath $scratch -PathType Container)) {
+            Remove-Item -LiteralPath $scratch -Recurse -Force
+        }
+    }
+}
 ```
-
-La primera invocación lee el puntero, las tablas y las operaciones pendientes. La segunda reanuda el cambio de formato, acredita por tramos los resultados y materializa las revisiones del archivo. Cada turno conserva su progreso. Repite la última invocación hasta que las pasadas de limpieza dejen de recuperar archivos. Una operación Gold ordinaria pendiente debe terminar con su escritor compatible. Cualquier base histórica contradictoria detiene la retirada y conserva la versión que la acredita.
-
-La operación escribe únicamente las bases trasladadas, las revisiones de negocio y sus recibos. La sustitución de calculation_bases exige 5 GiB libres en el filesystem del volumen, más el mayor de 64 MiB o el tamaño de sus Parquet vigentes. El ahorro que muestra la herramienta corresponde al filesystem Linux. Comprueba C: de nuevo después de desasociar el VHDX.
-
-Live mantiene la publicación actual, la anterior, las últimas 24 horas y los pines acreditados de lectores y operaciones. La pasada offline permite retirar datos técnicos más recientes después de acreditar la independencia y comprobar que el propietario y los lectores están detenidos. El comando aplica la selección de VACUUM de Delta y excluye los archivos de los pines conservados. El objetivo de 2 GiB debe medirse sobre el volumen real.
-
-Tras validar el histórico desde T0 y el simulador, desmonta el filesystem y desasocia el VHDX. La puesta en producción posterior debe utilizar las imágenes Gold y Backend del mismo conjunto aprobado, con Ingesta en su configuración vigente y History desactivado.
