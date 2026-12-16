@@ -19,6 +19,7 @@ from structlog import get_logger
 from app.domain.errors import ApplicationError
 
 from .common import IntegrityError, digest
+from .industrial import LEGACY
 from .live_archive import eligible_cutoff
 from .live_view import LiveScores
 
@@ -181,6 +182,10 @@ class LiveDelivery:
         now = datetime.now(UTC)
         snapshot = self.reads.snapshot(self.settings.resolved_gold_root, None)
         refs = {ref["name"]: ref["operation_id"] for ref in snapshot.manifest["tables"]}
+
+        def operations(tables):
+            return {name: refs.get(name, refs.get(LEGACY.get(name))) for name in tables}
+
         hour = now.astimezone(ZoneInfo(self.settings.gold_live_timezone)).replace(
             minute=0,
             second=0,
@@ -210,14 +215,14 @@ class LiveDelivery:
                 [
                     hour.isoformat(),
                     (now - created).total_seconds() > 1200,
-                    {k: refs[k] for k in _LIVE_TABLES},
+                    operations(_LIVE_TABLES),
                 ]
             ),
             "archive": digest(
                 [
                     eligible_cutoff(self.settings, now).isoformat(),
                     compact,
-                    {k: refs[k] for k in _ARCHIVE_TABLES},
+                    operations(_ARCHIVE_TABLES),
                 ]
             ),
         }

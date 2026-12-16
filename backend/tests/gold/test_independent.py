@@ -144,6 +144,61 @@ def test_fenix_mia_labels_use_the_cold_zone_when_codes_overlap():
     }
 
 
+def test_retired_evidence_leaves_only_the_accredited_catalog(tmp_path, native):
+    from datetime import UTC, datetime, timedelta
+    from time import monotonic
+
+    from app.gold.catalogs import MIA_DEFECT_FAMILY
+    from app.gold.defect_labels import known
+    from app.gold.maintenance import _LiveSweep, _sweep_evidence
+
+    def mia(code, zone, identity, label):
+        return {
+            "codigo_defecto": code,
+            "codigo_zona": zone,
+            "id_defecto_fenix": identity,
+            "descripcion": label,
+        }
+
+    root = tmp_path / "gold"
+    copies = root / "evidence"
+    before = save(
+        copies,
+        {"confirmed_at": "2026-11-25T10:00:00+00:00"},
+        {
+            "SIP_DEFECTO": pa.Table.from_pylist(
+                [{"codigo_aviso_rechazo": 15, "id_defecto_fenix": 1, "descripcion": "Claro"}]
+            ),
+            MIA_DEFECT_FAMILY: pa.Table.from_pylist(
+                [
+                    mia(15, 0, 9, "Pared ZC"),
+                    mia(15, 1, 2, "Pared"),
+                    mia(16, 1, 3, "Nombre ambiguo"),
+                    mia(16, 1, 4, "Nombre ambiguo"),
+                ]
+            ),
+        },
+    )
+    after = save(
+        copies,
+        {"confirmed_at": "2026-11-26T10:00:00+00:00"},
+        {
+            MIA_DEFECT_FAMILY: pa.Table.from_pylist([mia(15, 1, 2, "Pared nueva")]),
+        },
+    )
+    floor = (datetime.now(UTC) + timedelta(days=2)).timestamp()
+    sweep = _LiveSweep(monotonic() + 10, floor)
+    _sweep_evidence(copies, set(), sweep, label_store=root)
+    assert sweep.physical > 0
+    assert not list((copies / "data").glob("*.parquet"))
+    assert not (copies / f"{before.publication_id}.json").exists()
+    assert known(root, before.publication_id, None) == {
+        ("fenix_ar", "15"): "Claro",
+        ("fenix_mia", "15"): "Pared",
+    }
+    assert known(root, after.publication_id, None) == {("fenix_mia", "15"): "Pared nueva"}
+
+
 def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request, monkeypatch):
     from datetime import datetime
 
@@ -212,6 +267,12 @@ def test_fenix_mia_dictionary_flows_from_bronze_to_gold_by_code_and_zone(request
     assert publish(evidence)["status"] == "PUBLISHED"
     after = Snapshot.open(root, require_gold_contract=True)
     assert "defect_catalog" not in {row["name"] for row in after.manifest["tables"]}
+    assert {
+        row["codigo"]: (row["descripcion"], row["id_fenix"])
+        for row in after.rows("defect_catalog")
+        if row["espacio_codigo"] == "fenix_mia"
+    } == {"15": ("Pared", 16)}
+    assert not [r for r in before.rows("defect_catalog") if r["espacio_codigo"] == "fenix_mia"]
     assert before.rows("quality_scores") == after.rows("quality_scores")
     assert export(plan, "live", cfg).publication_id == evidence.publication_id
     assert publish(evidence)["status"] == "UNCHANGED"

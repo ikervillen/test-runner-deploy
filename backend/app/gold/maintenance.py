@@ -179,6 +179,7 @@ def _maintain_live(
                     sweep,
                     technical=_evidence_ids(technical) - required,
                     plan=plan,
+                    label_store=published,
                 )
             return _maintenance_result("MAINTAINED", phase, sweep)
         if phase_kind == 1:
@@ -769,7 +770,7 @@ def _data_parquets(root):
                 yield path
 
 
-def _sweep_evidence(root, keep, sweep, *, pointer=False, technical=(), plan=None):
+def _sweep_evidence(root, keep, sweep, *, pointer=False, technical=(), plan=None, label_store=None):
     from .evidence import _publication_id, reader_pins, walk_references
 
     if root.is_symlink() or root.resolve() != root:
@@ -830,6 +831,18 @@ def _sweep_evidence(root, keep, sweep, *, pointer=False, technical=(), plan=None
             folder == "index/ack" and root / "index" / "tree" / path.name in paths
         ):
             continue
+        if label_store is not None and not folder and path.stat().st_mtime < sweep.recent:
+            from .defect_labels import preserve
+
+            try:
+                preserve(label_store, root, identity, state.setdefault("dictionaries", {}))
+            except (FileNotFoundError, IntegrityError, ValueError) as error:
+                # The input may already be incomplete. Never substitute a later
+                # catalog and never hold unrelated evidence for a damaged input.
+                if len(sweep.isolated) < 16:
+                    sweep.isolated.append(
+                        {"scope": "defect_catalog", "publication": identity, "reason": str(error)}
+                    )
         sweep.unlink(path, retired=folder == "index/ack")
 
 

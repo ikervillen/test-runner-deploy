@@ -188,6 +188,7 @@ class Snapshot:
     _scoped: bool = field(default=False, compare=False, repr=False)
     _table_cache_size: int | None = field(default=None, compare=False, repr=False)
     _table_lock: Any = field(default_factory=Lock, compare=False, repr=False)
+    _shared_tables: Any = field(default=None, compare=False, repr=False)
 
     @classmethod
     def open(
@@ -198,10 +199,17 @@ class Snapshot:
         require_gold_contract: bool = False,
         scoped: bool = False,
         table_cache_size: int | None = None,
+        shared_tables=None,
     ) -> Snapshot:
         root = root.resolve(strict=True)
         _, manifest = envelope(root, publication_id)
-        snapshot = cls(root, manifest, _scoped=scoped, _table_cache_size=table_cache_size)
+        snapshot = cls(
+            root,
+            manifest,
+            _scoped=scoped,
+            _table_cache_size=table_cache_size,
+            _shared_tables=shared_tables if scoped else None,
+        )
         if require_gold_contract:
             from .contracts import CONTRACT_VERSION, CONTRACTS, contract_id
             from .industrial import INDUSTRIAL, LEGACY_CONTRACT_ID, LEGACY_TABLES, industrial_id
@@ -269,6 +277,23 @@ class Snapshot:
             self._verified_tables[name] = cached
             return cached
         ref = self.ref(name)
+        table = (
+            self._open_table(name, ref)
+            if self._shared_tables is None
+            else self._shared_tables.get_or_compute(
+                (self.root, digest(ref)), lambda: self._open_table(name, ref)
+            )[0]
+        )
+        if self._table_cache_size != 0:
+            if (
+                self._table_cache_size is not None
+                and len(self._verified_tables) >= self._table_cache_size
+            ):
+                self._verified_tables.pop(next(iter(self._verified_tables)))
+            self._verified_tables[name] = table
+        return table
+
+    def _open_table(self, name, ref) -> DeltaTable:
         table = _delta_open(
             str(within(self.root, ref["uri"])), table=name, version=ref["delta_version"]
         )
@@ -304,13 +329,6 @@ class Snapshot:
             raise IntegrityError(f"{name}: receipt does not confirm the committed version")
         if not self._scoped:
             self._verify_files(name, table.file_uris())
-        if self._table_cache_size != 0:
-            if (
-                self._table_cache_size is not None
-                and len(self._verified_tables) >= self._table_cache_size
-            ):
-                self._verified_tables.pop(next(iter(self._verified_tables)))
-            self._verified_tables[name] = table
         return table
 
     def _verify_files(self, name, paths):
@@ -339,6 +357,7 @@ class Snapshot:
         pushdown: bool | ds.Expression = False,
         _physical: bool = False,
         detail_components=None,
+        project_before_filter=False,
     ) -> Iterator[pa.RecordBatch]:
         count = 0
         query_checkpoint(table=name)
@@ -355,6 +374,21 @@ class Snapshot:
 
         physical = {row["name"] for row in self.manifest["tables"]}
         six = "calculation_bases" in physical
+        if not _physical and six and name == "defect_catalog" and name not in physical:
+            from .defect_labels import projected_rows
+
+            rows = projected_rows(self.root, self.manifest.get("input_publication_id"))
+            if len(rows) > max_rows:
+                raise IntegrityError(f"{name}: per-scope row budget exceeded; split the scope")
+            for batch in make_table(name, rows).to_batches(max_chunksize=batch_size):
+                if on_decode is not None:
+                    on_decode(batch.num_rows)
+                batch = batch if expression is None else batch.filter(expression)
+                if batch.num_rows:
+                    if on_scan is not None:
+                        on_scan(batch.num_rows)
+                    yield batch if columns is None else batch.select(columns)
+            return
         if not _physical and six and name not in physical and name in {*LEGACY, *OMITTED}:
             legacy_inspections = name == TRANSIENT_BASES and self.ref(BASES)["uri"] != BASES_URI
             if name in OMITTED and not legacy_inspections:
@@ -456,7 +490,7 @@ class Snapshot:
             {"batch_readahead": 1, "fragment_readahead": 1} if work and work.analytical else {}
         )
         scanner = dataset.scanner(
-            columns=columns if expression is None else None,
+            columns=columns if expression is None or project_before_filter else None,
             filter=(expression if pushdown else None) if isinstance(pushdown, bool) else pushdown,
             batch_size=batch_size,
             # Single-threaded on purpose: batch order feeds float sums and input hashes,
@@ -905,6 +939,9 @@ class Publisher:
             or snapshot.manifest["plant"] != self.plant
         ):
             raise IntegrityError("Input environment/plant does not match Gold configuration")
+        from .defect_labels import publish_input
+
+        publish_input(self.root, snapshot)
         self.root.mkdir(parents=True, exist_ok=True)
         # Delta commits run outside this lock. Only the publication pointer is swapped here.
         return self._publish(

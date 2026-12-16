@@ -319,6 +319,15 @@ def archived_result(settings, publication, result, *, moment=None, reads=None):
 
         compact = compact_detail(Path(settings.resolved_gold_root), result, floor, cutoff)
         if compact is not None and compact["publication"] == publication:
+            from . import defect_labels
+
+            scope = next(iter(compact["coverage"]), {})
+            identity = scope.get("evidence_reference")
+            config = compact["score"].get("config_id")
+            defect_labels.detail_labels(
+                compact["details"],
+                defect_labels.known(settings.resolved_gold_root, identity, config),
+            )
             return compact
     opened = perf_counter()
     q = query_live(settings, publication, reads=reads)
@@ -363,7 +372,7 @@ def _archive_detail(q, result, floor, cutoff, *, reads=None):
         and digest([configuration.get("score"), configuration.get("catalogs")]) != config
     ):
         configuration = None
-    details = result_details(q, result, score, reads=reads)
+    details = result_details(q, result, score, reads=reads, scope=scope)
     return presented_detail(
         q.snapshot.publication_id, score, scope, references, details, configuration
     )

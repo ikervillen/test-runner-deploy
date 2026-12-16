@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from app.domain.errors import ApplicationError
 from app.infrastructure.cache import LruCache
 
+from . import defect_labels
 from .common import IntegrityError, canonical, digest, live_epoch, read_json
 from .lanes import canonical_hour
 from .live_hours import AR_COVERAGE_PENDING
@@ -70,6 +71,7 @@ def _latest_cut(scores, production, left, right, limit):
             or row.get("fin") != right
             or row.get("tipo_ventana") != "HOUR"
             or row.get("seleccion_id") != "all"
+            or row.get("vigente") is False
             or corte is None
             or not left < corte <= limit
         ):
@@ -127,19 +129,36 @@ def presented_result(
     )
 
 
+def _result_values(score):
+    # These are publication bookkeeping and projections of the scope and production.
+    return {
+        key: value
+        for key, value in score.items()
+        if key
+        not in {
+            "fecha_calculo",
+            "basis_publication_id",
+            "revision",
+            "estado",
+            "motivo",
+            "linea",
+            "id_maquina_fenix",
+            "codigo_modelo_botella",
+            "vigente",
+        }
+    }
+
+
 def _revision(score, scope, manifest):
     if not scope.get("evidence_reference"):
         return None
-    catalog = next(
-        (ref for ref in manifest.get("tables", []) if ref["name"] == "defect_catalog"), {}
-    )
     return digest(
         [
-            score,
+            _result_values(score),
             scope["estado"],
             scope["reason_code"],
             scope["evidence_reference"],
-            catalog.get("operation_id"),
+            _detail_operations(manifest, catalog_only=True),
         ]
     )
 
@@ -202,18 +221,48 @@ _DETAIL_TABLES = (
 )
 
 
-def _detail_operations(manifest):
+def _detail_operations(manifest, *, catalog_only=False):
+    from .industrial import LEGACY
+
+    logical = ("defect_catalog",) if catalog_only else _DETAIL_TABLES
+    names = set(logical) | {LEGACY.get(name, name) for name in logical}
     return sorted(
-        (ref["name"], ref["operation_id"])
-        for ref in manifest["tables"]
-        if ref["name"] in _DETAIL_TABLES
+        (ref["name"], ref["operation_id"]) for ref in manifest["tables"] if ref["name"] in names
     )
+
+
+def _detail_basis_key(q, start, reads, *, cached_only=False):
+    from .industrial import BASES, BASES_BLOCK, BASES_URI, base_block
+
+    manifest = q.snapshot.manifest
+    ref = next(
+        (row for row in manifest["tables"] if row["name"] == BASES and row["uri"] == BASES_URI),
+        None,
+    )
+    if ref is None:
+        return _detail_operations(manifest)
+    block = base_block(start)
+    cache_key = q.snapshot.root, ref["operation_id"], block
+
+    def select():
+        paths = q.snapshot.table(BASES).file_uris(
+            file_pruning_predicate=[(BASES_BLOCK, "in", [block, "undated"])]
+        )
+        return digest(sorted(paths)) if len(paths) <= 512 else ref["operation_id"]
+
+    if reads is None:
+        return select()
+    if cached_only:
+        return reads.detail_blocks.get(cache_key)
+    return reads.detail_blocks.get_or_compute(cache_key, select)[0]
 
 
 class LiveReadCache:
     def __init__(self):
         self.snapshots = LruCache(3)
+        self.tables = LruCache(8)
         self.details = LruCache(32)
+        self.detail_blocks = LruCache(64)
         self.withdrawals = LruCache(96)
         self.labels = LruCache(4)
         self.certificates = LruCache(8)
@@ -256,7 +305,8 @@ class LiveReadCache:
                 publication_id=publication,
                 require_gold_contract=True,
                 scoped=True,
-                table_cache_size=8,
+                table_cache_size=0,
+                shared_tables=self.tables,
             ),
         )[0]
         if snapshot.publication_id != publication or (
@@ -270,7 +320,10 @@ class LiveReadCache:
         hit = False
 
         def read():
-            return factory(), tuple(q.files)
+            authorized_files = q.files.copy()
+            q.snapshot._verify_files("hourly scope", authorized_files)
+            value = factory()
+            return value, tuple(q.files - authorized_files)
 
         try:
             identity = (q.snapshot.root, proof or q.snapshot.manifest["manifest_hash"], *key)
@@ -312,7 +365,7 @@ def query_live(settings, publication_id=None, *, reads=None):
         publication_id=publication_id,
         max_rows=settings.gold_query_max_rows,
         total_rows=settings.gold_query_total_rows,
-        snapshot=reads.snapshot(root, publication_id) if reads else None,
+        snapshot=(reads or LiveReadCache()).snapshot(root, publication_id),
     )
 
 
@@ -327,7 +380,17 @@ def _read_error(exc):
     )
 
 
-def _rows(q, name, expression, pruning, *, pushdown=False, files=None, detail_components=None):
+def _rows(
+    q,
+    name,
+    expression,
+    pruning,
+    *,
+    pushdown=False,
+    files=None,
+    detail_components=None,
+    columns=None,
+):
     timings = getattr(q, "timings", None)
     budget = getattr(q, "physical_budget", None)
     started = perf_counter() if timings is not None else 0
@@ -355,6 +418,7 @@ def _rows(q, name, expression, pruning, *, pushdown=False, files=None, detail_co
             on_scan=q.record_scan,
             pushdown=pushdown,
             detail_components=detail_components,
+            **({"columns": columns, "project_before_filter": True} if columns else {}),
             **(
                 {"on_decode": count, "on_candidates": candidate_count}
                 if timings is not None or budget is not None
@@ -397,6 +461,7 @@ def live_scores(settings, cache, *, moment=None, reads=None, cached_only=False):
             timezone=ZoneInfo(settings.gold_live_timezone),
             certificates=certificates if reads else None,
             authorization_files=authorization_files if reads else None,
+            reads=reads,
         )
         if reads:
             reads.certificates.set(
@@ -464,6 +529,7 @@ def _project(
     historical_changes=False,
     result_production=None,
     analysis=False,
+    reads=None,
 ):
     start = archive_start if archive_start is not None else open_hour - timedelta(hours=7)
     live = archive_start is None
@@ -711,6 +777,17 @@ def _project(
                 ]
                 if certificates is not None:
                     certificates[result_id][2].append(component)
+        if live and certificates:
+            for identity, (score, scope, parts) in certificates.items():
+                row = results[identity]
+                if row.detail_revision:
+                    row.detail_revision = digest(
+                        [
+                            _revision(score, scope, q.snapshot.manifest),
+                            _detail_basis_key(q, score["inicio"], reads),
+                            sorted(parts, key=lambda part: part["componente"]),
+                        ]
+                    )
         for hour in hours:
             for row in hour.results:
                 row.component_states = evaluation_states(row.contributions, row.reason)
@@ -738,12 +815,17 @@ def detail(settings, publication, result, *, reads=None, moment=None, cached_onl
     if not valid_id(result):
         raise _result_unavailable()
     opened = perf_counter()
-    q = query_live(settings, publication, reads=reads)
+    q = query_live(settings, reads=reads)
+    if q.snapshot.publication_id != publication:
+        # Validate the requested pin's manifest, but use the current entitlement and
+        # details. Live result IDs identify a production/hour, not an immutable cut.
+        # Old table files can already have been reclaimed by retention.
+        query_live(settings, publication, reads=reads)
     q.timings = []
     pinned_at = perf_counter()
     now = moment or datetime.now(UTC)
-    right = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(
-        tzinfo=None,
+    local_now = now.astimezone(ZoneInfo(settings.gold_live_timezone)).replace(tzinfo=None)
+    right = local_now.replace(
         minute=0,
         second=0,
         microsecond=0,
@@ -754,32 +836,42 @@ def detail(settings, publication, result, *, reads=None, moment=None, cached_onl
     def authorized(query):
         identity = (query.snapshot.root, query.snapshot.manifest["manifest_hash"], right)
         if reads is None:
-            score, scope = hourly_result(query, result, right, floor, left=left)
+            score, scope = hourly_result(query, result, right, floor, left=left, live_cut=local_now)
             return score, scope, None
         panel = reads.certificates.get(identity)
-        if panel is not None:
+        if panel is not None and result in panel[0]:
             certificates, files = panel
-            certificate = certificates.get(result)
-            if certificate is None:
-                raise _result_unavailable()
+            certificate = certificates[result]
             score, scope, components = certificate
-            if floor is not None and score["fin"] <= floor:
+            if (
+                (floor is not None and score["fin"] <= floor)
+                or score["corte"] > local_now
+                or scope.get("period_start") != score["inicio"]
+                or not scope.get("evidence_reference")
+            ):
                 raise _result_unavailable()
             query.files.update(files)
             return score, scope, components
 
-        if cached_only:
-            return None
+        key = (*identity, floor, result)
 
         def verify():
-            score, scope = hourly_result(query, result, right, floor, left=left)
+            score, scope = hourly_result(query, result, right, floor, left=left, live_cut=local_now)
             return score, scope, tuple(query.files)
 
-        (score, scope, files), _ = reads.eligibility.get_or_compute(
-            (*identity, floor, result),
-            verify,
-            cache_if=lambda item: len(item[2]) <= 512,
-        )
+        if cached_only:
+            cached = reads.eligibility.get(key)
+            if cached is None:
+                return None
+            score, scope, files = cached
+        else:
+            (score, scope, files), _ = reads.eligibility.get_or_compute(
+                key,
+                verify,
+                cache_if=lambda item: len(item[2]) <= 512,
+            )
+        if score["corte"] > local_now:
+            raise _result_unavailable()
         query.files.update(files)
         return score, scope, None
 
@@ -788,41 +880,22 @@ def detail(settings, publication, result, *, reads=None, moment=None, cached_onl
         return None
     score, scope, components = certificate
     revision = _revision(score, scope, q.snapshot.manifest)
-    latest = query_live(settings, reads=reads)
-    if latest.snapshot.publication_id != q.snapshot.publication_id:
-        latest.timings = []
-        certificate = authorized(latest)
-        if certificate is None:
-            return None
-        current, current_scope, current_components = certificate
-        current_revision = _revision(current, current_scope, latest.snapshot.manifest)
-        if current != score or current_revision != revision:
-            raise _result_unavailable()
-        q, scope, components = latest, current_scope, current_components
-    if cached_only:
-        if len(q.files) > 512:
-            return None
-    else:
-        try:
-            q.snapshot._verify_files("hourly scope", q.files)
-        except (OSError, IntegrityError, DeltaError) as exc:
-            raise _read_error(exc) from exc
-    # The revision authenticates the projected result. Pin the detail tables as
-    # well: a changed detail-only commit must never re-use an older payload.
-    proof = (
-        digest(
-            [
-                revision,
-                scope,
-                _detail_operations(q.snapshot.manifest),
-            ]
-        )
-        if revision
-        else None
+    if cached_only and len(q.files) > 512:
+        return None
+    # Per-hour Parquet identities avoid invalidating cached details when an
+    # unrelated hour changes. Components must be certified for the same pin.
+    basis = _detail_basis_key(q, score["inicio"], reads, cached_only=cached_only)
+    if cached_only and basis is None:
+        return None
+    component_proof = (
+        sorted(components, key=lambda part: part["componente"])
+        if components is not None
+        else _detail_operations(q.snapshot.manifest)
     )
+    proof = digest([revision, scope, basis, component_proof]) if revision else None
 
     def load():
-        rows = result_details(q, result, score, reads=reads, components=components)
+        rows = result_details(q, result, score, reads=reads, components=components, scope=scope)
         rows["traceability"] = [
             {
                 **scope,
@@ -855,15 +928,16 @@ def _by_key(q, name, field, value, **options):
     return _rows(q, name, ds.field(field).cast("string") == value, [(field, "=", value)], **options)
 
 
-def hourly_result(q, result, right, floor, *, left=None):
+def hourly_result(q, result, right, floor, *, left=None, live_cut=None):
     field = ds.field
     scope_filter = (field("scope_id").cast("string") == result) & (
         field("source").cast("string") == "quality_scores"
     )
     dimensions = [("scope_id", "=", result), ("source", "=", "quality_scores")]
+    end_limit = right + timedelta(hours=1) if live_cut is not None else right
     if left is not None:
-        scope_filter &= (field("period_start") >= left) & (field("period_start") < right)
-        dimensions.extend([("period_start", ">=", left), ("period_start", "<", right)])
+        scope_filter &= (field("period_start") >= left) & (field("period_start") < end_limit)
+        dimensions.extend([("period_start", ">=", left), ("period_start", "<", end_limit)])
     scopes = _rows(q, "publication_scope_status", scope_filter, dimensions)
     if (
         len(scopes) != 1
@@ -893,14 +967,18 @@ def hourly_result(q, result, right, floor, *, left=None):
     score = scores[0]
     start, end, cutoff = (score[key] for key in ("inicio", "fin", "corte"))
     if (
-        end > right
+        end > end_limit
+        or score.get("vigente") is False
+        or (live_cut is not None and cutoff > live_cut)
         or (floor is not None and end <= floor)
         or (left is not None and start < left)
         or score["tipo_ventana"] != "HOUR"
         or score["seleccion_id"] != "all"
     ):
         raise _result_unavailable()
-    if scope["period_end"] != cutoff:
+    if scope["period_end"] != cutoff or (
+        left is not None and (scope["period_start"] != start or not scope.get("evidence_reference"))
+    ):
         raise _result_unavailable()
     if left is not None:
         productions = _rows(
@@ -916,7 +994,7 @@ def hourly_result(q, result, right, floor, *, left=None):
         if (
             production is None
             or start != end - timedelta(hours=1)
-            or cutoff != min(end, production["fecha_fin_zf"] or end)
+            or not start < cutoff <= min(end, production["fecha_fin_zf"] or end)
             or result != Window(score["id_produccion"], "HOUR", start, end, cutoff).identity
         ):
             raise _result_unavailable()
@@ -947,65 +1025,116 @@ def ensure_hour_not_withdrawn(settings, pinned, result, *, reads=None):
         )
 
 
-def result_details(q, result, score, *, reads=None, components=None):
+_DETAIL_KINDS = {
+    "mia_score_details": {"MIA"},
+    "aql_score_details": {"Critico", "Grave", "Mayor", "Menor", "Leve"},
+    "dar_score_details": {"DAR"},
+    "zc_score_details": {"ZC"},
+}
+
+
+def _packed_details(q, result, score, parts):
+    from .industrial import (
+        BASES,
+        BASES_BLOCK,
+        COMPONENT_VALUES,
+        DETAIL_COMPONENTS,
+        base_block,
+        component_key,
+        component_values,
+    )
+    from .schemas import SCHEMAS
+
+    active = {row["componente"] for row in parts}
+    kinds = [name for name, codes in _DETAIL_KINDS.items() if active & codes]
+    tables = {name: [] for name in _DETAIL_KINDS}
+    if not kinds:
+        return tables
+    fields = {name: SCHEMAS[name].names for name in kinds}
+    columns = list(dict.fromkeys(["base_kind", *(key for name in kinds for key in fields[name])]))
+    rows = _rows(
+        q,
+        BASES,
+        (ds.field("id_resultado").cast("string") == result)
+        & ds.field("base_kind").cast("string").isin(kinds),
+        [
+            ("id_resultado", "=", result),
+            ("base_kind", "in", kinds),
+            (BASES_BLOCK, "in", [base_block(score["inicio"]), "undated"]),
+        ],
+        columns=columns,
+    )
+    values = component_values(parts)
+    for row in rows:
+        kind = row["base_kind"]
+        if kind in DETAIL_COMPONENTS and any(row[key] is None for key in COMPONENT_VALUES):
+            component = values.get(component_key(kind, row))
+            if component is None:
+                raise IntegrityError(f"{kind}: compact detail has no accredited score component")
+            for key, value in zip(COMPONENT_VALUES, component, strict=True):
+                if row[key] is None:
+                    row[key] = value
+        tables[kind].append({key: row[key] for key in fields[kind]})
+    return tables
+
+
+def _labels_for(q, score, scope, reads):
+    manifest = getattr(q.snapshot, "manifest", None)
+    if manifest and not any(ref["name"] == "defect_catalog" for ref in manifest["tables"]):
+        source = (scope or {}).get("evidence_reference")
+        config = score.get("config_id")
+
+        def load():
+            return defect_labels.known(q.snapshot.root, source, config)
+
+        if reads is not None:
+            return reads.labels.get_or_compute((q.snapshot.root, source, config), load)[0]
+        return load()
+
+    def legacy():
+        groups = defaultdict(set)
+        for row in _rows(q, "defect_catalog", None, None):
+            label = (row["descripcion"] or row["descripcion_corta"] or "").strip()
+            if label:
+                groups[row["espacio_codigo"], row["codigo"]].add(label)
+        return {key: next(iter(names)) for key, names in groups.items() if len(names) == 1}
+
+    if reads is not None and manifest:
+        catalog = next(ref for ref in manifest["tables"] if ref["name"] == "defect_catalog")
+        return reads.labels.get_or_compute((q.snapshot.root, catalog["operation_id"]), legacy)[0]
+    return legacy()
+
+
+def result_details(q, result, score, *, reads=None, components=None, scope=None):
+    from .industrial import BASES, BASES_URI
+
     parts = (
         _by_key(q, "quality_score_components", "id_resultado", result)
         if components is None
         else components
     )
     active = {row["componente"] for row in parts}
-    tables = {"quality_score_components": parts}
-    for name, codes in (
-        ("mia_score_details", {"MIA"}),
-        ("aql_score_details", {"Critico", "Grave", "Mayor", "Menor", "Leve"}),
-        ("dar_score_details", {"DAR"}),
-        ("zc_score_details", {"ZC"}),
-    ):
-        tables[name] = (
-            _by_key(q, name, "id_resultado", result, detail_components=parts)
-            if components is None or active & codes
-            else []
-        )
-
-    def labels():
-        by_code = defaultdict(set)
-        for row in _rows(q, "defect_catalog", None, None):
-            label = (row["descripcion"] or row["descripcion_corta"] or "").strip()
-            if label:
-                by_code[row["espacio_codigo"], row["codigo"]].add(label)
-        return {key: next(iter(values)) for key, values in by_code.items() if len(values) == 1}
-
-    if tables["mia_score_details"] or any(
-        row["top_defect_code"] for row in tables["aql_score_details"]
-    ):
-        manifest = getattr(q.snapshot, "manifest", None)
-        catalog = (
-            next(
-                (row for row in manifest["tables"] if row["name"] == "defect_catalog"),
-                None,
+    manifest = getattr(q.snapshot, "manifest", None)
+    packed = manifest and any(
+        ref["name"] == BASES and ref["uri"] == BASES_URI for ref in manifest["tables"]
+    )
+    tables = (
+        _packed_details(q, result, score, parts)
+        if packed
+        else {
+            name: (
+                _by_key(q, name, "id_resultado", result, detail_components=parts)
+                if components is None or active & codes
+                else []
             )
-            if manifest
-            else None
-        )
-        known = (
-            reads.labels.get_or_compute((q.snapshot.root, catalog["operation_id"]), labels)[0]
-            if reads and catalog is not None
-            else labels()
-        )
-        for name, namespace, key in (
-            ("mia_score_details", "fenix_mia", "codigo_defecto"),
-            ("aql_score_details", "fenix_ar", "top_defect_code"),
-        ):
-            for row in tables[name]:
-                code = row[key]
-                if code is not None:
-                    label = known.get((namespace, str(code)))
-                    row.update(
-                        defect_namespace=namespace,
-                        defect_code=int(code),
-                        defect_label=label or f"Defecto código {code}",
-                        defect_label_confirmed=bool(label),
-                    )
+            for name, codes in _DETAIL_KINDS.items()
+        }
+    )
+    tables["quality_score_components"] = parts
+    if tables["mia_score_details"] or any(
+        row["top_defect_code"] is not None for row in tables["aql_score_details"]
+    ):
+        defect_labels.detail_labels(tables, _labels_for(q, score, scope, reads))
     if tables["zc_score_details"]:
         ids = sorted({row["basis_reference"] for row in tables["zc_score_details"]})
         by_id = defaultdict(list)
@@ -1031,4 +1160,11 @@ def _zc_detail_bases(q, score, ids):
         expression = expression & (
             (field.cast("string") if isinstance(value, str) else field) == value
         )
+    from .industrial import BASES, BASES_BLOCK, BASES_URI, base_block
+
+    manifest = getattr(q.snapshot, "manifest", None)
+    if manifest and any(
+        ref["name"] == BASES and ref["uri"] == BASES_URI for ref in manifest["tables"]
+    ):
+        dimensions.append((BASES_BLOCK, "in", [base_block(score["inicio"]), "undated"]))
     return _rows(q, "zc_window_bases", expression, [*dimensions, ("id_base_zc", "in", ids)])

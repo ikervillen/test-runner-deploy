@@ -350,6 +350,143 @@ def test_exact_detail_shares_cold_reads_between_users_and_preserves_scores(gold_
     assert reads.snapshot(root, live.publication_id).manifest == original.manifest
 
 
+def test_live_detail_follows_the_accredited_cut_across_publications(
+    gold_api, calculation, monkeypatch
+):
+    from datetime import UTC, timedelta
+
+    from app.gold import api, live_view
+    from app.gold.common import digest
+    from app.gold.live_delivery import LiveDelivery
+    from app.gold.publications import Publisher, Snapshot
+    from app.gold.schemas import DIMENSION_COLUMNS, schema
+    from app.infrastructure.cache import LruCache
+
+    client, root = gold_api
+    source, _ = calculation
+    old = Snapshot.open(root, scoped=True)
+    settings = client.app.state.settings
+    target = max(
+        (row for row in old.rows("quality_scores") if row["tipo_ventana"] == "HOUR"),
+        key=lambda row: row["fin"],
+    )
+    target = {
+        key: value for key, value in target.items() if key not in schema(DIMENSION_COLUMNS).names
+    }
+    result = target["id_resultado"]
+    start, end = target["inicio"], target["fin"]
+    cut = start + (end - start) / 2
+    moment = cut.replace(tzinfo=UTC) + timedelta(minutes=5)
+    valid = next(row for row in old.rows("publication_scope_status") if row["scope_id"] == result)
+
+    class Update(dict):
+        spilled = frozenset()
+
+    def replace(name, score, scope, *, withdrawn=()):
+        data = Update(quality_scores=[score] if score else [], publication_scope_status=[scope])
+        data.withdrawn_scores = withdrawn
+        Publisher(root, environment="test", plant="AV").publish(
+            source,
+            data,
+            config_id=digest(name),
+            cutoff=CUTOFF.isoformat(),
+            coverage=[],
+            fact_bounds=(),
+        )
+        return Snapshot.open(root, scoped=True)
+
+    def at(settings, publication, identity, **options):
+        return live_view.detail(settings, publication, identity, moment=moment, **options)
+
+    monkeypatch.setattr(api, "detail", at)
+    # The fixture's business timestamps are naive. Set UTC so that CUTOFF is
+    # interpreted identically in the panel, the cold detail and this test.
+    monkeypatch.setattr(settings, "gold_live_timezone", "UTC")
+    first = replace(
+        "open",
+        {**target, "corte": cut},
+        {**valid, "period_end": cut},
+    )
+    reads = live_view.LiveReadCache()
+    assert LiveDelivery(None, settings, reads)._version()["live"]
+    panel = live_view.live_scores(settings, LruCache(1), moment=moment, reads=reads)
+    assert any(row.result_id == result and row.cutoff == cut for row in panel.hours[-1].results)
+    path = f"/api/live/scores/{first.publication_id}/{result}"
+    initial = client.get(path)
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["traceability"][0]["period_end"] == cut.isoformat()
+
+    second_cut = cut + timedelta(minutes=1)
+    second = replace(
+        "later",
+        {**target, "corte": second_cut, "fecha_calculo": second_cut},
+        {**valid, "period_end": second_cut},
+    )
+    updated = client.get(path)
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["traceability"][0]["period_end"] == second_cut.isoformat()
+    assert client.get(f"/api/live/scores/{second.publication_id}/{result}").json() == updated.json()
+    assert updated.json()["quality_score_components"] == initial.json()["quality_score_components"]
+
+    # A genuinely withdrawn score is unavailable even when the caller holds its old pin.
+    replace(
+        "withdrawn",
+        None,
+        {**valid, "estado": "WAITING_DEPENDENCY", "reason_code": "AR_SOURCE_COVERAGE_PENDING"},
+        withdrawn=(result,),
+    )
+    response = client.get(path)
+    assert response.status_code == 404, response.text
+
+
+def test_catalog_projection_and_historical_details_survive_maintenance(gold_api, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from app.gold.live_archive import archived_result
+    from app.gold.live_view import LiveReadCache
+    from app.gold.maintenance import maintain_live
+    from app.gold.publications import Snapshot
+
+    client, root = gold_api
+    snapshot = Snapshot.open(root, scoped=True)
+    names = {row["name"] for row in snapshot.manifest["tables"]}
+    assert len(names) == 6 and "defect_catalog" not in names
+    catalog = snapshot.rows("defect_catalog")
+    assert any(row["codigo"] == "53" and row["descripcion"] == "Oval mouth" for row in catalog)
+    scores = snapshot.rows("quality_scores")
+    by_id = {row["id_resultado"]: row for row in scores if row["tipo_ventana"] == "HOUR"}
+    target = next(
+        by_id[row["id_resultado"]]
+        for row in snapshot.rows("mia_score_details")
+        if row["id_resultado"] in by_id and row["codigo_defecto"] == "1"
+    )
+    monkeypatch.setattr("app.gold.live_archive.live_epoch", lambda: target["inicio"])
+    settings = client.app.state.settings
+    moment = (target["fin"] + timedelta(days=1)).replace(tzinfo=UTC)
+    reads = LiveReadCache()
+
+    def load():
+        return archived_result(
+            settings, snapshot.publication_id, target["id_resultado"], reads=reads, moment=moment
+        )
+
+    prior = load()
+    assert any(
+        row["defect_label"] == "Inspection defect" and row["defect_label_confirmed"]
+        for row in prior["details"]["mia_score_details"]
+    )
+    aql = [row for row in prior["details"]["aql_score_details"] if row["top_defect_code"] == "53"]
+    assert aql
+    assert all(row["defect_label"] == "Oval mouth" and row["defect_label_confirmed"] for row in aql)
+    cutoff = datetime.now(UTC) + timedelta(days=2)
+    for phase in range(4):
+        maintain_live(root, seconds=4, phase=phase, now=cutoff)
+    assert load() == prior
+    assert Snapshot.open(root, scoped=True).rows("quality_scores") == scores
+    for name in ("mia_window_bases", "ar_window_bases", "zc_window_bases"):
+        assert Snapshot.open(root, scoped=True).rows(name) == snapshot.rows(name)
+
+
 def test_hourly_defect_labels_follow_the_pinned_namespace():
     from types import SimpleNamespace
 
@@ -706,6 +843,47 @@ def test_zc_detail_prunes_shared_id_ranges_by_accredited_score_window(gold_api, 
     assert after["candidate_files"] < before["candidate_files"]
     assert before["decoded"] - after["decoded"] >= 2 * count
     assert not observations[-1]
+
+    trials = int(environ.get("FENIX_DETAIL_HTTP_TRIALS", "0"))
+    if trials:
+        from math import ceil
+        from statistics import median
+
+        from app.gold import api
+
+        def http_detail(settings, publication, identity, *, reads=None, cached_only=False):
+            return live_view.detail(
+                settings,
+                publication,
+                identity,
+                reads=trial_cache,
+                moment=moment,
+                cached_only=cached_only,
+            )
+
+        monkeypatch.setattr(api, "detail", http_detail)
+        path = f"/api/live/scores/{operation}/{result.result_id}"
+        samples = {"cold": [], "warm": []}
+        for _ in range(trials):
+            trial_cache = live_view.LiveReadCache()
+            for phase in samples:
+                started = perf_counter()
+                response = client.get(path)
+                samples[phase].append((perf_counter() - started) * 1000)
+                assert response.status_code == 200
+                assert response.json()["zc_score_details"][0]["theoretical_count"] > 0
+        print(
+            "FENIX_HTTP_DETAIL",
+            {
+                phase: {
+                    "n": len(values),
+                    "p50_ms": round(median(values), 2),
+                    "p95_ms": round(sorted(values)[ceil(len(values) * 0.95) - 1], 2),
+                    "max_ms": round(max(values), 2),
+                }
+                for phase, values in samples.items()
+            },
+        )
 
 
 def test_zc_zf_handovers_use_distinct_confirmed_boundaries_and_keep_position():
