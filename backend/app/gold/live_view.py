@@ -365,7 +365,7 @@ def query_live(settings, publication_id=None, *, reads=None):
         publication_id=publication_id,
         max_rows=settings.gold_query_max_rows,
         total_rows=settings.gold_query_total_rows,
-        snapshot=(reads or LiveReadCache()).snapshot(root, publication_id),
+        snapshot=reads.snapshot(root, publication_id) if reads else None,
     )
 
 
@@ -815,12 +815,13 @@ def detail(settings, publication, result, *, reads=None, moment=None, cached_onl
     if not valid_id(result):
         raise _result_unavailable()
     opened = perf_counter()
-    q = query_live(settings, reads=reads)
+    snapshots = reads if reads is not None else LiveReadCache()
+    q = query_live(settings, reads=snapshots)
     if q.snapshot.publication_id != publication:
         # Validate the requested pin's manifest, but use the current entitlement and
         # details. Live result IDs identify a production/hour, not an immutable cut.
         # Old table files can already have been reclaimed by retention.
-        query_live(settings, publication, reads=reads)
+        query_live(settings, publication, reads=snapshots)
     q.timings = []
     pinned_at = perf_counter()
     now = moment or datetime.now(UTC)
