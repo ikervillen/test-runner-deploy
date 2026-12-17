@@ -100,6 +100,10 @@ def _compose():
         "corporate-ip-missing",
         "frontend-unhealthy",
         "frontend-wrong-binding",
+        "recovery",
+        "recovery-preflight-failed",
+        "foreign-writer",
+        "recovery-wrong-epoch",
     ],
 )
 def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
@@ -170,10 +174,31 @@ def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
         }
         for service in present
     }
+    for service, versions in containers.items():
+        for container in versions.values():
+            container.update(Id=f"abcdef123456-{service}", Name=f"/{service}")
+    recovery = None
+    if difference in {
+        "recovery",
+        "recovery-preflight-failed",
+        "foreign-writer",
+        "recovery-wrong-epoch",
+    }:
+        recovery = _worker(old_image, mounts["gold-live"], compose_path)
+        recovery.update(
+            Id="temporary-gold",
+            Name="/foreign-writer"
+            if difference == "foreign-writer"
+            else "/fenix-gold-live-recovery",
+        )
+        recovery["HostConfig"]["RestartPolicy"] = {"Name": "always", "MaximumRetryCount": 0}
+        if difference == "recovery-wrong-epoch":
+            recovery["Config"]["Env"] = ["FENIX_LIVE_T0=2000-01-01T00:00:00"]
     (tmp_path / "fixture.json").write_text(
         json.dumps(
             {
                 "containers": containers,
+                "recovery": recovery,
                 "scenario": difference,
                 "old_image": old_image,
                 "new_image": new_image,
@@ -242,6 +267,15 @@ function docker {
     $command = $args[2]
     switch ($command) {
         'ps' {
+            if (@($args | Where-Object { $_ -like 'volume=*' }).Count) {
+                if ($global:recoveryRunning) { Write-Output 'temporary-gold' }
+                foreach ($service in @('backend', 'gold-live')) {
+                    if ($global:started.ContainsKey($service)) {
+                        Write-Output "abcdef123456-$service"
+                    }
+                }
+                return
+            }
             $label = @($args | Where-Object { $_ -like 'label=com.docker.compose.service=*' })[0]
             $service = $label -replace '^label=com.docker.compose.service=', ''
             if ($service -in @('ingesta-history', 'gold-history')) { return }
@@ -256,7 +290,11 @@ function docker {
             return $service
         }
         'inspect' {
-            $service = $args[3]
+            $service = $args[3] -replace '^abcdef123456-', ''
+            if ($service -ceq 'temporary-gold') {
+                ConvertTo-Json -InputObject @($data.recovery) -Depth 8 -Compress
+                return
+            }
             $item = if ($global:started.ContainsKey($service)) {
                 $data.containers.$service.new
             } else { $data.containers.$service.old }
@@ -280,6 +318,25 @@ function docker {
             }
             ConvertTo-Json -InputObject @($data.loaded) -Depth 6 -Compress
         }
+        'update' {
+            if ($args[-1] -cne 'temporary-gold') { throw "Unexpected update: $args" }
+            Write-Host "action update $($args[3])"
+            return
+        }
+        'stop' {
+            if ($args[-1] -cne 'temporary-gold') { throw "Unexpected stop: $args" }
+            $global:recoveryRunning = $false
+            Write-Host 'action stop recovery'
+            return
+        }
+        'start' {
+            if ($args[-1] -cne 'temporary-gold' -or $global:started.ContainsKey('gold-live')) {
+                throw 'Unexpected recovery start'
+            }
+            $global:recoveryRunning = $true
+            Write-Host 'action start recovery'
+            return
+        }
         'volume' { throw "Refusing to create a volume: $args" }
         'compose' {
             if ($args -contains 'config') { Write-Host 'action config'; return }
@@ -287,6 +344,9 @@ function docker {
             $live = @('gold-live', 'backend', 'ingesta-live', 'frontend')
             $services = @($args | Where-Object { $_ -in $live })
             if ($args -contains 'up') {
+                if ($services -contains 'gold-live' -and $global:recoveryRunning) {
+                    throw 'Two Gold writers would start'
+                }
                 if ($services -contains 'ingesta-live' -and $args -notcontains '--wait') {
                     if ($data.scenario -ne 'ingestion-unhealthy') {
                         throw 'Ingesta must become healthy before Gold starts'
@@ -309,12 +369,20 @@ function docker {
                 return
             }
             if ($args -contains 'stop') { Write-Host "action stop $($services -join ',')"; return }
-            if ($args -contains 'run') { Write-Host 'action preflight'; return }
+            if ($args -contains 'run') {
+                if ($global:recoveryRunning) {
+                    throw 'Preflight ran with an active recovery writer'
+                }
+                Write-Host 'action preflight'
+                if ($data.scenario -eq 'recovery-preflight-failed') { $global:LASTEXITCODE = 1 }
+                return
+            }
             throw "Unexpected compose call: $args"
         }
         default { throw "Unexpected Docker call: $args" }
     }
 }
+$global:recoveryRunning = $null -ne $data.recovery
 try {
     $corporateLan = $data.scenario -like 'corporate-*'
     & $Script -Bundle $FixtureRoot -Revision $Revision -GoldRevision $GoldRevision `
@@ -347,6 +415,25 @@ try {
         timeout=60,
     )
     output = result.stdout + result.stderr
+    if difference in {"foreign-writer", "recovery-wrong-epoch"}:
+        assert result.returncode != 0, output
+        assert "Escritor Gold no acreditado" in output
+        assert "action up" not in output and "action stop recovery" not in output
+        return
+    if difference == "recovery-preflight-failed":
+        assert result.returncode != 0, output
+        assert "action up gold-live" not in output
+        assert output.index("action stop recovery") < output.index("action preflight")
+        assert output.index("action preflight") < output.index("action update --restart=always")
+        assert output.index("action update --restart=always") < output.index(
+            "action start recovery"
+        )
+        return
+    if difference == "recovery":
+        assert output.index("action update --restart=no") < output.index("action stop recovery")
+        assert output.index("action stop recovery") < output.index("action preflight")
+        assert output.index("action preflight") < output.index("action up gold-live")
+        assert "action start recovery" not in output
     if difference == "ingestion-unhealthy":
         assert result.returncode != 0, output
         assert "fixture ingesta unhealthy" in output

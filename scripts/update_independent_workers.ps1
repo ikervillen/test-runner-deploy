@@ -150,6 +150,27 @@ function Get-Worker([string]$Service, [switch]$AllowStopped, [switch]$AllowMissi
     return @($items)[0]
 }
 
+
+function Get-GoldVolumeWriters([string]$Volume) {
+    $ids = @(Invoke-Docker ps --filter "volume=$Volume" --format '{{.ID}}')
+    foreach ($id in $ids) {
+        $items = ((Invoke-Docker inspect $id) -join "`n") | ConvertFrom-Json
+        $container = @($items)[0]
+        if (@($container.Mounts | Where-Object {
+            $_.Type -ceq 'volume' -and $_.Name -ceq $Volume -and $_.RW -eq $true
+        }).Count) {
+            $container
+        }
+    }
+}
+
+function Assert-GoldVolumeIdle([string]$Volume) {
+    $writers = @(Get-GoldVolumeWriters $Volume)
+    if ($writers.Count) {
+        throw "El volumen Gold $Volume sigue montado en escritura por $($writers.Name -join ', ')."
+    }
+}
+
 function Get-BackendMounts($Backend) {
     foreach ($mount in $Backend.Mounts | Sort-Object Destination) {
         # A named volume's Docker identity is Name. Source is a daemon/driver path.
@@ -650,6 +671,36 @@ if ($LiveFlowOnly) {
         throw
     }
 } elseif ($ApplicationLive) {
+    $goldMount = @($compose.services.'gold-live'.volumes | Where-Object {
+        $_.type -ceq 'volume' -and $_.source -ceq 'live-gold' -and -not $_.read_only
+    })
+    $goldVolume = $compose.volumes.'live-gold'.name
+    if ($goldMount.Count -ne 1 -or -not $goldVolume) { throw 'El montaje Gold no está acreditado.' }
+    $recoveryWriter = $null
+    foreach ($writer in @(Get-GoldVolumeWriters $goldVolume)) {
+        if ($writer.Id -ceq $workers['gold-live'].Id) { continue }
+        if ($writer.Name -cne '/fenix-gold-live-recovery' -or
+            $writer.Config.Env -cnotcontains $t0[0] -or
+            -not @($writer.Mounts | Where-Object {
+                $_.Type -ceq 'volume' -and $_.Name -ceq $goldVolume -and
+                $_.Destination -ceq $goldMount[0].target -and $_.RW -eq $true
+            }).Count) {
+            throw "Escritor Gold no acreditado para el relevo: $($writer.Name)."
+        }
+        $recoveryWriter = $writer
+    }
+    $restartPolicy = 'no'
+    if ($recoveryWriter) {
+        $policy = $recoveryWriter.HostConfig.RestartPolicy
+        if ($policy.Name) { $restartPolicy = $policy.Name }
+        if ($restartPolicy -cnotin @('no', 'always', 'unless-stopped', 'on-failure')) {
+            throw 'No se reconoce la política de reinicio del contenedor temporal.'
+        }
+        if ($restartPolicy -ceq 'on-failure' -and [int]$policy.MaximumRetryCount -gt 0) {
+            $restartPolicy += ":$([int]$policy.MaximumRetryCount)"
+        }
+    }
+    $recoveryStopAttempted = $false
     $writerCutover = $false
     $writerStopped = $false
     $ingestionUpdated = $false
@@ -658,8 +709,12 @@ if ($LiveFlowOnly) {
             --wait --wait-timeout 90 backend
         $writerStopped = $true
         Invoke-Docker compose -p $project -f $activeFile stop --timeout ([int]$site.drain_seconds) gold-live
-        $goldMount = @($compose.services.'gold-live'.volumes | Where-Object source -ceq 'live-gold')
-        if ($goldMount.Count -ne 1) { throw 'El montaje Gold no está acreditado.' }
+        if ($recoveryWriter) {
+            Invoke-Docker update --restart=no $recoveryWriter.Id | Out-Null
+            $recoveryStopAttempted = $true
+            Invoke-Docker stop --time ([int]$site.drain_seconds) $recoveryWriter.Id
+        }
+        Assert-GoldVolumeIdle $goldVolume
         $pendingGold = (Invoke-Docker compose -p $project -f $candidate run --rm --no-deps --pull never `
             --entrypoint python gold-live -B -m deployment.gold_cutover $goldMount[0].target) -join ''
         if ($pendingGold -and $pendingGold -cnotmatch '^[a-f0-9]{64}$') {
@@ -672,6 +727,7 @@ if ($LiveFlowOnly) {
                 --wait --wait-timeout 360 --timeout ([int]$site.drain_seconds) ingesta-live
         }
         Assert-WindowsDiskReserve
+        Assert-GoldVolumeIdle $goldVolume
         $rollback.writer_activation_attempted = $true
         [IO.File]::WriteAllText($rollbackFile, ($rollback | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
         $writerCutover = $true
@@ -720,10 +776,19 @@ if ($LiveFlowOnly) {
         }
         $restore = @('backend')
         if ($ingestionUpdated) { $restore += 'ingesta-live' }
-        if ($writerStopped) { $restore += 'gold-live' }
+        if ($writerStopped -and -not $recoveryWriter) { $restore += 'gold-live' }
         foreach ($service in $restore) {
+            if ($service -ceq 'gold-live') { Assert-GoldVolumeIdle $goldVolume }
             Invoke-Docker compose -p $project -f $previousServices[$service].compose up -d `
                 --no-deps --no-build --pull never --timeout ([int]$site.drain_seconds) $service
+        }
+        if ($recoveryStopAttempted) {
+            $writers = @(Get-GoldVolumeWriters $goldVolume)
+            if (@($writers | Where-Object Id -cne $recoveryWriter.Id).Count) {
+                throw 'Otro escritor mantiene el volumen Gold. El contenedor temporal sigue detenido.'
+            }
+            Invoke-Docker update "--restart=$restartPolicy" $recoveryWriter.Id | Out-Null
+            if (-not $writers.Count) { Invoke-Docker start $recoveryWriter.Id }
         }
         throw
     }
