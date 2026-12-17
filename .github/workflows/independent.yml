@@ -20,7 +20,7 @@ permissions:
 
 env:
   FRONTEND_CONTEXT_COMMIT: 6dba0c1eec962606226578a5d2554fce51910cf5
-  GOLD_CONTEXT_COMMIT: 9cacdcf757b5e3042d11e7f28bb31d847c912b68
+  GOLD_CONTEXT_COMMIT: 540e71cd5c8c58b443777b1e4d7c5a17ac77097a
   GOLD_SOURCE_COMMIT: ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
 
 jobs:
@@ -270,17 +270,13 @@ jobs:
             $mode = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:FULL_LIVE -ne 'true') {
               @{ ApplicationOnly = $true; CorporateLan = $true }
             } else {
-              @{ ApplicationLive = $true; IncludeIngestion = $true; CorporateLan = $true }
+              @{
+                ApplicationLive = $true; IncludeIngestion = $true; CorporateLan = $true
+                VerifyLiveAr = ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:FULL_LIVE -eq 'true')
+              }
             }
             ./scripts/update_independent_workers.ps1 @mode -Bundle $bundle `
               -Image $env:IMAGE -Revision $env:GITHUB_SHA -GoldRevision $env:GOLD_CONTEXT_COMMIT
           } finally {
             Remove-Item -LiteralPath (Join-Path $bundle 'image.tar.gz'), (Join-Path $bundle 'image.json') -ErrorAction SilentlyContinue
           }
-      - name: Verify recovered AR on the running Live generation
-        if: github.event_name == 'workflow_dispatch' && inputs.rollout_live
-        shell: powershell
-        env:
-          FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
-          FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
-        run: ./scripts/verify_live_ar.ps1
