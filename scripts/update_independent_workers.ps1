@@ -15,6 +15,7 @@ param(
     [switch]$IncludeGoldHistory,
     [switch]$IncludeBackend,
     [switch]$GuardWindowsDisk,
+    [switch]$VerifyLiveAr,
     [switch]$Immediate
 )
 $ErrorActionPreference = 'Stop'
@@ -705,15 +706,15 @@ if ($LiveFlowOnly) {
     $writerStopped = $false
     $ingestionUpdated = $false
     try {
-        Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
-            --wait --wait-timeout 90 backend
-        $writerStopped = $true
-        Invoke-Docker compose -p $project -f $activeFile stop --timeout ([int]$site.drain_seconds) gold-live
         if ($recoveryWriter) {
             Invoke-Docker update --restart=no $recoveryWriter.Id | Out-Null
             $recoveryStopAttempted = $true
             Invoke-Docker stop --time ([int]$site.drain_seconds) $recoveryWriter.Id
         }
+        Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
+            --wait --wait-timeout 90 backend
+        $writerStopped = $true
+        Invoke-Docker compose -p $project -f $activeFile stop --timeout ([int]$site.drain_seconds) gold-live
         Assert-GoldVolumeIdle $goldVolume
         $pendingGold = (Invoke-Docker compose -p $project -f $candidate run --rm --no-deps --pull never `
             --entrypoint python gold-live -B -m deployment.gold_cutover $goldMount[0].target) -join ''
@@ -769,7 +770,22 @@ if ($LiveFlowOnly) {
             }
             Write-Output "Gold confirmo la publicacion recuperada $pendingGold."
         }
+        Update-LiveFrontend
+        if ($VerifyLiveAr) { & (Join-Path $PSScriptRoot 'verify_live_ar.ps1') }
     } catch {
+        if ($writerCutover -and $recoveryStopAttempted) {
+            Invoke-Docker compose -p $project -f $candidate stop --timeout ([int]$site.drain_seconds) gold-live
+            Assert-GoldVolumeIdle $goldVolume
+        }
+        if ($recoveryStopAttempted) {
+            $writers = @(Get-GoldVolumeWriters $goldVolume)
+            if (@($writers | Where-Object Id -cne $recoveryWriter.Id).Count) {
+                throw 'Otro escritor mantiene el volumen Gold. El contenedor temporal sigue detenido.'
+            }
+            Invoke-Docker update "--restart=$restartPolicy" $recoveryWriter.Id | Out-Null
+            if (-not $writers.Count) { Invoke-Docker start $recoveryWriter.Id }
+        }
+
         if ($writerCutover) {
             Write-Warning "Se conserva el lector compatible con el escritor nuevo. Compose: $candidate"
             throw
@@ -782,20 +798,7 @@ if ($LiveFlowOnly) {
             Invoke-Docker compose -p $project -f $previousServices[$service].compose up -d `
                 --no-deps --no-build --pull never --timeout ([int]$site.drain_seconds) $service
         }
-        if ($recoveryStopAttempted) {
-            $writers = @(Get-GoldVolumeWriters $goldVolume)
-            if (@($writers | Where-Object Id -cne $recoveryWriter.Id).Count) {
-                throw 'Otro escritor mantiene el volumen Gold. El contenedor temporal sigue detenido.'
-            }
-            Invoke-Docker update "--restart=$restartPolicy" $recoveryWriter.Id | Out-Null
-            if (-not $writers.Count) { Invoke-Docker start $recoveryWriter.Id }
-        }
         throw
-    }
-    try {
-        Update-LiveFrontend
-    } catch {
-        throw "Live conserva sus workers actualizados. Falló el frontend: $($_.Exception.Message)"
     }
 } elseif ($AuditArCatalog) {
     $oldGold = $workers['gold-live']

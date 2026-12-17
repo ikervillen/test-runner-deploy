@@ -102,6 +102,7 @@ def _compose():
         "frontend-wrong-binding",
         "recovery",
         "recovery-preflight-failed",
+        "recovery-frontend-failed",
         "foreign-writer",
         "recovery-wrong-epoch",
     ],
@@ -181,6 +182,7 @@ def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
     if difference in {
         "recovery",
         "recovery-preflight-failed",
+        "recovery-frontend-failed",
         "foreign-writer",
         "recovery-wrong-epoch",
     }:
@@ -358,7 +360,8 @@ function docker {
                     $global:LASTEXITCODE = 1
                     return
                 }
-                if ($services -contains 'frontend' -and $data.scenario -eq 'frontend-unhealthy') {
+                $frontendFailures = @('frontend-unhealthy', 'recovery-frontend-failed')
+                if ($services -contains 'frontend' -and $data.scenario -in $frontendFailures) {
                     $global:LASTEXITCODE = 1
                     return
                 }
@@ -368,7 +371,11 @@ function docker {
                 }
                 return
             }
-            if ($args -contains 'stop') { Write-Host "action stop $($services -join ',')"; return }
+            if ($args -contains 'stop') {
+                foreach ($service in $services) { $global:started.Remove($service) }
+                Write-Host "action stop $($services -join ',')"
+                return
+            }
             if ($args -contains 'run') {
                 if ($global:recoveryRunning) {
                     throw 'Preflight ran with an active recovery writer'
@@ -419,6 +426,11 @@ try {
         assert result.returncode != 0, output
         assert "Escritor Gold no acreditado" in output
         assert "action up" not in output and "action stop recovery" not in output
+        return
+    if difference == "recovery-frontend-failed":
+        assert result.returncode != 0, output
+        assert output.index("action up gold-live") < output.rindex("action stop gold-live")
+        assert output.rindex("action stop gold-live") < output.index("action start recovery")
         return
     if difference == "recovery-preflight-failed":
         assert result.returncode != 0, output
