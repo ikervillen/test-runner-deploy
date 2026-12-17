@@ -40,11 +40,19 @@ def evidence_files(ref):
     return ref.get("parts", [ref])
 
 
+class EvidenceBytesMismatch(IntegrityError):
+    """The fragment is present but its bytes do not match the confirmed digest."""
+
+    def __init__(self, uri):
+        super().__init__("Gold evidence bytes differ")
+        self.uri = uri
+
+
 def checked_file(root, ref):
     path = within(root, ref["uri"])
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != ref["hash"]:
-            raise IntegrityError("Gold evidence bytes differ")
+            raise EvidenceBytesMismatch(ref["uri"])
     return path
 
 

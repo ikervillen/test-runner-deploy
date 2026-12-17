@@ -121,6 +121,103 @@ def test_ar_revisions_from_content_addressed_inputs(tmp_path):
     assert changed(dict(evidence_reference=blocked.publication_id), windows[1])
 
 
+def test_corrupt_historical_ar_baseline_isolated_without_accepting_bad_current_bytes(tmp_path):
+    import pytest
+
+    from app.gold.evidence import EvidenceBytesMismatch, checked_file
+    from app.gold.silver_coverage import COVERAGE_RULE
+
+    event = _event()
+    assignment = _decision(event, "p")
+    baseline = {
+        "ar_pin": "prior",
+        "ar_categories": {"17": None},
+        "score_config_id": "original",
+        "coverage_rule": COVERAGE_RULE,
+    }
+    bad = save(
+        tmp_path / "inputs",
+        baseline,
+        {
+            "LISTA_AR": pa.Table.from_pylist([event]),
+            "observation_assignments": pa.Table.from_pylist([assignment]),
+        },
+        window_seconds=600,
+    )
+    good = save(
+        tmp_path / "inputs",
+        {**baseline, "ar_pin": "other"},
+        {
+            "LISTA_AR": pa.Table.from_pylist([event]).slice(0, 0),
+            "observation_assignments": pa.Table.from_pylist([assignment]).slice(0, 0),
+        },
+        window_seconds=600,
+    )
+    ref = next(row for row in bad.document["tables"] if row["name"] == "LISTA_AR")
+    part = next(bad.parts(ref))
+    path = bad.root / part["uri"]
+    original = path.read_bytes()
+    path.write_bytes(b"corrupt")
+    window = Window("p", "HOUR", START, START + HOUR, START + HOUR)
+    other = Window("p", "HOUR", START + HOUR, START + 2 * HOUR, START + 2 * HOUR)
+    doc = {
+        **baseline,
+        "ar_pin": "live",
+        "ar_categories": {"17": "Menor"},
+        "legacy_ar_categories": {},
+    }
+    warnings = {}
+    cutoff = START + 12 * HOUR
+    bounds = START, START + 4 * HOUR
+    broken_scope = {"evidence_reference": bad.publication_id, "estado": "READY"}
+    good_scope = {"evidence_reference": good.publication_id, "estado": "READY"}
+
+    review = ar_revisions(
+        tmp_path,
+        None,
+        doc,
+        lambda _: ([event], [assignment]),
+        cutoff,
+        1000,
+        bounds=bounds,
+        warnings=warnings,
+    )
+    assert not review(broken_scope, window)
+    assert not review(broken_scope, other)
+    assert warnings == {"AR_HISTORICAL_EVIDENCE_BYTES_DIFFER": 1}
+    assert not doc["ar_scope_changes"]
+    assert review(good_scope, other)
+    assert list(doc["ar_scope_changes"]) == [other.identity]
+
+    def corrupt_current(_):
+        checked_file(bad.root, part)
+
+    check = ar_revisions(
+        tmp_path,
+        None,
+        doc,
+        corrupt_current,
+        cutoff,
+        1000,
+        bounds=bounds,
+        warnings=warnings,
+    )
+    with pytest.raises(EvidenceBytesMismatch, match="Gold evidence bytes differ"):
+        check(good_scope, window)
+
+    path.write_bytes(original)
+    restored = ar_revisions(
+        tmp_path,
+        None,
+        doc,
+        lambda _: ([event], [assignment]),
+        cutoff,
+        1000,
+        bounds=bounds,
+    )
+    assert restored(broken_scope, window)
+
+
 def test_official_mdl_catalog_overrides_legacy_conflicts_and_retains_other_configuration(tmp_path):
     expected = {
         "17": "Menor",

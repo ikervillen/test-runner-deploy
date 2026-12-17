@@ -1255,6 +1255,7 @@ def export(
                                 horizon,
                                 policy.read_max_rows,
                                 bounds=(lower, upper),
+                                warnings=revision_warnings,
                             )
                             if changed is not None
                             else None

@@ -6,10 +6,11 @@ from functools import cache
 from types import SimpleNamespace
 
 import pyarrow.dataset as ds
+from structlog import get_logger
 
 from .attribution import ACCEPTED, source_id
 from .common import IntegrityError, digest
-from .evidence import Evidence
+from .evidence import Evidence, EvidenceBytesMismatch
 from .lanes import _clip, canonical_hour, hour_holding
 from .metrics import Window
 from .silver_coverage import COVERAGE_RULE
@@ -516,7 +517,7 @@ def _ar_window(rows, categories, window, rule=None):
     return sorted(relevant)
 
 
-def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=None):
+def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=None, warnings=None):
     """Compare a score with its own immutable inputs, including moves and deletions."""
     low = hour_holding(cutoff)[0] - timedelta(hours=7)
     plan_bounds = bounds or (low, cutoff)
@@ -537,6 +538,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
     if remembered is not None:
         document["ar_window_cache"] = remembered
     revisions = document.setdefault("ar_scope_changes", {})
+    damaged = set()
 
     @cache
     def inputs(identity):
@@ -549,13 +551,15 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
     def old_assignments(identity):
         nonlocal work
         evidence = inputs(identity)
-        rows = evidence.rows("LISTA_AR", window=plan_bounds, max_rows=budget - work)
-        decisions = evidence.rows(
-            "observation_assignments",
-            expression=ds.field("source_family").cast("string") == "LISTA_AR",
-            max_rows=budget - work,
-        )
-        work += sum(counts["rows_decoded"] for counts in evidence.read_stats.values())
+        try:
+            rows = evidence.rows("LISTA_AR", window=plan_bounds, max_rows=budget - work)
+            decisions = evidence.rows(
+                "observation_assignments",
+                expression=ds.field("source_family").cast("string") == "LISTA_AR",
+                max_rows=budget - work,
+            )
+        finally:
+            work += sum(counts["rows_decoded"] for counts in evidence.read_stats.values())
         if work >= budget:
             raise IntegrityError("Hourly AR revision exceeds its explicit row budget")
         reviewed = {r["source_id"] for r in decisions if r["status"] == "SOURCE_REVIEW"}
@@ -569,7 +573,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
 
     def changed(scope, window):
         identity = scope.get("evidence_reference")
-        if not identity:
+        if not identity or identity in damaged:
             return False
         key = digest(
             [
@@ -610,7 +614,25 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
                 and not legacy_coverage
             ):
                 return False
-            assigned, reviewed = old_assignments(identity)
+            try:
+                assigned, reviewed = old_assignments(identity)
+            except EvidenceBytesMismatch as error:
+                if bounds is None:
+                    raise
+                # A damaged historical baseline cannot certify a revision or a withdrawal.
+                # Other inputs and current evidence still use strict digest verification.
+                damaged.add(identity)
+                if warnings is not None:
+                    reason = "AR_HISTORICAL_EVIDENCE_BYTES_DIFFER"
+                    warnings[reason] = warnings.get(reason, 0) + 1
+                get_logger().warning(
+                    "gold_historical_ar_evidence_corrupt",
+                    evidence_id=identity,
+                    fragment=error.uri,
+                    start=plan_bounds[0].isoformat(),
+                    end=plan_bounds[1].isoformat(),
+                )
+                return False
             prior_events = _ar_window(assigned[window.production_id], pinned, window, old_rule)
             before = digest(prior_events)
             # Prior workers could publish a zero although the pinned AR intake was blocked.
