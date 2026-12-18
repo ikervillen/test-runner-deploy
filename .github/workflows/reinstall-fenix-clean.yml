@@ -324,18 +324,18 @@ jobs:
           $guardDir = Join-Path $env:LOCALAPPDATA 'FenixIngesta'
           New-Item -ItemType Directory -Path $guardDir -Force | Out-Null
           $guard = Join-Path $guardDir 'c-reserve.ps1'
-          $guardBody = @"
-`$ErrorActionPreference = 'Stop'
-`$site = Get-Content -LiteralPath '$($env:FENIX_SITE)' -Raw | ConvertFrom-Json
-`$free = (Get-PSDrive -Name C -PSProvider FileSystem).Free
-if (`$free -ge 10GB) { exit 0 }
-`$ids = @()
-foreach (`$service in @('ingesta-live','ingesta-history','gold-live','gold-history')) {
-  `$ids += @(docker --context `$site.docker_context ps -q --filter 'label=com.docker.compose.project=fenix-aiala-independent' --filter "label=com.docker.compose.service=`$service")
-}
-if (`$ids.Count) { docker --context `$site.docker_context stop --time 60 @ids | Out-Null }
-"@
-          [IO.File]::WriteAllText($guard, $guardBody, [Text.UTF8Encoding]::new($false))
+          $guardLines = @(
+            '$ErrorActionPreference = ''Stop'''
+            ('$site = Get-Content -LiteralPath ''' + $env:FENIX_SITE.Replace('''', '''''') + ''' -Raw | ConvertFrom-Json')
+            '$free = (Get-PSDrive -Name C -PSProvider FileSystem).Free'
+            'if ($free -ge 10GB) { exit 0 }'
+            '$ids = @()'
+            'foreach ($service in @(''ingesta-live'',''ingesta-history'',''gold-live'',''gold-history'')) {'
+            '  $ids += @(docker --context $site.docker_context ps -q --filter ''label=com.docker.compose.project=fenix-aiala-independent'' --filter (''label=com.docker.compose.service='' + $service))'
+            '}'
+            'if ($ids.Count) { docker --context $site.docker_context stop --time 60 @ids | Out-Null }'
+          )
+          [IO.File]::WriteAllLines($guard, $guardLines, [Text.UTF8Encoding]::new($false))
           schtasks.exe /Create /TN 'Fenix-C-Reserve' /SC MINUTE /MO 2 /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$guard`"" /F | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'No se ha podido dejar activa la parada ordenada por espacio en C:.' }
           Write-Output 'Mantenimiento Gold y archivo History quedan en el ciclo normal de los workers. Parada ordenada si C: baja de 10 GiB.'
