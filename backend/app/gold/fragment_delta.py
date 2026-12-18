@@ -18,6 +18,7 @@ from .evidence import (
     _write_table,
     checked_file,
     evidence_files,
+    restore_fragment,
 )
 from .silver_incremental import FullReadRequired, read_changes
 
@@ -160,6 +161,62 @@ def migrate_lineage(previous, seconds, *, batch_size):
         previous.publication_id,
         {**previous.document, "tables": list(refs.values()), "fragment_lineage": seconds},
     )
+
+
+def silver_repair(previous, view, policy):
+    """Bound exceptional reads to a single origin/time partition per damaged object."""
+    import pyarrow.dataset as ds
+    from ingesta_delta_lake.common import IntegrityError as SilverError
+    from ingesta_delta_lake.contracts import CONTRACTS
+    from structlog import get_logger
+
+    attempted = set()
+    remaining = policy.read_max_rows
+
+    def repair(family, part):
+        nonlocal remaining
+        key = part.get("partition")
+        if (
+            family not in OPERATIONS
+            or not key
+            or len(key) != 2
+            or part["uri"] in attempted
+            or len(attempted) >= 8
+            or part["rows"] > remaining
+        ):
+            return False
+        attempted.add(part["uri"])
+        origin, slot = key
+        width = timedelta(seconds=policy.window_seconds)
+        start = EPOCH + slot * width
+        field = ds.field("FECHA_ON" if family == "LISTA_AR" else "FECHA")
+        expression = (
+            (ds.field("origen_fenix").cast(pa.string()) == origin)
+            & (field >= start)
+            & (field < start + width)
+        )
+        remaining -= part["rows"]
+        stats = previous.read_stats[family]
+        stats["repair_rows"] += part["rows"]
+        try:
+            result = view.rows(
+                family,
+                max_rows=part["rows"],
+                batch_size=policy.read_batch_rows,
+                expression=expression,
+            )
+        except (SilverError, FileNotFoundError):
+            return False
+        if result.conflicts or len(result.rows) != part["rows"]:
+            return False
+        table = pa.Table.from_pylist(result.rows, schema=CONTRACTS[family].schema)
+        if not restore_fragment(previous.root, part, table):
+            return False
+        stats["repaired_fragments"] += 1
+        get_logger().info("gold_silver_fragment_restored", family=family, fragment=part["uri"])
+        return True
+
+    return repair
 
 
 def update(snapshot, previous, family, after, schema, *, budget, seconds):

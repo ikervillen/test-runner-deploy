@@ -43,25 +43,66 @@ def evidence_files(ref):
 class EvidenceBytesMismatch(IntegrityError):
     """The fragment is present but its bytes do not match the confirmed digest."""
 
-    def __init__(self, uri):
+    def __init__(self, uri, ref=None):
         super().__init__("Gold evidence bytes differ")
         self.uri = uri
+        self.ref = ref
 
 
 def checked_file(root, ref):
     path = within(root, ref["uri"])
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != ref["hash"]:
-            raise EvidenceBytesMismatch(ref["uri"])
+            raise EvidenceBytesMismatch(ref["uri"], ref)
     return path
+
+
+def _parquet_bytes(table):
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    return sink.getvalue().to_pybytes()
+
+
+def restore_fragment(root, part, table):
+    """Repair only a content-addressed object reproducible byte-for-byte."""
+    from ingesta_delta_lake.association_cas import sync
+
+    if table.num_rows != part["rows"] or part["uri"] != f"data/{part['hash']}.parquet":
+        return False
+    data = _parquet_bytes(table)
+    if hashlib.sha256(data).hexdigest() != part["hash"]:
+        return False
+    # Inputs and published evidence can be hardlinks. Never edit an inode in place.
+    # Replace the published alias first so an interruption leaves the input retryable.
+    for store in (root.parent / "published" / "evidence", root):
+        path = within(store, part["uri"])
+        if not path.exists():
+            continue
+        if path != store.resolve() / part["uri"]:
+            raise IntegrityError("Unexpected fragment path")
+        try:
+            checked_file(store, part)
+            continue
+        except EvidenceBytesMismatch:
+            pass
+        temporary = path.with_name(f".{uuid4().hex}.tmp")
+        try:
+            with temporary.open("xb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            sync(path.parent)
+            checked_file(store, part)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return True
 
 
 def _write_table(root, table):
     from ingesta_delta_lake.association_cas import publish
 
-    sink = pa.BufferOutputStream()
-    pq.write_table(table, sink)
-    data = sink.getvalue().to_pybytes()
+    data = _parquet_bytes(table)
     identity = hashlib.sha256(data).hexdigest()
     ref = {"uri": f"data/{identity}.parquet", "hash": identity, "rows": table.num_rows}
     path = within(root, ref["uri"])
@@ -505,6 +546,7 @@ class Evidence:
         self.index = FragmentIndex(root)
         self._tables = {}
         self._fragments = {}
+        self.repair_fragment = None
         self.read_stats = defaultdict(Counter)
 
     @classmethod
@@ -575,7 +617,12 @@ class Evidence:
         if previous and previous[0] == item:
             self.read_stats[name]["fragments_reused"] += 1
             return previous[1]
-        path = checked_file(self.root, item)
+        try:
+            path = checked_file(self.root, item)
+        except EvidenceBytesMismatch:
+            if not self.repair_fragment or not self.repair_fragment(name, item):
+                raise
+            path = checked_file(self.root, item)
         table = pq.ParquetFile(path).read(use_threads=False)
         if table.num_rows != item["rows"]:
             raise IntegrityError("Gold evidence fragment count differs")

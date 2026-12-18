@@ -189,6 +189,23 @@ def test_corrupt_historical_ar_baseline_isolated_without_accepting_bad_current_b
     assert review(good_scope, other)
     assert list(doc["ar_scope_changes"]) == [other.identity]
 
+    recent = ar_revisions(
+        tmp_path,
+        None,
+        dict(doc, ar_scope_changes={}),
+        lambda _: ([event], [assignment]),
+        START + 2 * HOUR,
+        1000,
+    )
+    assert not recent(broken_scope, window)
+    assert recent(good_scope, other)
+    deferred = dict(doc, ar_scope_changes={})
+    unavailable = ar_revisions(
+        tmp_path, None, deferred, lambda _: None, cutoff, 1000, bounds=bounds
+    )
+    assert not unavailable(good_scope, other)
+    assert not deferred["ar_scope_changes"]
+
     def corrupt_current(_):
         checked_file(bad.root, part)
 

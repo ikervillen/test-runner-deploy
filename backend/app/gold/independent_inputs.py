@@ -8,12 +8,22 @@ from functools import cache
 from json import loads
 
 import pyarrow as pa
+from structlog import get_logger
 
 from . import fragment_delta, scoped_reconciliation
 from .ar_units import AR_UNIT_RULE
 from .catalogs import MIA_DEFECT_FAMILY
 from .common import IntegrityError, digest
-from .evidence import OPERATIONS, attribution, operational_expression, registry, save
+from .evidence import (
+    OPERATIONS,
+    Evidence,
+    EvidenceBytesMismatch,
+    _overlaps_fragment,
+    attribution,
+    operational_expression,
+    registry,
+    save,
+)
 from .fragment_index import FragmentIndex
 from .lanes import hour_holding
 from .metrics import Window
@@ -255,6 +265,80 @@ def _record_empty_older_page(storage, identity, progress):
     atomic_json(path, payload)
 
 
+def _incremental_table(previous, family, ref, policy, scopes):
+    from ingesta_delta_lake.contracts import CONTRACTS
+
+    view = Evidence(previous.root, previous.publication_id, {"tables": [ref]})
+    view._fragments, view.read_stats = previous._fragments, previous.read_stats
+    view.index = previous.index
+    view.repair_fragment = previous.repair_fragment
+    return pa.Table.from_batches(
+        view.batches(family, max_rows=policy.read_max_rows, window=scopes) if scopes else [],
+        schema=CONTRACTS[family].schema,
+    )
+
+
+def _materialize(previous, incremental, policy, window, doc, stats, tables, available):
+    """Defer whole affected retries, never compute an hour with a missing fragment."""
+    retries = doc.get("retry_closures", [])
+
+    def periods():
+        return (
+            [
+                window,
+                *sorted(
+                    {(datetime.fromisoformat(r[1]), datetime.fromisoformat(r[3])) for r in retries}
+                ),
+            ]
+            if retries
+            else window
+        )
+
+    scopes = periods()
+    for family, (ref, _, _) in incremental.items():
+        while True:
+            try:
+                table = _incremental_table(previous, family, ref, policy, scopes)
+                break
+            except EvidenceBytesMismatch as error:
+                part = error.ref
+                if (
+                    not retries
+                    or not part
+                    or not part.get("partition")
+                    or _overlaps_fragment(family, part, window)
+                ):
+                    raise
+                keep = [
+                    r
+                    for r in retries
+                    if not _overlaps_fragment(
+                        family, part, (datetime.fromisoformat(r[1]), datetime.fromisoformat(r[3]))
+                    )
+                ]
+                if len(keep) == len(retries):
+                    raise
+                count = len(retries) - len(keep)
+                stats["deferred_corrupt"] = stats.get("deferred_corrupt", 0) + count
+                get_logger().warning(
+                    "gold_history_fragment_deferred",
+                    family=family,
+                    fragment=error.uri,
+                    closures=count,
+                )
+                retries = doc["retry_closures"] = keep
+                scopes = periods()
+        available -= table.num_rows
+        if available < 0:
+            raise IntegrityError("Gold attribution exceeds its materialization budget")
+        tables[family] = table
+    if stats.get("deferred_corrupt"):
+        # Earlier families may already contain the now-deferred periods.
+        for family in incremental:
+            tables[family] = tables[family].filter(operational_expression(family, scopes))
+    return scopes
+
+
 def export(
     pipelines, lane, config, *, ar_categories=None, score_config_id=None, last_cycle_seconds=0.0
 ):
@@ -432,6 +516,10 @@ def export(
     if migrating:
         previous = fragment_delta.migrate_lineage(
             previous, policy.window_seconds, batch_size=policy.read_batch_rows
+        )
+    if previous and lane == "live":
+        previous.repair_fragment = fragment_delta.silver_repair(
+            previous, views["operations"], policy
         )
     if can_apply_cdf:
         for family in sorted(OPERATIONS):
@@ -1083,20 +1171,19 @@ def export(
                             family = "LISTA_AR"
                             if family in incremental:
                                 ref, _, _ = incremental[family]
-                                evidence = Evidence(
-                                    previous.root, previous.publication_id, {"tables": [ref]}
-                                )
-                                evidence._fragments, evidence.read_stats = (
-                                    previous._fragments,
-                                    previous.read_stats,
-                                )
-                                evidence.index = previous.index
-                                arrow = pa.Table.from_batches(
-                                    evidence.batches(
-                                        family, max_rows=policy.read_max_rows, window=bounds
-                                    ),
-                                    schema=CONTRACTS[family].schema,
-                                )
+                                try:
+                                    arrow = _incremental_table(
+                                        previous, family, ref, policy, bounds
+                                    )
+                                except EvidenceBytesMismatch as error:
+                                    if not error.ref or _overlaps_fragment(
+                                        family, error.ref, window
+                                    ):
+                                        raise
+                                    get_logger().warning(
+                                        "gold_ar_comparison_deferred", fragment=error.uri
+                                    )
+                                    return None
                             else:
                                 arrow = tables[family].filter(
                                     operational_expression(family, bounds)
@@ -1384,38 +1471,24 @@ def export(
                     doc["ar_invalidations"] = [
                         row for row in doc["ar_invalidations"] if row[0] not in recalculated
                     ]
-                    scopes = [
-                        window,
-                        *sorted(
-                            {
-                                (datetime.fromisoformat(start), datetime.fromisoformat(target))
-                                for _, start, _, target in doc["retry_closures"]
-                            }
-                        ),
-                    ]
             observed.finalize(horizon)
         if incremental:
-            # Attribution consumes only the active window; the immutable manifest keeps
-            # the full logical facts. Read through the original cache for untouched parts.
-            for family, (ref, _, _) in incremental.items():
-                view = Evidence(previous.root, previous.publication_id, {"tables": [ref]})
-                view._fragments, view.read_stats = previous._fragments, previous.read_stats
-                view.index = previous.index
-                tables[family] = (
-                    pa.Table.from_batches(
-                        view.batches(
-                            family, max_rows=policy.read_max_rows, window=scopes or window
-                        ),
-                        schema=CONTRACTS[family].schema,
-                    )
-                    if window
-                    else pa.Table.from_pylist([], schema=CONTRACTS[family].schema)
-                )
-                materialized += tables[family].num_rows
-                if materialized > policy.read_max_rows:
-                    raise IntegrityError("Gold attribution exceeds its materialization budget")
+            scopes = _materialize(
+                previous,
+                incremental,
+                policy,
+                window,
+                doc,
+                recovery_stats,
+                tables,
+                policy.read_max_rows - materialized,
+            )
+            materialized += sum(tables[f].num_rows for f in incremental)
         evidence_decoded = (
-            sum(counts["rows_decoded"] for counts in previous.read_stats.values())
+            sum(
+                counts["rows_decoded"] + counts["repair_rows"]
+                for counts in previous.read_stats.values()
+            )
             if previous
             else 0
         )

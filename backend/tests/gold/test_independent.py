@@ -2126,3 +2126,76 @@ def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pi
     assert sorted(
         partial["details"]["quality_score_components"], key=lambda row: row["componente"]
     ) == sorted(kept, key=lambda row: row["componente"])
+
+
+def test_incremental_batches_repair_from_pinned_silver_and_defer_only_bad_history(independent):
+    from dataclasses import replace
+    from datetime import datetime, timedelta
+
+    from ingesta_delta_lake.pipeline_publications import SilverSnapshot, publish_family
+    from ingesta_delta_lake.pipeline_runtime import PipelineWorker
+    from ingesta_delta_lake.pipeline_view import SilverView
+    from ingesta_delta_lake.service import run
+
+    from app.gold.evidence import EvidenceBytesMismatch, checked_file
+    from app.gold.evidence_storage import publish_reference
+    from app.gold.fragment_delta import silver_repair
+    from app.gold.independent_inputs import _materialize, export
+
+    plan, cfg = independent
+    worker = PipelineWorker(plan, "live", cfg)
+    name = "CONT_ZC"
+    owner = replace(worker.source, family=name, intake_path=None)
+    start = datetime(2026, 12, 18, 1)
+    hour = timedelta(hours=1)
+    times = [start + hour * i for i in (0, 1, 10)]
+    (cfg.sources[0][1] / "CONT_ZC.csv").write_text(
+        "".join(
+            f"21;{stamp:%d/%m/%Y %H:%M:%S};100;100;100;100;0;180;0;100;100;0;0;80.00;80.00;0;1;\n"
+            for stamp in times
+        )
+    )
+    assert run(owner)["status"] == "APPLIED"
+    publish_family(owner, worker.storage, lane="live", identity=worker.identity, family=name)
+    original = export(plan, "live", cfg)
+    ref = next(r for r in original.document["tables"] if r["name"] == name)
+    parts = sorted(original.parts(ref), key=lambda r: r["partition"])
+    assert len(parts) == 3
+    target = original.root.parent / "published" / "evidence"
+    part = parts[0]
+    publish_reference(original.root, target, part)
+    path = original.root / part["uri"]
+    data = path.read_bytes()
+    path.write_bytes(b"corrupt")
+    window = (times[-1] - hour, times[-1])
+    retries = [("p", (t - hour).isoformat(), t.isoformat(), t.isoformat()) for t in times[:2]]
+
+    def materialize(view):
+        previous = Evidence.open(original.root)
+        previous.repair_fragment = silver_repair(previous, view, plan.policy)
+        doc, stats, tables = {"retry_closures": list(retries)}, {}, {}
+        _materialize(previous, {name: (ref, [], 0)}, plan.policy, window, doc, stats, tables, 100)
+        return doc["retry_closures"], stats, sorted(tables[name]["FECHA"].to_pylist())
+
+    silver = SilverView(live=SilverSnapshot.open(worker.storage))
+    with pytest.raises(EvidenceBytesMismatch):
+        Evidence.open(original.root).rows(
+            name, window=[window, (start - hour, start)], max_rows=100
+        )
+    assert materialize(silver) == (retries, {}, times)
+    assert path.read_bytes() == data
+    assert checked_file(target, part).read_bytes() == data
+    path.write_bytes(b"corrupt again")
+
+    class Different:
+        def rows(self, *args, **kwargs):
+            result = silver.rows(*args, **kwargs)
+            assert len(result.rows) == 1
+            result.rows[0]["CONT_ZC_1"] += 1
+            return result
+
+    assert materialize(Different()) == (retries[1:], {"deferred_corrupt": 1}, times[1:])
+    assert path.read_bytes() == b"corrupt again"
+    (original.root / parts[-1]["uri"]).write_bytes(b"bad live")
+    with pytest.raises(EvidenceBytesMismatch):
+        materialize(Different())

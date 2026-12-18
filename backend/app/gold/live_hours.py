@@ -591,7 +591,8 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
 
     @cache
     def current_assignments():
-        return _ar_by_production(*current(plan_bounds))
+        result = current(plan_bounds)
+        return _ar_by_production(*result) if result is not None else None
 
     def changed(scope, window):
         identity = scope.get("evidence_reference")
@@ -640,8 +641,6 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
             try:
                 assigned, reviewed = old_assignments(identity)
             except EvidenceBytesMismatch as error:
-                if bounds is None:
-                    raise
                 # A damaged historical baseline cannot certify a revision or a withdrawal.
                 # Other inputs and current evidence still use strict digest verification.
                 damaged.add(identity)
@@ -686,8 +685,11 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
             )
         if remembered is not None and not requires_review:
             remembered[key] = before
+        assignments = current_assignments()
+        if assignments is None:
+            return False  # No comparison, never interpret missing evidence as a withdrawal.
         after = _ar_window(
-            current_assignments()[window.production_id],
+            assignments[window.production_id],
             document["ar_categories"],
             window,
             document.get("ar_unit_rule"),
