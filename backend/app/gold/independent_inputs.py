@@ -1233,7 +1233,12 @@ def export(
                     cursor = (
                         recovery.document.get("older_retry_before")
                         if recovery
-                        and recovery.document.get("ar_attribution_rule") == ar_attribution_rule
+                        # Revisit slices already passed by the old ZC attribution rule.
+                        and not (
+                            ar_attribution_rule == "ar-reference-scope-v2"
+                            and recovery.document.get("ar_attribution_rule")
+                            == "ar-reference-scope-v1"
+                        )
                         and (
                             coverage_owner is None
                             or recovery.document.get("coverage_rule") == COVERAGE_RULE

@@ -250,9 +250,19 @@ def test_av21_recovers_pending_and_ready_hours_for_the_same_zc_ar(tmp_path):
     }
     ar = pa.Table.from_pylist([event])
     decisions = pa.Table.from_pylist([pending])
+    current_pin_outside_scope = {
+        **old,
+        "ar_pin": "new",
+        "ar_attribution_rule": "ar-reference-scope-v2",
+        "attribution_window": [day.replace(hour=7).isoformat(), day.replace(hour=8).isoformat()],
+    }
     pins = [
-        save(tmp_path / "inputs", old, {"LISTA_AR": rows, "observation_assignments": assignments})
-        for rows, assignments in ((ar, decisions), (ar.slice(0, 0), decisions.slice(0, 0)))
+        save(tmp_path / "inputs", old, {"LISTA_AR": ar, "observation_assignments": decisions}),
+        save(
+            tmp_path / "inputs",
+            current_pin_outside_scope,
+            {"LISTA_AR": ar.slice(0, 0), "observation_assignments": decisions.slice(0, 0)},
+        ),
     ]
     ends = [day.replace(hour=hour) for hour in (2, 3, 4, 5)]
     windows = [Window(identity, "HOUR", end - HOUR, end, end) for end in ends]
