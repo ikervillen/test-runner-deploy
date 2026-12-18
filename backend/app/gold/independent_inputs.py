@@ -199,12 +199,19 @@ def auxiliary_turn(pipelines, lane, *, encoding):
     )
 
 
-_PROGRESS_KEYS = (
-    "priority_recovery",
-    "priority_retry_scan",
+_OLDER_PROGRESS_KEYS = (
     "older_retry_before",
     "older_retry_after",
     "older_retry_scan",
+    "older_retry_attribution_rule",
+    "older_retry_vector",
+)
+
+
+_PROGRESS_KEYS = (
+    "priority_recovery",
+    "priority_retry_scan",
+    *_OLDER_PROGRESS_KEYS,
     "recent_retry_after",
     "recent_retry_cutoff",
     "silver_read",
@@ -231,6 +238,21 @@ def _overlay_progress(storage, evidence) -> None:
     if path == legacy and payload.get("publication_id") != evidence.publication_id:
         return
     evidence.document.update({key: payload[key] for key in _PROGRESS_KEYS if key in payload})
+
+
+def _record_empty_older_page(storage, identity, progress):
+    """Advance the published cursor only when the page produced no work to commit."""
+    from .common import atomic_json, read_json
+
+    path = _progress_file(storage, identity)
+    payload = read_json(path) if path.exists() else {}
+    if all(payload.get(key) == progress.get(key) for key in _OLDER_PROGRESS_KEYS):
+        return
+    for key in _OLDER_PROGRESS_KEYS:
+        payload.pop(key, None)
+        if key in progress:
+            payload[key] = progress[key]
+    atomic_json(path, payload)
 
 
 def export(
@@ -672,6 +694,7 @@ def export(
     window = None
     scopes = None
     recovery_stats: dict = {}
+    empty_older_input = None
     if lane == "live":
         doc["ar_semantic_pin"] = semantic_ar_pin
         if coverage_owner is not None:
@@ -1236,7 +1259,10 @@ def export(
                         # Revisit slices already passed by the old ZC attribution rule.
                         and not (
                             ar_attribution_rule == "ar-reference-scope-v2"
-                            and recovery.document.get("ar_attribution_rule")
+                            and recovery.document.get(
+                                "older_retry_attribution_rule",
+                                recovery.document.get("ar_attribution_rule"),
+                            )
                             == "ar-reference-scope-v1"
                         )
                         and (
@@ -1246,8 +1272,18 @@ def export(
                         else None
                     )
                     upper = min(fence, datetime.fromisoformat(cursor)) if cursor else fence
+                    vector_hash = digest(
+                        [vector, ar_attribution_rule, ar_categories, score_config_id, COVERAGE_RULE]
+                    )
                     if upper <= first_hour:
-                        upper = fence
+                        if recovery and recovery.document.get("older_retry_vector") == vector_hash:
+                            doc.update(
+                                (key, recovery.document[key])
+                                for key in _OLDER_PROGRESS_KEYS
+                                if key in recovery.document
+                            )
+                        else:
+                            upper = fence
                     lower = max(first_hour, upper - timedelta(hours=4))
                     historical = recovery_stats["historical"] = {"cursor": cursor}
                     if lower < upper:
@@ -1324,6 +1360,12 @@ def export(
                             elif after is not None:
                                 doc["older_retry_after"] = after
                         doc["older_retry_scan"] = more_old or lower > first_hour
+                        doc["older_retry_attribution_rule"] = ar_attribution_rule
+                        doc["older_retry_vector"] = vector_hash
+                        if recovery is not None and not (
+                            doc["retry_closures"] or doc["ar_invalidations"]
+                        ):
+                            empty_older_input = recovery.publication_id
                         if more_old:
                             doc["more_hourly_revisions"] = True
                     if revision_warnings:
@@ -1417,6 +1459,8 @@ def export(
     def publish_progress(identity):
         if progress:
             atomic_json(_progress_file(storage, identity), progress)
+            if empty_older_input is not None and empty_older_input != identity:
+                _record_empty_older_page(storage, empty_older_input, progress)
 
     evidence = save(
         storage.gold / "inputs",

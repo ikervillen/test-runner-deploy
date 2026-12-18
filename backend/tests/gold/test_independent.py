@@ -1706,6 +1706,52 @@ def test_ar_category_revision_recovers_pinned_hour_in_real_delta(tmp_path, nativ
     )
 
 
+def test_empty_historical_page_resumes_on_the_existing_pin_after_restart(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.gold import common
+    from app.gold.independent_inputs import (
+        _overlay_progress,
+        _progress_file,
+        _record_empty_older_page,
+    )
+
+    storage = SimpleNamespace(gold=tmp_path)
+    identity = "a" * 64
+    pin = _progress_file(storage, identity)
+    common.atomic_json(
+        pin,
+        {
+            "priority_retry_scan": True,
+            "older_retry_before": "2026-12-18T05:00:00",
+            "older_retry_after": ["2026-12-18T04:00:00", "previous"],
+        },
+    )
+    progress = {
+        "older_retry_before": "2026-12-18T01:00:00",
+        "older_retry_attribution_rule": "ar-reference-scope-v2",
+        "older_retry_vector": "same-inputs",
+        "older_retry_scan": True,
+    }
+    _record_empty_older_page(storage, identity, progress)
+    restarted = SimpleNamespace(
+        publication_id=identity, document={"ar_attribution_rule": "ar-reference-scope-v1"}
+    )
+    _overlay_progress(storage, restarted)
+    assert restarted.document == {
+        "ar_attribution_rule": "ar-reference-scope-v1",
+        "priority_retry_scan": True,
+        **progress,
+    }
+    assert list(pin.parent.iterdir()) == [pin]
+
+    def unwanted_write(*args):
+        raise AssertionError("an identical checkpoint should not be written again")
+
+    monkeypatch.setattr(common, "atomic_json", unwanted_write)
+    _record_empty_older_page(storage, identity, progress)
+
+
 def test_ar_attribution_repair_uses_published_ledger_and_recovers_same_silver_pin(
     tmp_path, native, monkeypatch
 ):
