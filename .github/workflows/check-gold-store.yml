@@ -1,0 +1,40 @@
+name: Check stopped Gold before resuming 50321468561
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/develop' && github.repository == 'ikervillen/test-runner-deploy'
+    runs-on: [self-hosted, Windows, X64, fenix-ingesta]
+    environment: develop
+    concurrency:
+      group: ingesta-deploy-${{ github.repository }}-develop
+      cancel-in-progress: false
+    timeout-minutes: 45
+    env:
+      FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check confirmed deployment and scan read-only Gold
+        shell: powershell
+        run: |
+          . ./scripts/live_recovery.ps1 -Preflight
+          if ($workers['gold-live'].State.Running -or $workers['ingesta-live'].State.Running) { throw 'Worker active' }
+          foreach ($id in @(Invoke-Engine ps -q --filter "volume=$volumeName")) {
+            $instance = @(((Invoke-Engine inspect $id) -join "`n" | ConvertFrom-Json))[0]
+            if (@($instance.Mounts | Where-Object { $_.Name -ceq $volumeName -and $_.RW }).Count) { throw 'Gold writer active' }
+          }
+          $tag = 'fenix-independent:verified-50321468561'
+          $candidate = @(((Invoke-Engine image inspect $tag) -join "`n" | ConvertFrom-Json))[0]
+          if ($candidate.RootFS.Layers.Count -ne 1 -or $candidate.RootFS.Layers[0] -cne 'sha256:88bfb855d93f1ec0ef7f981f92732eacb625bd446d009059f08b361d1fc3c03f' -or
+              $candidate.Config.Labels.'org.opencontainers.image.revision' -cne $revision -or
+              $candidate.Config.Labels.'es.fenix.ingesta.gold.revision' -cne $gold) { throw 'Unverified image' }
+          $probe = Get-Content -Raw -LiteralPath scripts/check_recovery_delta.py
+          $probe | docker --context $context run --rm -i --pull never --read-only --network none --cap-drop ALL --memory 768m --cpus 1 --pids-limit 128 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -e EXPECTED_NATIVE=e84b131c2ee5267684753cbc1b975b8950b66f00437c3964d7c084bed6ee2b37 -e EXPECTED_DEPS=561b5899560f888e55827df886f28804ae8fa2a582e901c4ee65c38fc756a833 --entrypoint python $candidate.Id -B -
+          if ($LASTEXITCODE) { throw 'Probe failed' }
+          $audit = Get-Content -Raw -LiteralPath scripts/check_gold_store.py
+          $audit | docker --context $context run --rm -i --pull never --read-only --network none --cap-drop ALL --memory 1536m --memory-swap 1536m --cpus 1 --pids-limit 128 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -e RAYON_NUM_THREADS=1 -e TOKIO_WORKER_THREADS=2 --mount "type=volume,source=$volumeName,target=/gold,readonly" --entrypoint python $candidate.Id -B -
+          if ($LASTEXITCODE) { throw 'Store not cleared for startup' }

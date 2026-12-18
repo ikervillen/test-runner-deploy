@@ -27,7 +27,7 @@ jobs:
           set -eu
           source=cdd420b14962c1f865185560262da5a37beae2b1
           git merge-base --is-ancestor "$source" HEAD
-          git diff --exit-code "$source" HEAD -- . ':!.github/workflows/recover-cdd420b.yml' ':!scripts/prepare_recovery_image.py' ':!scripts/check_recovery_delta.py' ':!scripts/live_recovery.ps1'
+          git diff --exit-code "$source" HEAD -- . ':!.github/workflows/recover-cdd420b.yml' ':!scripts/prepare_recovery_image.py' ':!scripts/check_recovery_delta.py' ':!scripts/live_recovery.ps1' ':!scripts/check_gold_store.py' ':!.github/workflows/check-gold-store.yml'
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           name: live-image-tar
