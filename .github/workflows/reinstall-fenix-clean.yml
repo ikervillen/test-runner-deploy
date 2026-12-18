@@ -1,0 +1,371 @@
+name: Clean Fenix reinstall from approved develop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APPROVED_REVISION: 950bcbc59b4d761f5f19c1d583b60f98d7b2f671
+  GOLD_CONTEXT_COMMIT: 9dcf1050a89a0b1250182437a2aced48f2f91fe7
+  GOLD_SOURCE_COMMIT: ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
+  FRONTEND_CONTEXT_COMMIT: 6dba0c1eec962606226578a5d2554fce51910cf5
+
+jobs:
+  build:
+    if: github.repository == 'ikervillen/test-runner-deploy' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      image_id: ${{ steps.proof.outputs.image_id }}
+      frontend_id: ${{ steps.proof.outputs.frontend_id }}
+      archive_sha256: ${{ steps.proof.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.APPROVED_REVISION }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.GOLD_CONTEXT_COMMIT }}
+          path: .quality-context
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FRONTEND_CONTEXT_COMMIT }}
+          path: .frontend-context
+          persist-credentials: false
+      - name: Verify pinned Gold source
+        run: test "$(cat .quality-context/GOLD_REVISION)" = "$GOLD_SOURCE_COMMIT"
+      - name: Build clean images without cache
+        run: |
+          set -euo pipefail
+          docker build --no-cache --pull \
+            --file Dockerfile.independent \
+            --build-context quality=.quality-context \
+            --build-arg "REVISION=$APPROVED_REVISION" \
+            --build-arg "GOLD_REVISION=$GOLD_CONTEXT_COMMIT" \
+            --tag "fenix-independent:sha-$APPROVED_REVISION" \
+            .
+          docker build --no-cache --pull \
+            --file .frontend-context/Dockerfile.frontend \
+            --tag "fenix-quality:sha-$APPROVED_REVISION" \
+            .frontend-context
+      - name: Prove Delta write and read on the new image
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --tmpfs /tmp:rw,noexec,nosuid,size=128m \
+            --entrypoint python "fenix-independent:sha-$APPROVED_REVISION" -B - <<'PY'
+          import tempfile
+          import deltalake
+          import pyarrow as pa
+          with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+              uri = tmp + "/probe"
+              for value in (1, 2):
+                  deltalake.write_deltalake(uri, pa.table({"probe": [value]}), mode="append")
+              table = deltalake.DeltaTable(uri)
+              rows = table.to_pyarrow_dataset().to_table(use_threads=False)
+              if table.version() != 1 or sorted(rows["probe"].to_pylist()) != [1, 2]:
+                  raise SystemExit("Delta round trip failed")
+          print("DELTA_ROUNDTRIP_OK")
+          PY
+      - name: Save the tested images
+        id: proof
+        run: |
+          set -euo pipefail
+          mkdir -p bundle
+          docker image save "fenix-independent:sha-$APPROVED_REVISION" "fenix-quality:sha-$APPROVED_REVISION" | gzip -1 > bundle/image.tar.gz
+          image_id=$(docker image inspect "fenix-independent:sha-$APPROVED_REVISION" --format '{{.Id}}')
+          frontend_id=$(docker image inspect "fenix-quality:sha-$APPROVED_REVISION" --format '{{.Id}}')
+          archive_sha256=$(sha256sum bundle/image.tar.gz | cut -d' ' -f1)
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "frontend_id=$frontend_id" >> "$GITHUB_OUTPUT"
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
+          echo "Clean image $image_id frontend $frontend_id"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: clean-reinstall-images
+          path: bundle/image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  reinstall:
+    needs: build
+    runs-on: [self-hosted, Windows, X64, fenix-ingesta]
+    environment: develop
+    timeout-minutes: 90
+    concurrency:
+      group: ingesta-deploy-${{ github.repository }}-develop
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.APPROVED_REVISION }}
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: clean-reinstall-images
+          path: ${{ runner.temp }}/fenix-clean-${{ github.run_id }}
+      - name: Reinstall derived stores after the Delta gate
+        shell: powershell
+        env:
+          FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
+          GOLD_CATALOGS_GZIP_B64: ${{ secrets.GOLD_CATALOGS_GZIP_B64 }}
+          IMAGE_ID: ${{ needs.build.outputs.image_id }}
+          FRONTEND_ID: ${{ needs.build.outputs.frontend_id }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $revision = $env:APPROVED_REVISION
+          $gold = $env:GOLD_CONTEXT_COMMIT
+          $project = 'fenix-aiala-independent'
+          $tag = "fenix-independent:sha-$revision"
+          $frontendTag = "fenix-quality:sha-$revision"
+          $protected = @('C:\DataSharing\Fenix', 'C:\DataSharing\Fenix-Recovery')
+          function Write-Free([string]$label) {
+            $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
+            Write-Output "C free_bytes=$free $label"
+            return $free
+          }
+          function Get-TreeStamp([string]$path) {
+            if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Falta la ruta protegida $path" }
+            $files = @(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction Stop)
+            $bytes = [int64](($files | Measure-Object -Property Length -Sum).Sum)
+            if (-not $bytes) { $bytes = 0 }
+            return @{ files = $files.Count; bytes = $bytes }
+          }
+          function Invoke-Engine {
+            & docker --context $context @args
+            if ($LASTEXITCODE -ne 0) { throw "Docker fallo: $($args[0])" }
+          }
+
+          $null = Write-Free 'inicio'
+          $beforeTrees = @{}
+          foreach ($path in $protected) { $beforeTrees[$path] = Get-TreeStamp $path; Write-Output "protegido $path files=$($beforeTrees[$path].files) bytes=$($beforeTrees[$path].bytes)" }
+
+          $site = Get-Content -LiteralPath $env:FENIX_SITE -Raw | ConvertFrom-Json
+          $context = [string]$site.docker_context
+          if (-not $context) { throw 'Falta docker_context en el sitio.' }
+          if (([string]$site.input_bind).Replace('\','/') -cne 'C:/DataSharing/Fenix') {
+            throw "La entrada configurada no es C:/DataSharing/Fenix: $($site.input_bind)"
+          }
+
+          $archive = Join-Path $env:RUNNER_TEMP "fenix-clean-$env:GITHUB_RUN_ID\image.tar.gz"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $env:ARCHIVE_SHA256) {
+            throw 'El archivo de imagen no coincide con la huella.'
+          }
+          Invoke-Engine image load --input $archive
+          Remove-Item -LiteralPath $archive -Force
+          $loaded = @(((Invoke-Engine image inspect $tag) -join "`n") | ConvertFrom-Json)[0]
+          $frontendLoaded = (Invoke-Engine image inspect $frontendTag --format '{{.Id}}') -join ''
+          if ($loaded.Id -cne $env:IMAGE_ID -or $frontendLoaded -cne $env:FRONTEND_ID) { throw 'Docker cargo una imagen distinta.' }
+          if ($loaded.Config.Labels.'org.opencontainers.image.revision' -cne $revision -or
+              $loaded.Config.Labels.'es.fenix.ingesta.gold.revision' -cne $gold) {
+            throw 'La imagen no corresponde a la revision aprobada.'
+          }
+
+          $probe = @'
+          import tempfile
+          import deltalake
+          import pyarrow as pa
+          with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+              uri = tmp + "/probe"
+              for value in (1, 2):
+                  deltalake.write_deltalake(uri, pa.table({"probe": [value]}), mode="append")
+              table = deltalake.DeltaTable(uri)
+              rows = table.to_pyarrow_dataset().to_table(use_threads=False)
+              if table.version() != 1 or sorted(rows["probe"].to_pylist()) != [1, 2]:
+                  raise SystemExit("Delta round trip failed")
+          print("DELTA_ROUNDTRIP_OK")
+          '@
+          $probe | docker --context $context run --rm -i --pull never --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,noexec,nosuid,size=128m --entrypoint python $tag -B -
+          if ($LASTEXITCODE -ne 0) { throw 'La prueba Delta de la imagen nueva ha fallado. No se ha borrado ningun almacen.' }
+          Write-Output 'Puerta Delta superada. Los almacenes derivados siguen intactos.'
+
+          $frontendPorts = @()
+          $existingFrontend = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project" --filter 'label=com.docker.compose.service=frontend')
+          if ($existingFrontend.Count -eq 1) {
+            $front = @(((Invoke-Engine inspect $existingFrontend[0]) -join "`n") | ConvertFrom-Json)[0]
+            $frontendPorts = @($front.HostConfig.PortBindings.'8080/tcp' | ForEach-Object { "$($_.HostIp):$($_.HostPort):8080" })
+          }
+          if ($frontendPorts.Count -ne 1) { $frontendPorts = @('192.168.10.37:8011:8080') }
+
+          $derived = New-Object 'System.Collections.Generic.HashSet[string]'
+          foreach ($id in @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project")) {
+            $instance = @(((Invoke-Engine inspect $id) -join "`n") | ConvertFrom-Json)[0]
+            foreach ($mount in @($instance.Mounts)) {
+              if ($mount.Type -ceq 'volume' -and $mount.Name) { [void]$derived.Add([string]$mount.Name) }
+              if ($mount.Type -ceq 'bind' -and $mount.Source -match '(?i)^C:\\DataSharing\\') {
+                Write-Output "bind conservado $($mount.Source) -> $($mount.Destination)"
+              }
+            }
+          }
+          foreach ($name in @(Invoke-Engine volume ls --format '{{.Name}}')) {
+            if ($name -like 'fenix-aiala-independent*') { [void]$derived.Add($name) }
+          }
+          if ($derived.Count -lt 1) { throw 'No se han identificado los volumenes derivados.' }
+          Write-Output ("volumenes derivados: " + (($derived | Sort-Object) -join ', '))
+
+          $ids = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project")
+          if ($ids.Count) {
+            Invoke-Engine stop --time 60 @ids
+            Invoke-Engine rm -f @ids
+          }
+          foreach ($name in @($derived)) {
+            $users = @(Invoke-Engine ps -aq --filter "volume=$name")
+            if ($users.Count) { throw "El volumen $name sigue montado." }
+            Invoke-Engine volume rm $name
+          }
+          $null = Write-Free 'tras retirar almacenes derivados'
+
+          foreach ($path in $protected) {
+            $now = Get-TreeStamp $path
+            if ($now.files -ne $beforeTrees[$path].files -or $now.bytes -ne $beforeTrees[$path].bytes) {
+              throw "La ruta protegida ha cambiado: $path"
+            }
+          }
+
+          $profile = Get-Content -LiteralPath 'deployment/independent.example.json' -Raw | ConvertFrom-Json
+          $configDirectory = Join-Path $env:LOCALAPPDATA "FenixIngesta/independent/$($revision.Substring(0,7))"
+          New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
+          $configBind = ([IO.Path]::GetFullPath($configDirectory)).Replace('\','/')
+          $profile.image = $tag
+          $profile.configuration_bind = $configBind
+          $profile.input_bind = 'C:/DataSharing/Fenix'
+          $encoding = [Text.UTF8Encoding]::new($false)
+          $catalogBytes = [Convert]::FromBase64String($env:GOLD_CATALOGS_GZIP_B64)
+          $catalogStream = [IO.MemoryStream]::new($catalogBytes)
+          $decompress = [IO.Compression.GzipStream]::new($catalogStream, [IO.Compression.CompressionMode]::Decompress)
+          $reader = [IO.StreamReader]::new($decompress, $encoding)
+          try { $catalogText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+          $catalog = $catalogText | ConvertFrom-Json
+          if ($catalog.schema_id -ne 'quality-catalog-bundle-v1' -or -not $catalog.model_segments) { throw 'Catalogo Gold invalido.' }
+          $settings = $site.settings
+          $sourceToml = @(
+            'environment = "development"'
+            ('plant = ' + (ConvertTo-Json -InputObject $settings.plant -Compress))
+            ('encoding = ' + (ConvertTo-Json -InputObject $settings.encoding -Compress))
+            'input_root = "/input"'
+            'bronze_root = "/unused/bronze"'
+            'silver_root = "/unused/silver"'
+            'control_root = "/unused/control"'
+            'control_format = 3'
+            'timestamp_policy = "local_naive_test_v1"'
+            'topology_enabled = true'
+          )
+          foreach ($section in @('sources', 'line_by_origin', 'line_code_by_origin')) {
+            $sourceToml += "[$section]"
+            foreach ($item in @($settings.$section.PSObject.Properties)) {
+              $sourceToml += ((ConvertTo-Json -InputObject $item.Name -Compress) + ' = ' + (ConvertTo-Json -InputObject $item.Value -Compress))
+            }
+          }
+          [IO.File]::WriteAllText((Join-Path $configDirectory 'site.json'), ($profile | ConvertTo-Json -Depth 10), $encoding)
+          [IO.File]::WriteAllText((Join-Path $configDirectory 'pipelines.json'), [IO.File]::ReadAllText((Join-Path (Get-Location) 'deployment/pipelines.example.json')), $encoding)
+          [IO.File]::WriteAllText((Join-Path $configDirectory 'source.toml'), (($sourceToml -join "`n") + "`n"), $encoding)
+          [IO.File]::WriteAllText((Join-Path $configDirectory 'catalogs.json'), $catalogText, $encoding)
+          [IO.File]::WriteAllText((Join-Path $configDirectory 'api.env'), "APP_AUTH_MODE=disabled`n", $encoding)
+          $scoreText = (Invoke-Engine run --rm --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,noexec,nosuid,size=64m --entrypoint cat $tag /opt/quality/config/customer_score.json) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $configDirectory 'customer_score.json'), $scoreText, $encoding)
+
+          $zone = [TimeZoneInfo]::FindSystemTimeZoneById('Romance Standard Time')
+          $clock = [TimeZoneInfo]::ConvertTime([DateTimeOffset]::UtcNow, $zone).DateTime
+          $t0 = $clock.Date.AddMinutes(([math]::Floor($clock.TimeOfDay.TotalMinutes / 10) + 1) * 10).ToString('yyyy-MM-ddTHH:mm:ss')
+          Write-Output "T0 industrial $t0"
+
+          $render = @'
+          import json
+          from pathlib import Path
+          from deployment.independent import ContainerPipelines, render
+          site = json.loads(Path("/staging/site.json").read_text(encoding="utf-8"))
+          pipelines = ContainerPipelines(json.loads(Path("/staging/pipelines.json").read_text(encoding="utf-8")))
+          compose = render(site, pipelines, with_history=True)
+          start = Path("/staging/t0.txt").read_text(encoding="utf-8").strip()
+          for name in ("ingesta-live", "gold-live", "backend"):
+              compose["services"][name].setdefault("environment", {})["FENIX_LIVE_T0"] = start
+          compose["services"]["ingesta-live"]["environment"]["FENIX_HISTORY_ENABLED"] = "1"
+          compose["services"]["backend"]["environment"]["APP_GOLD_HISTORY_ENABLED"] = "true"
+          Path("/staging/compose.json").write_text(json.dumps(compose, indent=2) + "\n", encoding="utf-8")
+          '@
+          [IO.File]::WriteAllText((Join-Path $configDirectory 't0.txt'), $t0, $encoding)
+          $render | docker --context $context run --rm -i --pull never --network none --read-only --cap-drop ALL --mount "type=bind,src=$configBind,dst=/staging" --entrypoint python $tag -B -
+          if ($LASTEXITCODE -ne 0) { throw 'No se ha podido generar el Compose con historico.' }
+
+          $composePath = Join-Path $configDirectory 'compose.json'
+          $compose = Get-Content -LiteralPath $composePath -Raw | ConvertFrom-Json
+          $backendPort = 8011
+          $frontend = @{
+            image = $frontendTag
+            ports = $frontendPorts
+            restart = 'unless-stopped'
+            read_only = $true
+            cpus = 0.5
+            mem_limit = '256m'
+            pids_limit = 64
+            environment = @{ BACKEND_PORT = [string]$backendPort; NGINX_ENVSUBST_TEMPLATE_DIR = '/opt/fenix/templates' }
+            tmpfs = @('/var/cache/nginx:size=32m,nosuid,nodev', '/var/run:size=8m,nosuid,nodev', '/etc/nginx/conf.d:size=1m,nosuid,nodev')
+            healthcheck = @{ test = @('CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:8080/'); interval = '15s'; timeout = '3s'; retries = 3 }
+          }
+          $compose.services | Add-Member -NotePropertyName frontend -NotePropertyValue $frontend -Force
+          [IO.File]::WriteAllText($composePath, ($compose | ConvertTo-Json -Depth 40), $encoding)
+          Invoke-Engine compose -p $project -f $composePath config --quiet
+          Invoke-Engine compose -p $project -f $composePath --profile history up -d --pull never --no-build --remove-orphans
+
+          $deadline = [DateTimeOffset]::UtcNow.AddMinutes(25)
+          $progress = $false
+          do {
+            Start-Sleep -Seconds 30
+            $free = Write-Free 'reconstruccion'
+            if ($free -lt 2GB) { throw 'C: ha bajado de 2 GiB durante la reconstruccion.' }
+            $states = @()
+            foreach ($service in @('ingesta-live','ingesta-history','gold-live','gold-history','backend','frontend')) {
+              $found = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service")
+              if ($found.Count -ne 1) { throw "No hay un unico contenedor $service" }
+              $worker = @(((Invoke-Engine inspect $found[0]) -join "`n") | ConvertFrom-Json)[0]
+              if (-not $worker.State.Running -or $worker.RestartCount -gt 0) { throw "$service no progresa: running=$($worker.State.Running) restarts=$($worker.RestartCount)" }
+              $states += "$service=running"
+            }
+            $liveSilver = 'fenix-aiala-independent-live-silver'
+            $liveGold = 'fenix-aiala-independent-live-gold'
+            $historySilver = 'fenix-aiala-independent-history-silver'
+            $probeStores = @'
+          from pathlib import Path
+          import json
+          out = {}
+          for label, path in (("live_silver", "/live/silver"), ("history_silver", "/history/silver"), ("live_gold", "/live/gold/published"), ("history_gold", "/history/gold/published")):
+              root = Path(path)
+              current = root / "current.json"
+              out[label] = current.is_file()
+              if current.is_file():
+                  out[label + "_id"] = json.loads(current.read_text(encoding="utf-8")).get("publication_id")
+          bronze = Path("/live/bronze")
+          out["live_bronze_files"] = sum(1 for p in bronze.rglob("*") if p.is_file()) if bronze.exists() else 0
+          history_bronze = Path("/history/bronze")
+          out["history_bronze_files"] = sum(1 for p in history_bronze.rglob("*") if p.is_file()) if history_bronze.exists() else 0
+          print(json.dumps(out, sort_keys=True))
+          '@
+            $storeJson = $probeStores | docker --context $context run --rm -i --pull never --network none --read-only --cap-drop ALL --mount "type=volume,source=$liveSilver,target=/live/silver,readonly" --mount "type=volume,source=$historySilver,target=/history/silver,readonly" --mount "type=volume,source=$liveGold,target=/live/gold,readonly" --mount 'type=volume,source=fenix-aiala-independent-history-gold,target=/history/gold,readonly' --mount 'type=volume,source=fenix-aiala-independent-live-bronze,target=/live/bronze,readonly' --mount 'type=volume,source=fenix-aiala-independent-history-bronze,target=/history/bronze,readonly' --entrypoint python $tag -B -
+            if ($LASTEXITCODE -ne 0) { throw 'No se ha podido leer el avance de los almacenes nuevos.' }
+            Write-Output "avance $storeJson"
+            $store = ($storeJson -join '') | ConvertFrom-Json
+            if (($store.live_bronze_files -gt 0 -or $store.history_bronze_files -gt 0) -and ($store.live_silver -or $store.history_silver)) {
+              $progress = $true
+              break
+            }
+            if ([DateTimeOffset]::UtcNow -gt $deadline) { break }
+          } while ($true)
+
+          foreach ($path in $protected) {
+            $now = Get-TreeStamp $path
+            if ($now.files -ne $beforeTrees[$path].files -or $now.bytes -ne $beforeTrees[$path].bytes) {
+              throw "La ruta protegida ha cambiado: $path"
+            }
+            Write-Output "protegido intacto $path files=$($now.files) bytes=$($now.bytes)"
+          }
+          $remaining = @(Invoke-Engine volume ls --format '{{.Name}}' | Where-Object { $_ -like 'fenix-aiala-independent*' })
+          Write-Output ("volumenes independientes: " + ($remaining -join ', '))
+          if (-not $progress) { throw 'La ingesta no ha publicado avance de Bronze y Silver en 25 minutos. Los servicios quedan en marcha.' }
+          Write-Output "Reinstalacion en marcha. T0=$t0. Reconstruccion dejada en ejecucion."
+          $null = Write-Free 'fin'
