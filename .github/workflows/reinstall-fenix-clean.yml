@@ -126,16 +126,30 @@ jobs:
           $frontendTag = "fenix-quality:sha-$revision"
           $protected = @('C:\DataSharing\Fenix', 'C:\DataSharing\Fenix-Recovery')
           function Write-Free([string]$label) {
-            $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
-            Write-Output "C free_bytes=$free $label"
+            $free = [int64](Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
+            Write-Host "C free_bytes=$free $label"
             return $free
           }
           function Get-TreeStamp([string]$path) {
             if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Falta la ruta protegida $path" }
-            $files = @(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction Stop)
-            $bytes = [int64](($files | Measure-Object -Property Length -Sum).Sum)
-            if (-not $bytes) { $bytes = 0 }
-            return @{ files = $files.Count; bytes = $bytes }
+            $count = 0
+            $bytes = [int64]0
+            $bad = New-Object System.Collections.Generic.List[string]
+            $stack = New-Object System.Collections.Generic.Stack[string]
+            $stack.Push($path)
+            while ($stack.Count -gt 0) {
+              $dir = $stack.Pop()
+              try { $children = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) }
+              catch {
+                $bad.Add("$dir :: $($_.Exception.Message)")
+                continue
+              }
+              foreach ($child in $children) {
+                if ($child.PSIsContainer) { $stack.Push($child.FullName) }
+                else { $count += 1; $bytes += [int64]$child.Length }
+              }
+            }
+            return @{ files = $count; bytes = $bytes; bad = @($bad) }
           }
           function Invoke-Engine {
             & docker --context $context @args
@@ -145,7 +159,13 @@ jobs:
           $startFree = Write-Free 'inicio'
           if ($startFree -lt 10GB) { throw 'C: tiene menos de 10 GiB libres. No se inicia la reinstalacion.' }
           $beforeTrees = @{}
-          foreach ($path in $protected) { $beforeTrees[$path] = Get-TreeStamp $path; Write-Output "protegido $path files=$($beforeTrees[$path].files) bytes=$($beforeTrees[$path].bytes)" }
+          $unreadable = @()
+          foreach ($path in $protected) {
+            $beforeTrees[$path] = Get-TreeStamp $path
+            Write-Host "protegido $path files=$($beforeTrees[$path].files) bytes=$($beforeTrees[$path].bytes) unreadable=$($beforeTrees[$path].bad.Count)"
+            foreach ($item in @($beforeTrees[$path].bad)) { Write-Host "ilegible $item"; $unreadable += $item }
+          }
+          if ($unreadable.Count) { throw 'Hay CSV originales ilegibles. No se borra ningun almacen ni se modifica el arbol de entrada.' }
 
           $site = Get-Content -LiteralPath $env:FENIX_SITE -Raw | ConvertFrom-Json
           $context = [string]$site.docker_context
@@ -226,7 +246,7 @@ jobs:
 
           foreach ($path in $protected) {
             $now = Get-TreeStamp $path
-            if ($now.files -ne $beforeTrees[$path].files -or $now.bytes -ne $beforeTrees[$path].bytes) {
+            if ($now.bad.Count -or $now.files -ne $beforeTrees[$path].files -or $now.bytes -ne $beforeTrees[$path].bytes) {
               throw "La ruta protegida ha cambiado: $path"
             }
           }
@@ -392,10 +412,10 @@ jobs:
 
           foreach ($path in $protected) {
             $now = Get-TreeStamp $path
-            if ($now.files -ne $beforeTrees[$path].files -or $now.bytes -ne $beforeTrees[$path].bytes) {
+            if ($now.bad.Count -or $now.files -ne $beforeTrees[$path].files -or $now.bytes -ne $beforeTrees[$path].bytes) {
               throw "La ruta protegida ha cambiado: $path"
             }
-            Write-Output "protegido intacto $path files=$($now.files) bytes=$($now.bytes)"
+            Write-Host "protegido intacto $path files=$($now.files) bytes=$($now.bytes)"
           }
           $remaining = @(Invoke-Engine volume ls --format '{{.Name}}' | Where-Object { $_ -like 'fenix-aiala-independent*' })
           Write-Output ("volumenes independientes: " + ($remaining -join ', '))
