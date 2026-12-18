@@ -697,6 +697,53 @@ def test_outgoing_continuity_never_hides_same_model_on_other_tandem_half(bundle)
     assert a.ar_productions(bundle, row) == sorted([pid(10), pid(30)])
 
 
+def test_av21_zc_ar_late_close_belongs_to_the_production_at_opening():
+    opening = "2026-12-16T07:11:09"
+    change = "2026-12-18T06:07:00"
+    closing = "2026-12-18T07:18:08"
+    outgoing, incoming, tandem = map(pid, (1557, 1558, 1559))
+    bundle = {
+        "sources": {
+            "SIP_MODELO": [{"id_modelo_fenix": 1, "codigo_modelo_botella": "2310/577"}],
+            "SIP_DEFECTO_AR": [{"codigo_tipo_ar": 3, "descripcion": "Aviso ZC"}],
+            "CATALOGO_PRODUCCIONES": [
+                {"id_produccion": p, "id_modelo_fenix": 1, "origen_fenix": "AV21"}
+                for p in (outgoing, incoming)
+            ],
+        },
+        "catalog_composition": {
+            outgoing: {
+                "coverage": "VALID",
+                "root": {
+                    "FECHA_ON": "2026-12-16T06:00:00",
+                    "FECHA_OFF": change,
+                },
+            },
+            incoming: {"coverage": "VALID", "root": {"FECHA_ON": change, "FECHA_OFF": None}},
+        },
+    }
+    event = {
+        "COD_AR": 41,
+        "CAVIDAD": "6F",
+        "TIPO": 3,
+        "MODELO": "2310/577",
+        "origen_fenix": "AV21",
+        "FECHA_ON": opening,
+        "FECHA_OFF": closing,
+    }
+    assert a.ar_productions(bundle, event) == [outgoing]
+    assert a.ar_productions(bundle, {**event, "FECHA_ON": change}) == [incoming]
+    bundle["sources"]["CATALOGO_PRODUCCIONES"].append(
+        {"id_produccion": tandem, "id_modelo_fenix": 1, "origen_fenix": "AV21"}
+    )
+    bundle["catalog_composition"][tandem] = {
+        "coverage": "VALID",
+        "root": {"FECHA_ON": opening, "FECHA_OFF": None},
+    }
+    assert a.ar_productions(bundle, event) == sorted([outgoing, tandem])
+    assert (event["FECHA_ON"], event["FECHA_OFF"]) == (opening, closing)
+
+
 def test_zc_transition_keeps_outgoing_and_unchanged_tandem_half():
     start, change, end = "2026-10-14T06:20:00", "2026-10-14T06:23:00", "2026-10-14T06:30:00"
     prods = {"old": {"ID_MAQUINA": 10}, "new": {"ID_MAQUINA": 10}, "other": {"ID_MAQUINA": 9}}
