@@ -2137,7 +2137,7 @@ def test_incremental_batches_repair_from_pinned_silver_and_defer_only_bad_histor
     from ingesta_delta_lake.pipeline_view import SilverView
     from ingesta_delta_lake.service import run
 
-    from app.gold.evidence import EvidenceBytesMismatch, checked_file
+    from app.gold.evidence import EvidenceBytesMismatch, EvidenceFragmentMissing, checked_file
     from app.gold.evidence_storage import publish_reference
     from app.gold.fragment_delta import silver_repair
     from app.gold.independent_inputs import _materialize, export
@@ -2166,7 +2166,6 @@ def test_incremental_batches_repair_from_pinned_silver_and_defer_only_bad_histor
     publish_reference(original.root, target, part)
     path = original.root / part["uri"]
     data = path.read_bytes()
-    path.write_bytes(b"corrupt")
     window = (times[-1] - hour, times[-1])
     retries = [("p", (t - hour).isoformat(), t.isoformat(), t.isoformat()) for t in times[:2]]
 
@@ -2178,6 +2177,52 @@ def test_incremental_batches_repair_from_pinned_silver_and_defer_only_bad_histor
         return doc["retry_closures"], stats, sorted(tables[name]["FECHA"].to_pylist())
 
     silver = SilverView(live=SilverSnapshot.open(worker.storage))
+    path.unlink()
+    assert not path.exists()
+    assert materialize(silver) == (retries, {}, times)
+    assert path.read_bytes() == data
+
+    from app.gold.fragment_index import FragmentIndex
+
+    assert "time_bounds" in part
+    tree = FragmentIndex(original.root).updated(
+        None, {tuple(item["partition"]): item for item in parts}
+    )
+    indexed = {"name": name, "parts_root": tree, "rows": ref["rows"]}
+
+    def materialize_index():
+        previous = Evidence.open(original.root)
+        previous.repair_fragment = silver_repair(previous, silver, plan.policy)
+        doc, stats, tables = {"retry_closures": list(retries)}, {}, {}
+        _materialize(
+            previous, {name: (indexed, [], 0)}, plan.policy, window, doc, stats, tables, 100
+        )
+        return doc["retry_closures"], stats, sorted(tables[name]["FECHA"].to_pylist())
+
+    leaf = next(
+        candidate
+        for candidate in (original.root / "index" / "tree").glob("*.json")
+        if part["uri"] in candidate.read_text(encoding="utf-8")
+    )
+    leaf_bytes = leaf.read_bytes()
+    leaf.unlink()
+    closed, stats, stamps = materialize_index()
+    assert closed == retries[1:]
+    assert stats["deferred_missing"] == 1
+    assert stamps == times[1:]
+    leaf.write_bytes(leaf_bytes)
+    current_leaf = next(
+        candidate
+        for candidate in (original.root / "index" / "tree").glob("*.json")
+        if parts[-1]["uri"] in candidate.read_text(encoding="utf-8")
+    )
+    current_bytes = current_leaf.read_bytes()
+    current_leaf.unlink()
+    with pytest.raises(EvidenceFragmentMissing):
+        materialize_index()
+    current_leaf.write_bytes(current_bytes)
+
+    path.write_bytes(b"corrupt")
     with pytest.raises(EvidenceBytesMismatch):
         Evidence.open(original.root).rows(
             name, window=[window, (start - hour, start)], max_rows=100

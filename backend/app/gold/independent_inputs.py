@@ -18,6 +18,7 @@ from .evidence import (
     OPERATIONS,
     Evidence,
     EvidenceBytesMismatch,
+    EvidenceFragmentMissing,
     _overlaps_fragment,
     attribution,
     operational_expression,
@@ -300,14 +301,10 @@ def _materialize(previous, incremental, policy, window, doc, stats, tables, avai
             try:
                 table = _incremental_table(previous, family, ref, policy, scopes)
                 break
-            except EvidenceBytesMismatch as error:
+            except (EvidenceBytesMismatch, EvidenceFragmentMissing) as error:
                 part = error.ref
-                if (
-                    not retries
-                    or not part
-                    or not part.get("partition")
-                    or _overlaps_fragment(family, part, window)
-                ):
+                # No time bounds means the gap cannot be separated from the current hour.
+                if not retries or not part or _overlaps_fragment(family, part, window):
                     raise
                 keep = [
                     r
@@ -319,7 +316,12 @@ def _materialize(previous, incremental, policy, window, doc, stats, tables, avai
                 if len(keep) == len(retries):
                     raise
                 count = len(retries) - len(keep)
-                stats["deferred_corrupt"] = stats.get("deferred_corrupt", 0) + count
+                key = (
+                    "deferred_corrupt"
+                    if isinstance(error, EvidenceBytesMismatch)
+                    else "deferred_missing"
+                )
+                stats[key] = stats.get(key, 0) + count
                 get_logger().warning(
                     "gold_history_fragment_deferred",
                     family=family,
@@ -332,7 +334,7 @@ def _materialize(previous, incremental, policy, window, doc, stats, tables, avai
         if available < 0:
             raise IntegrityError("Gold attribution exceeds its materialization budget")
         tables[family] = table
-    if stats.get("deferred_corrupt"):
+    if stats.get("deferred_corrupt") or stats.get("deferred_missing"):
         # Earlier families may already contain the now-deferred periods.
         for family in incremental:
             tables[family] = tables[family].filter(operational_expression(family, scopes))

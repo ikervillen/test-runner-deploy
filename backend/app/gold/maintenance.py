@@ -813,6 +813,35 @@ def _sweep_evidence(root, keep, sweep, *, pointer=False, technical=(), plan=None
             del state["walks"][identity]
             state["verified"].add(identity)
 
+    # A manifest kept by the 24h grace still names its older index and Parquet.
+    # Deleting those bodies leaves the pointer in place and the next cycle retries forever.
+    for manifest in sorted(root.glob("*.json")):
+        identity = manifest.stem
+        if manifest.name == "current.json" or len(identity) != 64:
+            continue
+        if any(character not in "0123456789abcdef" for character in identity):
+            continue
+        if identity in state["verified"] or manifest.resolve() in state["paths"]:
+            continue
+        try:
+            if manifest.stat().st_mtime < sweep.recent:
+                continue
+        except OSError:
+            continue
+        if identity not in state["walks"]:
+            state["walks"][identity] = walk_references(
+                root, identity, state["paths"], state["complete"]
+            )
+        try:
+            for _ in state["walks"][identity]:
+                sweep.check()
+        except IntegrityError:
+            del state["walks"][identity]
+            continue
+        else:
+            del state["walks"][identity]
+            state["verified"].add(identity)
+
     # Remove unused accreditation before any child or fragment can be removed.
     paths = state["paths"]
     if "files" not in state:
@@ -827,8 +856,8 @@ def _sweep_evidence(root, keep, sweep, *, pointer=False, technical=(), plan=None
         identity = path.stem
         if len(identity) != 64 or any(c not in "0123456789abcdef" for c in identity):
             continue
-        if path in paths or (
-            folder == "index/ack" and root / "index" / "tree" / path.name in paths
+        if path.resolve() in paths or (
+            folder == "index/ack" and (root / "index" / "tree" / path.name).resolve() in paths
         ):
             continue
         if label_store is not None and not folder and path.stat().st_mtime < sweep.recent:

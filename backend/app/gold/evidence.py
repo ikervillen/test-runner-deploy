@@ -25,7 +25,7 @@ from .common import (
     read_json,
     within,
 )
-from .fragment_index import FragmentIndex
+from .fragment_index import FragmentIndex, MissingFragment
 from .producer import assignment_tables
 
 SCHEMA = "quality-independent-input-v1"
@@ -46,6 +46,15 @@ class EvidenceBytesMismatch(IntegrityError):
     def __init__(self, uri, ref=None):
         super().__init__("Gold evidence bytes differ")
         self.uri = uri
+        self.ref = ref
+
+
+class EvidenceFragmentMissing(IntegrityError):
+    """A named Parquet or index page is absent. The descriptor is still the proof."""
+
+    def __init__(self, ref):
+        super().__init__("Gold evidence fragment is missing")
+        self.uri = ref.get("uri") if isinstance(ref, dict) else None
         self.ref = ref
 
 
@@ -74,17 +83,22 @@ def restore_fragment(root, part, table):
         return False
     # Inputs and published evidence can be hardlinks. Never edit an inode in place.
     # Replace the published alias first so an interruption leaves the input retryable.
+    # A missing path is written only in a store that already exists: one fragment,
+    # not a rebuilt index.
     for store in (root.parent / "published" / "evidence", root):
-        path = within(store, part["uri"])
-        if not path.exists():
+        if not store.is_dir():
             continue
+        path = within(store, part["uri"])
         if path != store.resolve() / part["uri"]:
             raise IntegrityError("Unexpected fragment path")
-        try:
-            checked_file(store, part)
-            continue
-        except EvidenceBytesMismatch:
-            pass
+        if path.exists():
+            try:
+                checked_file(store, part)
+                continue
+            except EvidenceBytesMismatch:
+                pass
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{uuid4().hex}.tmp")
         try:
             with temporary.open("xb") as stream:
@@ -96,7 +110,10 @@ def restore_fragment(root, part, table):
             checked_file(store, part)
         finally:
             temporary.unlink(missing_ok=True)
-    return True
+    try:
+        return checked_file(root, part).is_file()
+    except (FileNotFoundError, EvidenceBytesMismatch):
+        return False
 
 
 def _write_table(root, table):
@@ -569,6 +586,12 @@ class Evidence:
         return cls(root, identity, document)
 
     def parts(self, ref, *, families=None, accept=None):
+        try:
+            yield from self._parts(ref, families=families, accept=accept)
+        except MissingFragment as error:
+            raise EvidenceFragmentMissing(error.ref) from error
+
+    def _parts(self, ref, *, families=None, accept=None):
         if "parts_root" in ref:
             yield from self.index.parts(ref["parts_root"], accept)
         elif "family_roots" in ref:
@@ -622,6 +645,10 @@ class Evidence:
         except EvidenceBytesMismatch:
             if not self.repair_fragment or not self.repair_fragment(name, item):
                 raise
+            path = checked_file(self.root, item)
+        except FileNotFoundError:
+            if not self.repair_fragment or not self.repair_fragment(name, item):
+                raise EvidenceFragmentMissing(item) from None
             path = checked_file(self.root, item)
         table = pq.ParquetFile(path).read(use_threads=False)
         if table.num_rows != item["rows"]:

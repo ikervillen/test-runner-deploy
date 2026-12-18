@@ -234,6 +234,53 @@ def test_evidence_walk_preserves_verified_progress_across_budget_interruptions(
     assert all((root / ref["uri"]).exists() for ref in refs)
 
 
+def test_young_manifest_keeps_old_index_pages_and_parquet(tmp_path):
+    from app.gold.common import digest
+    from app.gold.maintenance import _LiveSweep, _sweep_evidence
+
+    root = tmp_path.resolve()
+    (root / "data").mkdir()
+    (root / "index" / "tree").mkdir(parents=True)
+    blob = digest({"part": 1})
+    parquet = root / "data" / f"{blob}.parquet"
+    parquet.write_bytes(b"kept")
+    page = {
+        "parts": [
+            {
+                "uri": f"data/{blob}.parquet",
+                "hash": blob,
+                "rows": 1,
+                "time_bounds": ["2026-12-01T00:00:00", "2026-12-01T01:00:00"],
+            }
+        ]
+    }
+    page_hash = digest(page)
+    page_path = root / "index" / "tree" / f"{page_hash}.json"
+    atomic_json(page_path, page)
+    manifest = {
+        "tables": [{"parts_root": {"uri": f"index/tree/{page_hash}.json", "hash": page_hash}}]
+    }
+    pin = digest(manifest)
+    manifest_path = root / f"{pin}.json"
+    atomic_json(manifest_path, manifest)
+    orphan = root / "data" / f"{digest({'part': 'orphan'})}.parquet"
+    orphan.write_bytes(b"obsolete")
+    old = (datetime.now() - timedelta(days=3)).timestamp()
+    for path in (parquet, page_path, orphan):
+        os.utime(path, (old, old))
+    recent = datetime.now().timestamp() - 24 * 60 * 60
+    _sweep_evidence(root, set(), _LiveSweep(monotonic() + 30, recent))
+    assert manifest_path.is_file()
+    assert page_path.is_file()
+    assert parquet.read_bytes() == b"kept"
+    assert not orphan.exists()
+    os.utime(manifest_path, (old, old))
+    _sweep_evidence(root, set(), _LiveSweep(monotonic() + 30, recent))
+    assert not manifest_path.exists()
+    assert not page_path.exists()
+    assert not parquet.exists()
+
+
 def test_vacuum_cursor_advances_and_then_frees_only_obsolete_bytes(tmp_path):
     table = tmp_path / "table"
     _scores(table, 1)

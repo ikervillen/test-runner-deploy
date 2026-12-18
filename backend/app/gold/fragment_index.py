@@ -9,6 +9,14 @@ PAGE_LIMIT = 256_000
 SLOT_LIMIT = 64
 
 
+class MissingFragment(FileNotFoundError):
+    """An index page named by a parent is no longer on disk."""
+
+    def __init__(self, ref):
+        super().__init__(ref.get("uri") or "")
+        self.ref = ref
+
+
 def _key(partition):
     slot = partition[-1] + (1 << 63)
     if not 0 <= slot < 1 << 64:
@@ -51,7 +59,10 @@ class FragmentIndex:
     def page(self, ref):
         identity = ref["hash"]
         if identity not in self._cache:
-            node = read_json(within(self.root, ref["uri"]), max_bytes=PAGE_LIMIT)
+            try:
+                node = read_json(within(self.root, ref["uri"]), max_bytes=PAGE_LIMIT)
+            except FileNotFoundError as exc:
+                raise MissingFragment(ref) from exc
             children = node.get("children")
             parts = node.get("parts")
             if digest(node) != identity or (children is None) == (parts is None):

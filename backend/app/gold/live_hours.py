@@ -10,7 +10,7 @@ from structlog import get_logger
 
 from .attribution import ACCEPTED, source_id
 from .common import IntegrityError, digest
-from .evidence import Evidence, EvidenceBytesMismatch
+from .evidence import Evidence, EvidenceBytesMismatch, EvidenceFragmentMissing
 from .lanes import _clip, canonical_hour, hour_holding
 from .metrics import Window
 from .silver_coverage import COVERAGE_RULE
@@ -640,7 +640,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
                 return False
             try:
                 assigned, reviewed = old_assignments(identity)
-            except EvidenceBytesMismatch as error:
+            except (EvidenceBytesMismatch, EvidenceFragmentMissing) as error:
                 # A damaged historical baseline cannot certify a revision or a withdrawal.
                 # Other inputs and current evidence still use strict digest verification.
                 damaged.add(identity)
@@ -651,6 +651,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
                     "gold_historical_ar_evidence_corrupt",
                     evidence_id=identity,
                     fragment=error.uri,
+                    missing=isinstance(error, EvidenceFragmentMissing),
                     start=plan_bounds[0].isoformat(),
                     end=plan_bounds[1].isoformat(),
                 )
