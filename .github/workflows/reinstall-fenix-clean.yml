@@ -142,7 +142,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Docker fallo: $($args[0])" }
           }
 
-          $null = Write-Free 'inicio'
+          $startFree = Write-Free 'inicio'
+          if ($startFree -lt 10GB) { throw 'C: tiene menos de 10 GiB libres. No se inicia la reinstalacion.' }
           $beforeTrees = @{}
           foreach ($path in $protected) { $beforeTrees[$path] = Get-TreeStamp $path; Write-Output "protegido $path files=$($beforeTrees[$path].files) bytes=$($beforeTrees[$path].bytes)" }
 
@@ -184,6 +185,8 @@ jobs:
           $probe | docker --context $context run --rm -i --pull never --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,noexec,nosuid,size=128m --entrypoint python $tag -B -
           if ($LASTEXITCODE -ne 0) { throw 'La prueba Delta de la imagen nueva ha fallado. No se ha borrado ningun almacen.' }
           Write-Output 'Puerta Delta superada. Los almacenes derivados siguen intactos.'
+          $free = Write-Free 'antes de arrancar'
+          if ($free -lt 10GB) { throw 'C: tiene menos de 10 GiB libres. No se arranca la reconstruccion.' }
 
           $frontendPorts = @()
           $existingFrontend = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project" --filter 'label=com.docker.compose.service=frontend')
@@ -206,8 +209,8 @@ jobs:
           foreach ($name in @(Invoke-Engine volume ls --format '{{.Name}}')) {
             if ($name -like 'fenix-aiala-independent*') { [void]$derived.Add($name) }
           }
-          if ($derived.Count -lt 1) { throw 'No se han identificado los volumenes derivados.' }
-          Write-Output ("volumenes derivados: " + (($derived | Sort-Object) -join ', '))
+          if ($derived.Count -lt 1) { Write-Output 'No quedan volumenes derivados anteriores.' }
+          else { Write-Output ("volumenes derivados: " + (($derived | Sort-Object) -join ', ')) }
 
           $ids = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project")
           if ($ids.Count) {
@@ -286,6 +289,7 @@ jobs:
           for name in ("ingesta-live", "gold-live", "backend"):
               compose["services"][name].setdefault("environment", {})["FENIX_LIVE_T0"] = start
           compose["services"]["ingesta-live"]["environment"]["FENIX_HISTORY_ENABLED"] = "1"
+          compose["services"]["ingesta-live"]["environment"]["FENIX_RELEASE"] = "off"
           compose["services"]["backend"]["environment"]["APP_GOLD_HISTORY_ENABLED"] = "true"
           Path("/staging/compose.json").write_text(json.dumps(compose, indent=2) + "\n", encoding="utf-8")
           '@
@@ -295,6 +299,10 @@ jobs:
 
           $composePath = Join-Path $configDirectory 'compose.json'
           $compose = Get-Content -LiteralPath $composePath -Raw | ConvertFrom-Json
+          if ($compose.services.'ingesta-live'.environment.FENIX_HISTORY_ENABLED -cne '1') { throw 'History debe permanecer activo para que Live no retire datos sin consolidar.' }
+          if ($compose.services.'ingesta-live'.environment.FENIX_RELEASE -cne 'off') { throw 'La liberacion de lotes debe permanecer en off.' }
+          if (-not $compose.services.'gold-live'.environment.FENIX_LIVE_T0) { throw 'Gold Live necesita T0 para mantener el ciclo de mantenimiento.' }
+          if (-not $compose.services.'ingesta-history' -or -not $compose.services.'gold-history') { throw 'Faltan los workers de History.' }
           $backendPort = 8011
           $frontend = @{
             image = $frontendTag
@@ -313,12 +321,37 @@ jobs:
           Invoke-Engine compose -p $project -f $composePath config --quiet
           Invoke-Engine compose -p $project -f $composePath --profile history up -d --pull never --no-build --remove-orphans
 
+          $guardDir = Join-Path $env:LOCALAPPDATA 'FenixIngesta'
+          New-Item -ItemType Directory -Path $guardDir -Force | Out-Null
+          $guard = Join-Path $guardDir 'c-reserve.ps1'
+          $guardBody = @"
+`$ErrorActionPreference = 'Stop'
+`$site = Get-Content -LiteralPath '$($env:FENIX_SITE)' -Raw | ConvertFrom-Json
+`$free = (Get-PSDrive -Name C -PSProvider FileSystem).Free
+if (`$free -ge 10GB) { exit 0 }
+`$ids = @()
+foreach (`$service in @('ingesta-live','ingesta-history','gold-live','gold-history')) {
+  `$ids += @(docker --context `$site.docker_context ps -q --filter 'label=com.docker.compose.project=fenix-aiala-independent' --filter "label=com.docker.compose.service=`$service")
+}
+if (`$ids.Count) { docker --context `$site.docker_context stop --time 60 @ids | Out-Null }
+"@
+          [IO.File]::WriteAllText($guard, $guardBody, [Text.UTF8Encoding]::new($false))
+          schtasks.exe /Create /TN 'Fenix-C-Reserve' /SC MINUTE /MO 2 /TR "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$guard`"" /F | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'No se ha podido dejar activa la parada ordenada por espacio en C:.' }
+          Write-Output 'Mantenimiento Gold y archivo History quedan en el ciclo normal de los workers. Parada ordenada si C: baja de 10 GiB.'
+
           $deadline = [DateTimeOffset]::UtcNow.AddMinutes(25)
           $progress = $false
           do {
             Start-Sleep -Seconds 30
             $free = Write-Free 'reconstruccion'
-            if ($free -lt 2GB) { throw 'C: ha bajado de 2 GiB durante la reconstruccion.' }
+            if ($free -lt 10GB) {
+              foreach ($service in @('ingesta-live','ingesta-history','gold-live','gold-history')) {
+                $stopIds = @(Invoke-Engine ps -q --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service")
+                if ($stopIds.Count) { Invoke-Engine stop --time 60 @stopIds }
+              }
+              throw 'C: ha bajado de 10 GiB. Procesamiento detenido de forma ordenada.'
+            }
             $states = @()
             foreach ($service in @('ingesta-live','ingesta-history','gold-live','gold-history','backend','frontend')) {
               $found = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service")
@@ -367,5 +400,5 @@ jobs:
           $remaining = @(Invoke-Engine volume ls --format '{{.Name}}' | Where-Object { $_ -like 'fenix-aiala-independent*' })
           Write-Output ("volumenes independientes: " + ($remaining -join ', '))
           if (-not $progress) { throw 'La ingesta no ha publicado avance de Bronze y Silver en 25 minutos. Los servicios quedan en marcha.' }
-          Write-Output "Reinstalacion en marcha. T0=$t0. Reconstruccion dejada en ejecucion."
+          Write-Output "Reinstalacion en marcha. T0=$t0. Reconstruccion y mantenimiento dejados en ejecucion."
           $null = Write-Free 'fin'
