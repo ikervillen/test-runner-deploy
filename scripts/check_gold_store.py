@@ -19,8 +19,8 @@ backups = []
 count = 0
 
 
-def emit(kind, **values):
-    print(kind, json.dumps(values, sort_keys=True, default=str), flush=True)
+def emit(event, /, **values):
+    print(event, json.dumps(values, sort_keys=True, default=str), flush=True)
 
 
 def sha(path):
@@ -160,10 +160,162 @@ def industrial():
             )
 
 
-from app.gold.common import digest  # noqa: E402
+def find_copies(roots, damaged, decode):
+    """Match by name only for discovery. A different inode and valid decoding
+    still require independent evidence before using a candidate.
+    """
+    by_name = {}
+    for path in damaged:
+        by_name.setdefault(path.name, []).append(path)
+    if not by_name:
+        return
+    seen = set()
+    for base in roots:
+        for directory, _, names in os.walk(base, onerror=errors.append):
+            for name in by_name.keys() & set(names):
+                candidate = Path(directory) / name
+                for path in by_name[name]:
+                    if candidate == path:
+                        continue
+                    try:
+                        if candidate.is_symlink() or not candidate.is_file():
+                            continue
+                        info = candidate.stat()
+                        if path.exists() and path.samefile(candidate):
+                            emit("same_inode", original=path, alias=candidate)
+                            continue
+                        key = (path, info.st_dev, info.st_ino)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        rows, size, _ = decode(candidate)
+                        checksum = sha(candidate)
+                        expected = damaged[path]
+                        emit(
+                            "parquet_candidate",
+                            original=path,
+                            candidate=candidate,
+                            rows=rows,
+                            size=size,
+                            sha256=checksum,
+                            matches_evidence=bool(expected and expected == checksum),
+                            usable_without_pin=False,
+                        )
+                    except Exception as exc:
+                        emit("copy_rejected", candidate=candidate, error=type(exc).__name__)
 
 
-def frontier():
+def inspect_delta(location, ref, name, roots, decode, files):
+    from deltalake import DeltaTable
+
+    pin = ref.get("delta_version", ref.get("version"))
+    log = location / "_delta_log"
+    corrupt = []
+    cps = []
+    broken = []
+    versions = set()
+    for file in log.glob("*.json"):
+        if file.stem.isdigit():
+            version = int(file.stem)
+            versions.add(version)
+            try:
+                validate(file)
+            except Exception:
+                corrupt.append(version)
+    for file in sorted(log.glob("*.checkpoint*.parquet")):
+        try:
+            decode(file)
+            if file.name.count(".") == 2:
+                cps.append(int(file.name.split(".")[0]))
+        except Exception:
+            broken.append(file.name)
+    try:
+        last = json.loads((log / "_last_checkpoint").read_bytes())["version"]
+    except Exception as exc:
+        last = type(exc).__name__
+    floor = max((c for c in cps if c <= pin), default=-1)
+    if pin - floor > 1_000_000:
+        raise ValueError("unbounded version range")
+    gaps = [v for v in range(floor + 1, pin + 1) if v not in versions]
+    emit(
+        "delta",
+        table=name,
+        pin=pin,
+        bad=sorted(corrupt),
+        missing_since_checkpoint=gaps,
+        checkpoints=cps,
+        last=last,
+        broken=broken,
+        receipt_present=(published / ref["receipt_reference"]).is_file()
+        if "receipt_reference" in ref
+        else None,
+    )
+    for cp in reversed(cps):
+        if cp > pin:
+            continue
+        try:
+            trial = DeltaTable(str(location), version=cp)
+            if trial.metadata().id != ref["table_id"] or trial.version() != cp:
+                raise ValueError
+            report = files(trial.file_uris(), location, version=cp)
+            if report.get("bad"):
+                emit(
+                    "checkpoint_has_unreadable_data", table=name, version=cp, affected=report["bad"]
+                )
+            emit("checkpoint_state", table=name, version=cp, **report)
+            if not report.get("bad"):
+                break
+        except Exception as exc:
+            emit("checkpoint_error", table=name, version=cp, error=type(exc).__name__)
+    for other in roots:
+        if other == location or other.name != location.name:
+            continue
+        try:
+            copy = DeltaTable(str(other))
+            same = copy.metadata().id == ref["table_id"]
+            emit(
+                "backup_table",
+                table=name,
+                kind=other.parent.name,
+                location=other,
+                same_id=same,
+                version=copy.version(),
+                **files(copy.file_uris(), other, version=copy.version()),
+            )
+            if same and copy.version() >= pin:
+                exact = DeltaTable(str(other), version=pin)
+                if exact.version() == pin and exact.metadata().id == ref["table_id"]:
+                    emit(
+                        "backup_at_pin",
+                        table=name,
+                        location=other,
+                        version=pin,
+                        **files(exact.file_uris(), other, version=pin),
+                    )
+        except Exception as exc:
+            emit(
+                "backup_unreadable",
+                table=name,
+                kind=other.parent.name,
+                location=other,
+                error=type(exc).__name__,
+            )
+        for v in sorted(set(corrupt + gaps)):
+            candidate = other / "_delta_log" / f"{v:020d}.json"
+            try:
+                if not candidate.is_file() or candidate.is_symlink():
+                    continue
+                original = log / candidate.name
+                if original.exists() and candidate.samefile(original):
+                    continue
+                validate(candidate)
+                emit("candidate_only", table=name, version=v, path=candidate, hash=sha(candidate))
+            except Exception as exc:
+                emit("copy_rejected", candidate=candidate, error=type(exc).__name__)
+    return corrupt + gaps, cps
+
+
+def frontier(*, exchange=Path("/exchange"), silver_store=Path("/silver")):
     """Find a common readable pin. Never construct a substitute log or pointer."""
     from functools import lru_cache
     from types import SimpleNamespace
@@ -176,13 +328,22 @@ def frontier():
     from app.gold.evidence import Evidence
     from app.gold.industrial import INDUSTRIAL
     from app.gold.publications import Snapshot, envelope
-    from deltalake import DeltaTable
 
     from ingesta_delta_lake.pipeline_publications import SilverSnapshot
 
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
-    storage = SimpleNamespace(exchange=Path("/exchange"), silver=Path("/silver"))
+    storage = SimpleNamespace(exchange=exchange, silver=silver_store)
+    from app.gold.backup import verify
+
+    for marker in root.rglob("backup.json"):
+        try:
+            if marker.is_symlink() or not marker.resolve().is_relative_to(root):
+                raise ValueError
+            result = verify(marker.parent)
+            emit("verified_backup", path=marker.parent, **result)
+        except Exception as exc:
+            emit("unverified_backup", path=marker.parent, error=type(exc).__name__)
     pointer, head = envelope(published)
     emit(
         "target",
@@ -220,12 +381,23 @@ def frontier():
                 raise ValueError("bad row count")
             return rows, size, bounds
 
-    def files(paths, store):
+    damaged = {}
+    alternates = [
+        p.parent
+        for base in (root, storage.silver, storage.exchange)
+        for p in base.rglob("_delta_log")
+        if p.is_dir() and not p.is_symlink() and p.resolve().is_relative_to(base)
+    ]
+
+    def files(paths, store, *, version=None):
         counts = Counter()
         dates = {}
         for uri in paths:
+            path = None
             try:
-                path = Path(unquote(urlparse(str(uri)).path)).resolve()
+                path = (
+                    Path(uri) if Path(uri).is_absolute() else Path(unquote(urlparse(str(uri)).path))
+                ).resolve()
                 if not path.is_relative_to(store) or not path.is_file():
                     raise FileNotFoundError
                 rows, size, bounds = decode(path)
@@ -234,9 +406,94 @@ def frontier():
                     a, b = dates.get(key, (low, high))
                     dates[key] = (min(a, low), max(b, high))
             except Exception as exc:
+                if path is not None and path.is_relative_to(store) and path not in damaged:
+                    damaged[path] = None
+                    try:
+                        checksum = sha(path) if path.is_file() else None
+                    except OSError:
+                        checksum = None
+                    emit(
+                        "damaged_parquet",
+                        path=path,
+                        version=version,
+                        error=type(exc).__name__,
+                        sha256=checksum,
+                    )
                 counts["bad"] += 1
                 counts[type(exc).__name__] += 1
         return dict(counts, dates=dates)
+
+    silver_checked = {}
+    silver_damage = {}
+
+    def silver_check(snap, family):
+        ref = snap.manifest["tables"][family]
+        version = ref["version"]
+        location = within(storage.silver, ref["uri"])
+        key = (location, ref["table_id"], version, ref["schema_id"])
+        if key not in silver_checked:
+            try:
+                table = snap.table(family)
+                if table.version() != version:
+                    raise ValueError
+                silver_checked[key] = files(table.file_uris(), location, version=version)
+            except Exception as exc:
+                silver_checked[key] = {"failure": type(exc).__name__}
+        return silver_checked[key]
+
+    def prior_silver(snap, failed):
+        # Earlier readable snapshots are replay bases, never substitutes for the requested pin.
+        requested = snap.manifest
+        waiting = set(failed).intersection(requested["tables"])
+        visited = set()
+        parent = requested["parent"]
+        while waiting and parent and parent not in visited:
+            visited.add(parent)
+            try:
+                earlier = SilverSnapshot.open(storage, publication_id=parent)
+                doc = earlier.manifest
+                if any(doc[k] != requested[k] for k in ("lane", "identity")):
+                    raise ValueError
+            except Exception as exc:
+                emit("silver_chain_break", id=parent, error=type(exc).__name__)
+                break
+            for family in sorted(waiting):
+                ref = doc["tables"].get(family)
+                target = requested["tables"][family]
+                if (
+                    not ref
+                    or ref["table_id"] != target["table_id"]
+                    or ref["version"] > target["version"]
+                ):
+                    continue
+                broken, cps = silver_damage.get(ref["uri"], ([], []))
+                floor = max((c for c in cps if c <= ref["version"]), default=-1)
+                if any(floor < v <= ref["version"] for v in broken):
+                    continue
+                try:
+                    earlier.control(family)
+                    result = silver_check(earlier, family)
+                    if result.get("failure") or result.get("bad"):
+                        continue
+                    emit(
+                        "silver_replay_base",
+                        family=family,
+                        pin=parent,
+                        version=ref["version"],
+                        target=target["version"],
+                        confirmed=ref.get("confirmed_at"),
+                        **result,
+                    )
+                    waiting.remove(family)
+                except Exception as exc:
+                    emit("silver_prior_error", family=family, error=type(exc).__name__)
+            parent = doc.get("parent")
+        emit(
+            "silver_search",
+            id=requested["publication_id"],
+            unresolved=sorted(waiting),
+            inspected=len(visited),
+        )
 
     def silver(pin=None):
         snap = SilverSnapshot.open(storage, publication_id=pin)
@@ -257,22 +514,32 @@ def frontier():
                     failed.append(family)
             if family in snap.manifest["tables"]:
                 try:
-                    table = snap.table(family)
-                    report.update(
-                        version=table.version(), **files(table.file_uris(), storage.silver)
-                    )
-                    if report.get("bad"):
+                    ref = snap.manifest["tables"][family]
+                    report.update(version=ref["version"], **silver_check(snap, family))
+                    if report.get("bad") or report.get("failure"):
                         failed.append(family)
+                        location = within(storage.silver, ref["uri"])
+                        silver_damage[ref["uri"]] = inspect_delta(
+                            location, ref, "silver/" + family, alternates, decode, files
+                        )
+                        physical = (
+                            p for p in location.rglob("*.parquet") if "_delta_log" not in p.parts
+                        )
+                        emit("silver_physical_only", family=family, **files(physical, location))
                 except Exception as exc:
-                    report["failure"] = type(exc).__name__
+                    errors.append(type(exc).__name__)
+                    report["inspection_error"] = type(exc).__name__
                     failed.append(family)
             emit("silver_family", family=family, **report)
         emit("silver_failed", families=sorted(set(failed)))
+        if failed:
+            prior_silver(snap, failed)
 
     inspected = set()
     try:
         silver()
     except Exception as exc:
+        errors.append(type(exc).__name__)
         emit("silver_error", error=type(exc).__name__)
     pins = set()
     for store in (root / "inputs", published / "evidence"):
@@ -297,6 +564,7 @@ def frontier():
                                 continue
                             seen.add((path, part["hash"]))
                             if not path.is_file() or sha(path) != part["hash"]:
+                                damaged[path] = part["hash"]
                                 failures[ref["name"]] += 1
                     except Exception as exc:
                         failures[ref["name"] + "_" + type(exc).__name__] += 1
@@ -314,6 +582,7 @@ def frontier():
             try:
                 silver(pin)
             except Exception as exc:
+                errors.append(type(exc).__name__)
                 emit("silver_error", id=pin, error=type(exc).__name__)
 
     for folder, identity in (
@@ -332,92 +601,15 @@ def frontier():
             emit("head_record", folder=folder, error=type(exc).__name__)
     invalid = {}
     checkpoints = {}
-    alternates = [p for p in root.rglob("_delta_log") if p.is_dir()]
     for ref in head["tables"]:
-        name = ref["name"]
-        location = within(published, ref["uri"])
-        log = location / "_delta_log"
-        corrupt = []
-        cps = []
-        broken = []
-        for file in log.glob("*.json"):
-            if file.stem.isdigit():
-                try:
-                    validate(file)
-                except Exception:
-                    corrupt.append(int(file.stem))
-        for file in sorted(log.glob("*.checkpoint*.parquet")):
-            try:
-                decode(file)
-                if file.name.count(".") == 2:
-                    cps.append(int(file.name.split(".")[0]))
-            except Exception:
-                broken.append(file.name)
         try:
-            last = json.loads((log / "_last_checkpoint").read_bytes())["version"]
+            location = within(published, ref["uri"])
+            invalid[ref["uri"]], checkpoints[ref["uri"]] = inspect_delta(
+                location, ref, ref["name"], alternates, decode, files
+            )
         except Exception as exc:
-            last = type(exc).__name__
-        emit(
-            "delta",
-            table=name,
-            pin=ref["delta_version"],
-            bad=sorted(corrupt),
-            checkpoints=cps[-8:],
-            last=last,
-            broken=broken,
-            receipt=(published / ref["receipt_reference"]).is_file(),
-        )
-        invalid[ref["uri"]] = corrupt
-        checkpoints[ref["uri"]] = cps
-        for cp in reversed(cps):
-            if cp > ref["delta_version"]:
-                continue
-            try:
-                trial = DeltaTable(str(location), version=cp)
-                if trial.metadata().id != ref["table_id"] or trial.version() != cp:
-                    raise ValueError
-                report = files(trial.file_uris(), location)
-                if cp == cps[-1] or not report.get("bad"):
-                    emit("checkpoint_state", table=name, version=cp, **report)
-                if not report.get("bad"):
-                    break
-            except Exception as exc:
-                if cp == cps[-1]:
-                    emit("checkpoint_error", table=name, version=cp, error=type(exc).__name__)
-        for backup in sorted(root.glob("*backup*")):
-            for alternative in (backup, backup / "quarantine", backup / "published"):
-                other = alternative / ref["uri"]
-                if not other.is_dir() or not other.resolve().is_relative_to(root):
-                    continue
-                try:
-                    copy = DeltaTable(str(other))
-                    emit(
-                        "backup_table",
-                        table=name,
-                        kind=alternative.name,
-                        same_id=copy.metadata().id == ref["table_id"],
-                        version=copy.version(),
-                        **files(copy.file_uris(), other),
-                    )
-                except Exception as exc:
-                    emit(
-                        "backup_unreadable",
-                        table=name,
-                        kind=alternative.name,
-                        error=type(exc).__name__,
-                    )
-        for version in sorted(corrupt):
-            for folder in alternates:
-                other = folder / f"{version:020d}.json"
-                if folder.parent.name != location.name or not other.is_file():
-                    continue
-                if not other.resolve().is_relative_to(root) or other.samefile(log / other.name):
-                    continue
-                try:
-                    validate(other)
-                    emit("candidate_only", table=name, version=version, hash=sha(other))
-                except Exception:
-                    pass
+            errors.append(type(exc).__name__)
+            emit("table_scan_failed", table=ref["name"], error=type(exc).__name__)
 
     tested = {}
     reasons = Counter()
@@ -431,8 +623,8 @@ def frontier():
         try:
             table = snap.table(name)
             uris = table.file_uris()
+            result = files(uris, within(published, ref["uri"]), version=ref["delta_version"])
             snap._verify_files(name, uris)
-            result = files(uris, within(published, ref["uri"]))
             if result.get("bad"):
                 raise ValueError("unreadable parquet")
             if name not in best:
@@ -481,7 +673,14 @@ def frontier():
     emit("manifest_set", industrial=len(manifest_ids), chain=len(lineage), boundary=current)
     found = False
     detached = False
-    for created, identity in sorted(manifest_ids, reverse=True):
+    # Follow the pointer chain in commit order, even after clock adjustments.
+    chain = []
+    cursor = head["publication_id"]
+    while cursor in lineage and len(chain) < len(lineage):
+        chain.append(cursor)
+        cursor = index[cursor]
+    candidates_by_time = [i for _, i in sorted(manifest_ids, reverse=True) if i not in lineage]
+    for identity in [*chain, *candidates_by_time]:
         if identity not in lineage and detached:
             continue
         try:
@@ -492,6 +691,7 @@ def frontier():
                 scoped=True,
                 table_cache_size=0,
             )
+            created = snap.manifest["created_at"]
             refs = snap.manifest["tables"]
             blocked_names = [r["name"] for r in refs if blocked(r)]
             if identity == head["publication_id"]:
@@ -525,60 +725,112 @@ def frontier():
         except Exception as exc:
             reasons["snapshot_" + type(exc).__name__] += 1
     emit("frontier", found=found, detached=detached, latest_individual=best, reasons=reasons)
+    # Delta add actions can identify affected objects and their original sizes.
+    # A size/row-count match alone is never a certificate of identity.
+    if damaged:
+        for location in alternates:
+            targets = {
+                p.relative_to(location).as_posix() for p in damaged if p.is_relative_to(location)
+            }
+            if not targets:
+                continue
+            for log in (location / "_delta_log").glob("*.json"):
+                if not log.stem.isdigit():
+                    continue
+                try:
+                    with log.open("rb") as stream:
+                        for line in stream:
+                            action = json.loads(line)
+                            for key in ("add", "remove"):
+                                record = action.get(key) or {}
+                                rel = unquote(record.get("path", ""))
+                                if rel in targets:
+                                    emit(
+                                        "delta_link",
+                                        path=location / rel,
+                                        version=int(log.stem),
+                                        action=key,
+                                        size=record.get("size"),
+                                        rows=json.loads(record.get("stats") or "{}").get(
+                                            "numRecords"
+                                        ),
+                                    )
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    emit(
+                        "link_unavailable",
+                        table=location.name,
+                        version=int(log.stem),
+                        error=type(exc).__name__,
+                    )
     for ref in head["tables"]:
-        location = within(published, ref["uri"])
-        candidates = (p for p in location.rglob("*.parquet") if "_delta_log" not in p.parts)
-        emit("unfiltered_physical_only", table=ref["name"], **files(candidates, location))
-    emit("diagnostic_only", startup_authorized=False)
-
-
-if sys.argv[1:] == ["frontier"]:
-    frontier()
-    sys.exit(0)
-
-
-for base, dirs, names in os.walk(root, onerror=errors.append):
-    for directory in dirs:
-        if (Path(base) / directory).is_symlink():
-            errors.append("symlink")
-    for name in names:
-        if not name.lower().endswith(".json"):
-            continue
-        path = Path(base) / name
-        count += 1
         try:
-            validate(path)
+            location = within(published, ref["uri"])
+            candidates = (p for p in location.rglob("*.parquet") if "_delta_log" not in p.parts)
+            emit("unfiltered_physical_only", table=ref["name"], **files(candidates, location))
         except Exception as exc:
-            bad.add(path)
-            info = path.lstat()
-            emit(
-                "invalid",
-                file=str(path.relative_to(root)),
-                size=info.st_size,
-                mtime=datetime.fromtimestamp(info.st_mtime, UTC),
-                reason=type(exc).__name__,
-                offset=getattr(exc, "pos", None),
-                sha256=sha(path) if not path.is_symlink() else None,
-            )
-        if count % 50000 == 0:
-            emit("progress", scanned=count, invalid=len(bad))
-emit(
-    "inventory",
-    scanned=count,
-    corrupt=len(bad),
-    pending=pending,
-    backup_markers=len(backups),
-    groups=Counter(p.parent.name for p in bad),
-)
-if bad:
-    dependencies({p.stem for p in bad})
-    names_needed = {p.name for p in bad}
-    copies = Counter(n for _, _, files in os.walk(root) for n in files if n in names_needed)
-    for path in bad:
-        emit("candidates", file=str(path.relative_to(root)), copies=copies[path.name] - 1)
-try:
-    industrial()
-except Exception as exc:
-    errors.append(type(exc).__name__)
-emit("summary", invalid=len(bad), errors=[str(e) for e in errors[:20]])
-sys.exit(1 if bad or errors else 0)
+            errors.append(type(exc).__name__)
+            emit("physical_error", table=ref["name"], error=type(exc).__name__)
+    find_copies((root, storage.silver, storage.exchange), damaged, decode)
+    emit(
+        "diagnostic_only",
+        startup_authorized=False,
+        damaged_paths=len(damaged),
+        scan_errors=len(errors),
+        head_tables_readable=all(tested.get(digest(ref)) for ref in head["tables"]),
+    )
+    if errors:
+        raise ValueError("Incomplete diagnostic; startup prohibited")
+
+
+if __name__ == "__main__":
+    from app.gold.common import digest
+
+    if sys.argv[1:] == ["frontier"]:
+        frontier()
+        sys.exit(0)
+
+    for base, dirs, names in os.walk(root, onerror=errors.append):
+        for directory in dirs:
+            if (Path(base) / directory).is_symlink():
+                errors.append("symlink")
+        for name in names:
+            if not name.lower().endswith(".json"):
+                continue
+            path = Path(base) / name
+            count += 1
+            try:
+                validate(path)
+            except Exception as exc:
+                bad.add(path)
+                info = path.lstat()
+                emit(
+                    "invalid",
+                    file=str(path.relative_to(root)),
+                    size=info.st_size,
+                    mtime=datetime.fromtimestamp(info.st_mtime, UTC),
+                    reason=type(exc).__name__,
+                    offset=getattr(exc, "pos", None),
+                    sha256=sha(path) if not path.is_symlink() else None,
+                )
+            if count % 50000 == 0:
+                emit("progress", scanned=count, invalid=len(bad))
+    emit(
+        "inventory",
+        scanned=count,
+        corrupt=len(bad),
+        pending=pending,
+        backup_markers=len(backups),
+        groups=Counter(p.parent.name for p in bad),
+    )
+    if bad:
+        dependencies({p.stem for p in bad})
+        names_needed = {p.name for p in bad}
+        copies = Counter(n for _, _, files in os.walk(root) for n in files if n in names_needed)
+        for path in bad:
+            emit("candidates", file=str(path.relative_to(root)), copies=copies[path.name] - 1)
+    try:
+        industrial()
+    except Exception as exc:
+        errors.append(type(exc).__name__)
+    emit("summary", invalid=len(bad), errors=[str(e) for e in errors[:20]])
+    sys.exit(1 if bad or errors else 0)
