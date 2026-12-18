@@ -1,0 +1,73 @@
+name: Verified Live image recovery cdd420b
+on:
+  pull_request:
+    paths:
+      - .github/workflows/recover-cdd420b.yml
+      - scripts/*recovery*
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-bundle:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      hash: ${{ steps.seal.outputs.hash }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require the original revision and unchanged application
+        run: |
+          set -eu
+          source=cdd420b14962c1f865185560262da5a37beae2b1
+          git merge-base --is-ancestor "$source" HEAD
+          git diff --exit-code "$source" HEAD -- . ':!.github/workflows/recover-cdd420b.yml' ':!scripts/prepare_recovery_image.py' ':!scripts/check_recovery_delta.py' ':!scripts/live_recovery.ps1'
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: live-image-tar
+          run-id: 50283160241
+          github-token: ${{ github.token }}
+          path: bundle
+      - id: seal
+        run: |
+          python3 scripts/prepare_recovery_image.py
+          echo "hash=$(sha256sum verified/proof.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: verified-live
+          path: verified/
+          compression-level: 0
+          retention-days: 1
+
+  recover-live:
+    needs: verify-bundle
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/develop' && github.run_attempt == '1'
+    runs-on: [self-hosted, Windows, X64, fenix-ingesta]
+    environment: develop
+    concurrency:
+      group: ingesta-deploy-${{ github.repository }}-develop
+      cancel-in-progress: false
+    timeout-minutes: 65
+    env:
+      FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
+      FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
+      PROOF_SHA: ${{ needs.verify-bundle.outputs.hash }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: ./scripts/live_recovery.ps1 -Preflight
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: verified-live
+          path: ${{ runner.temp }}/fenix-verified-${{ github.run_id }}
+      - shell: powershell
+        run: ./scripts/live_recovery.ps1
