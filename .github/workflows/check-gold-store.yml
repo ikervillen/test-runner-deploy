@@ -1,5 +1,11 @@
 name: Check stopped Gold before resuming 50321468561
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      frontier:
+        type: boolean
+        description: Locate readable pins and inspect Silver and disk health (never authorize startup)
+        default: false
 permissions:
   contents: read
 
@@ -35,6 +41,51 @@ jobs:
           $probe = Get-Content -Raw -LiteralPath scripts/check_recovery_delta.py
           $probe | docker --context $context run --rm -i --pull never --read-only --network none --cap-drop ALL --memory 768m --cpus 1 --pids-limit 128 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -e EXPECTED_NATIVE=e84b131c2ee5267684753cbc1b975b8950b66f00437c3964d7c084bed6ee2b37 -e EXPECTED_DEPS=561b5899560f888e55827df886f28804ae8fa2a582e901c4ee65c38fc756a833 --entrypoint python $candidate.Id -B -
           if ($LASTEXITCODE) { throw 'Probe failed' }
-          $audit = Get-Content -Raw -LiteralPath scripts/check_gold_store.py
+          if ('${{ inputs.frontier }}' -ne 'true') {
+            $audit = Get-Content -Raw -LiteralPath scripts/check_gold_store.py
           $audit | docker --context $context run --rm -i --pull never --read-only --network none --cap-drop ALL --memory 1536m --memory-swap 1536m --cpus 1 --pids-limit 128 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -e RAYON_NUM_THREADS=1 -e TOKIO_WORKER_THREADS=2 --mount "type=volume,source=$volumeName,target=/gold,readonly" --entrypoint python $candidate.Id -B -
           if ($LASTEXITCODE) { throw 'Store not cleared for startup' }
+            return
+          }
+          try {
+            Get-Volume -DriveLetter C | Select-Object DriveLetter,HealthStatus,FileSystem,SizeRemaining
+            Get-PhysicalDisk | Group-Object HealthStatus,OperationalStatus | Select-Object Name,Count
+          } catch { Write-Host 'Storage health not accessible' }
+          try {
+            $filter = @{ LogName='System'; Level=1,2,3; StartTime=(Get-Date).AddDays(-7) }
+            $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | Where-Object {
+                $_.ProviderName -match 'disk|ntfs|storport|storahci|stornvme|WHEA|volmgr|VHDMP|Lxss|WSL|volsnap|iaStor'
+            })
+            Write-Host "Storage system events last 7 days: $($events.Count)"
+            $events | Group-Object ProviderName,Id | ForEach-Object {
+              Write-Host "$($_.Name) count=$($_.Count) latest=$($_.Group[0].TimeCreated.ToUniversalTime().ToString('o'))"
+            }
+          } catch { Write-Host "Event query unavailable or empty: $($_.FullyQualifiedErrorId)" }
+          try {
+            $running = @(wsl.exe --list --running --quiet | ForEach-Object { ($_ -replace [char]0,'').Trim() })
+            if ($running -contains 'docker-desktop') {
+              $kernel = @(wsl.exe -d docker-desktop -u root --exec dmesg)
+              if ($LASTEXITCODE -ne 0 -or !$kernel.Count) { throw 'No dmesg' }
+              foreach ($pattern in @('EXT4-fs (error|warning)|JBD2.*(error|abort)','I/O error|blk_update_request|Buffer I/O|critical medium error','corrupt|read-only filesystem|remounting filesystem read-only')) {
+                Write-Host "WSL $pattern count=$(@($kernel -match $pattern).Count)"
+              }
+            } else { Write-Host 'No running docker-desktop distro; kernel not inspected' }
+          } catch { Write-Host 'WSL kernel query unavailable' }
+          $mounts = @()
+          foreach ($kind in @('silver','exchange')) {
+            $match = @($workers['ingesta-live'].Mounts | Where-Object {
+              $_.Destination -ceq "/pipelines/live/$kind" -and $_.Type -ceq 'volume'
+            })
+            if ($match.Count -ne 1 -or !$match[0].Name) { throw "Unknown $kind volume" }
+            $v = $match[0].Name
+            Invoke-Engine volume inspect $v | Out-Null
+            foreach ($id in @(Invoke-Engine ps -q --filter "volume=$v")) {
+              $instance = @(((Invoke-Engine inspect $id) -join "`n" | ConvertFrom-Json))[0]
+              if (@($instance.Mounts | Where-Object { $_.Name -ceq $v -and $_.RW }).Count) { throw "$kind writer active" }
+            }
+            $mounts += @('--mount',"type=volume,source=$v,target=/$kind,readonly")
+          }
+          $audit = Get-Content -Raw -LiteralPath scripts/check_gold_store.py
+          $audit | docker --context $context run --rm -i --pull never --read-only --network none --cap-drop ALL --memory 1536m --memory-swap 1536m --cpus 1 --pids-limit 128 --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -e RAYON_NUM_THREADS=1 -e TOKIO_WORKER_THREADS=2 --mount "type=volume,source=$volumeName,target=/gold,readonly" @mounts --entrypoint python $candidate.Id -B - frontier
+          if ($LASTEXITCODE) { throw 'Read-only frontier failed' }
+          Assert-Free 0
