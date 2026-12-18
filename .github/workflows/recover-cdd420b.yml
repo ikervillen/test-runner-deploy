@@ -22,12 +22,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.12'
       - name: Require the original revision and unchanged application
         run: |
           set -eu
           source=cdd420b14962c1f865185560262da5a37beae2b1
           git merge-base --is-ancestor "$source" HEAD
-          git diff --exit-code "$source" HEAD -- . ':!.github/workflows/recover-cdd420b.yml' ':!scripts/prepare_recovery_image.py' ':!scripts/check_recovery_delta.py' ':!scripts/live_recovery.ps1' ':!scripts/check_gold_store.py' ':!.github/workflows/check-gold-store.yml'
+          # Bind the CI-only interpreter change to its exact reviewed blob.
+          test "$(git rev-parse HEAD:.github/workflows/independent.yml)" = "c157dd26ab94c312b2a5dc32701715a1901ee919"
+          git diff --exit-code "$source" HEAD -- . ':!.github/workflows/independent.yml' ':!.github/workflows/recover-cdd420b.yml' ':!scripts/prepare_recovery_image.py' ':!scripts/check_recovery_delta.py' ':!scripts/live_recovery.ps1' ':!scripts/check_gold_store.py' ':!.github/workflows/check-gold-store.yml'
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           name: live-image-tar
@@ -36,7 +41,7 @@ jobs:
           path: bundle
       - id: seal
         run: |
-          python3 scripts/prepare_recovery_image.py
+          python scripts/prepare_recovery_image.py
           echo "hash=$(sha256sum verified/proof.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: github.event_name == 'workflow_dispatch'

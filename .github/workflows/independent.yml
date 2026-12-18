@@ -19,6 +19,8 @@ permissions:
   contents: read
 
 env:
+  UV_PYTHON: '3.12'
+  UV_PYTHON_DOWNLOADS: never
   FRONTEND_CONTEXT_COMMIT: 6dba0c1eec962606226578a5d2554fce51910cf5
   GOLD_CONTEXT_COMMIT: 9dcf1050a89a0b1250182437a2aced48f2f91fe7
   GOLD_SOURCE_COMMIT: ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
@@ -89,7 +91,10 @@ jobs:
           uv run --locked --extra gold mypy
       - name: Real Gold publications and cross-lane metrics with native contracts
         working-directory: .quality-context
-        run: uv run --locked --python 3.12 --extra gold --with-editable .. python -m pytest backend/tests --tb=short -q --junitxml=independent-gold.xml
+        env:
+          # Use the checked-out Ingesta sources with Gold's locked runtime, as in the image.
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: uv run --locked --python 3.12 --extra gold python -m pytest backend/tests --tb=short -q --junitxml=independent-gold.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         if: always()
         with:
@@ -135,6 +140,7 @@ jobs:
           # Match the deployed read-only root plus writable, ephemeral scratch mount.
           candidate=(docker run --rm --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,noexec,nosuid,size=64m)
           "${candidate[@]}" "$image" --help
+          "${candidate[@]}" -i --entrypoint python "$image" -B - < scripts/check_recovery_delta.py
           "${candidate[@]}" --entrypoint python "$image" -m app.gold.independent_runtime --help
           "${candidate[@]}" --entrypoint python "$image" -m app.gold recover-storage --help
           "${candidate[@]}" --entrypoint python "$image" -m app.gold.evidence_storage --help

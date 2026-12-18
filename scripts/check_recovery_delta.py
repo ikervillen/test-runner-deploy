@@ -3,7 +3,9 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
+from importlib.metadata import version
 from pathlib import Path
 
 
@@ -44,7 +46,21 @@ def smoke():
 
     from ingesta_delta_lake.pipeline_runtime import PipelineWorker
 
-    if deltalake.__version__ != "1.6.6" or not Worker or not PipelineWorker:
+    if sys.version_info[:2] != (3, 12):
+        raise RuntimeError(f"Unexpected Python: {sys.version}")
+    # Production locks at cdd420b / 9dcf105. The image has no lockfiles at runtime.
+    expected = {
+        "deltalake": "1.6.6",
+        "pyarrow": "23.0.1",
+        "portalocker": "3.2.0",
+        "tzdata": "2026.6",
+        "ijson": "3.6.0",
+        "arro3-core": "0.9.1",
+    }
+    installed = {key: version(key) for key in expected}
+    if installed != expected:
+        raise RuntimeError(f"Unexpected shared dependencies: {installed}")
+    if deltalake.__version__ != expected["deltalake"] or not Worker or not PipelineWorker:
         raise RuntimeError("Unexpected runtime")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         uri = tmp + "/probe"

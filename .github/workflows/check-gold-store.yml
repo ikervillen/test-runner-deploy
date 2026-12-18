@@ -4,6 +4,11 @@ on:
     paths:
       - .github/workflows/check-gold-store.yml
       - scripts/check_gold_store.py
+      - Dockerfile*
+      - uv.lock
+      - pyproject.toml
+      - .python-version
+      - .github/workflows/independent.yml
   workflow_dispatch:
     inputs:
       frontier:
@@ -35,9 +40,26 @@ jobs:
         run: |
           python -m pip install uv==0.11.6
           export PYTHONPATH="$PWD/backend:$PWD/..:$PWD/../src"
-          uv run --locked --extra gold --with-editable .. python - <<'PY'
-          import io, json, shutil, tempfile
+          # The pinned context has its own .python-version. Never resolve a second
+          # editable overlay: Ingesta is already on PYTHONPATH, as in the shared image.
+          export UV_PYTHON_DOWNLOADS=never
+          uv run --locked --python 3.12 --no-dev --extra gold python - <<'PY'
+          import sys, tomllib
+          from importlib.metadata import version
           from pathlib import Path
+
+          assert sys.version_info[:2] == (3, 12), sys.version
+          shared = {"deltalake", "pyarrow", "portalocker", "tzdata", "ijson", "arro3-core"}
+          installed = {key: version(key) for key in shared}
+          for path in (Path("uv.lock"), Path("../uv.lock")):
+              packages = tomllib.loads(path.read_text(encoding="utf-8"))["package"]
+              locked = {(p["name"], p["version"]) for p in packages if p["name"] in shared}
+              assert locked == set(installed.items()), (path, installed, locked)
+          bases = {line.split()[1] for name in ("Dockerfile", "Dockerfile.independent", "Dockerfile.gold-export")
+                   for line in Path("..", name).read_text().splitlines() if line.startswith("FROM ")}
+          assert len(bases) == 1 and next(iter(bases)).startswith("python:3.12."), bases
+          print("Validated runtime", sys.version, installed)
+          import io, json, shutil, tempfile
           from contextlib import redirect_stdout
 
           import pyarrow as pa
