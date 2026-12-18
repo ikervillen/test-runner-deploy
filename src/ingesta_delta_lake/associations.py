@@ -14,7 +14,7 @@ from .common import IntegrityError, digest, parse_int64
 
 CONTRACT = "asignacion_produccion_ramal_v2"
 RULE = "temporal_assignment_v2"
-AR_ATTRIBUTION_RULE = "ar-reference-scope-v1"
+AR_ATTRIBUTION_RULE = "ar-reference-scope-v2"
 ACCEPTED_STATUSES = frozenset(
     {
         "ASSIGNED",
@@ -262,6 +262,18 @@ def ar_productions(bundle, row):
             for z in zones
         ):
             result.append(identity)
+        elif (
+            zone == "ZC"
+            and row["FECHA_OFF"] is not None
+            and any(
+                z["FECHA_OFF"] is not None
+                and z["FECHA_ON"] <= row["FECHA_ON"] < z["FECHA_OFF"] < row["FECHA_OFF"]
+                for z in zones
+            )
+        ):
+            # A late closure cannot erase the exposure during the accredited
+            # hot-side production. Gold already clips exposure to that zone.
+            outgoing.append(identity)
         elif ar_end_overrun(bundle, row, identity) is not None:
             outgoing.append(identity)
     # A concurrent tandem half with the same model cannot hide an outgoing match.
