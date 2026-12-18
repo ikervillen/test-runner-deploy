@@ -1233,6 +1233,7 @@ def export(
                     cursor = (
                         recovery.document.get("older_retry_before")
                         if recovery
+                        and recovery.document.get("ar_attribution_rule") == ar_attribution_rule
                         and (
                             coverage_owner is None
                             or recovery.document.get("coverage_rule") == COVERAGE_RULE
@@ -1275,10 +1276,7 @@ def export(
                         )
                         # Old work has its own small allocation after the current hour.
                         after = None
-                        if (
-                            recovery
-                            and recovery.document.get("older_retry_before") == upper.isoformat()
-                        ):
+                        if cursor == upper.isoformat() and recovery is not None:
                             after = recovery.document.get("older_retry_after")
                         discovered = recover_closures(
                             visible,

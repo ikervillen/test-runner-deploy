@@ -390,7 +390,13 @@ def retry_closures(
         coverage_reasons = reasons & (RETRY_REASONS | COMPONENT_COVERAGE_REASONS.keys())
         if older and not (
             coverage_reasons
-            or (ar_changed and (row["estado"] == "READY" or reasons & AR_REVIEW_REASONS))
+            or (
+                ar_changed
+                and (
+                    row["estado"] == "READY"
+                    or reasons & (AR_REVIEW_REASONS | {"PENDING_PRODUCTION"})
+                )
+            )
         ):
             continue
         revised = ar_changed(row, window) if ar_changed else False
@@ -497,11 +503,15 @@ def _ar_by_production(rows, decisions):
     return result
 
 
-def _ar_window(rows, categories, window, rule=None):
+def _ar_window(rows, categories, window, rule=None, *, composition=None):
+    root = (composition or {}).get(window.production_id, {}).get("root", {})
+    zc_end = datetime.fromisoformat(root["FECHA_OFF"]) if root.get("FECHA_OFF") else None
     relevant = []
     for key, row, decision in rows:
         left = max(window.start, row["FECHA_ON"])
         right = min(window.cutoff, row["FECHA_OFF"] or window.cutoff)
+        if zc_end is not None and decision["zone"] == "ZC":
+            right = min(right, zc_end)
         if left < right:
             relevant.append(
                 (
@@ -515,6 +525,18 @@ def _ar_window(rows, categories, window, rule=None):
                 )
             )
     return sorted(relevant)
+
+
+def _contains_attribution_window(document, window):
+    active = document.get("attribution_window")
+    if not active:
+        return True  # Legacy full evidence did not carry an explicit window.
+    ranges = [active, *((left, cut) for _, left, _, cut in document.get("retry_closures", ()))]
+    return any(
+        datetime.fromisoformat(left) <= window.start
+        and window.cutoff <= datetime.fromisoformat(right)
+        for left, right in ranges
+    )
 
 
 def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=None, warnings=None):
@@ -577,7 +599,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
             return False
         key = digest(
             [
-                "ar-window-v4",
+                "ar-window-v5",
                 document.get("ar_attribution_rule"),
                 window.identity,
                 window.cutoff,
@@ -612,6 +634,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
                 and old_rule == document.get("ar_unit_rule")
                 and prior.document.get("ar_attribution_rule") == document.get("ar_attribution_rule")
                 and not legacy_coverage
+                and _contains_attribution_window(prior.document, window)
             ):
                 return False
             try:
@@ -633,7 +656,13 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
                     end=plan_bounds[1].isoformat(),
                 )
                 return False
-            prior_events = _ar_window(assigned[window.production_id], pinned, window, old_rule)
+            prior_events = _ar_window(
+                assigned[window.production_id],
+                pinned,
+                window,
+                old_rule,
+                composition=prior.document.get("bundle", {}).get("catalog_composition"),
+            )
             before = digest(prior_events)
             # Prior workers could publish a zero although the pinned AR intake was blocked.
             requires_review = (
@@ -662,6 +691,7 @@ def ar_revisions(root, visible, document, current, cutoff, budget, *, bounds=Non
             document["ar_categories"],
             window,
             document.get("ar_unit_rule"),
+            composition=document.get("bundle", {}).get("catalog_composition"),
         )
         fingerprint = digest(after)
         if before == fingerprint and not requires_review:

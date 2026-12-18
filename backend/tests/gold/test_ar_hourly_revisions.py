@@ -218,6 +218,120 @@ def test_corrupt_historical_ar_baseline_isolated_without_accepting_bad_current_b
     assert restored(broken_scope, window)
 
 
+def test_av21_recovers_pending_and_ready_hours_for_the_same_zc_ar(tmp_path):
+    from app.gold.metrics import ar_bases
+    from app.gold.silver_coverage import COVERAGE_RULE
+
+    day = datetime(2026, 12, 18)
+    change = day.replace(hour=6, minute=7)
+    event = dict(
+        _event(),
+        COD_AR=41,
+        CAVIDAD="6F",
+        MODELO="2310/577",
+        FECHA_ON=datetime(2026, 12, 16, 7, 11, 9),
+        FECHA_OFF=day.replace(hour=7, minute=18, second=8),
+    )
+    identity = "fenix-production-v1:AIALA:AV21:1557"
+    production = {
+        "id_produccion": identity,
+        "origen_fenix": "AV21",
+        "fecha_inicio_zc": datetime(2026, 12, 16, 6),
+        "fecha_fin_zc": change,
+    }
+    accepted = {**_decision(event, identity), "zone": "ZC"}
+    pending = {**accepted, "status": "PENDING_PRODUCTION", "productions": []}
+    old = {
+        "ar_pin": "old",
+        "ar_categories": {"41": "Menor"},
+        "coverage_rule": COVERAGE_RULE,
+        "score_config_id": "original",
+        "ar_attribution_rule": "ar-reference-scope-v1",
+    }
+    ar = pa.Table.from_pylist([event])
+    decisions = pa.Table.from_pylist([pending])
+    pins = [
+        save(tmp_path / "inputs", old, {"LISTA_AR": rows, "observation_assignments": assignments})
+        for rows, assignments in ((ar, decisions), (ar.slice(0, 0), decisions.slice(0, 0)))
+    ]
+    ends = [day.replace(hour=hour) for hour in (2, 3, 4, 5)]
+    windows = [Window(identity, "HOUR", end - HOUR, end, end) for end in ends]
+
+    class Visible:
+        def rows(self, name, **options):
+            if name == "productions":
+                return [production]
+            return [
+                {
+                    "scope_id": w.identity,
+                    "id_produccion": identity,
+                    "origin": "AV21",
+                    "period_start": w.start,
+                    "period_end": w.end,
+                    "estado": "WAITING_DEPENDENCY" if i % 2 == 0 else "READY",
+                    "reason_code": "AR_SOURCE_COVERAGE_PENDING" if i % 2 == 0 else None,
+                    "evidence_reference": pins[i % 2].publication_id,
+                }
+                for i, w in enumerate(windows)
+            ]
+
+    visible = Visible()
+    bounds = day.replace(hour=1), ends[-1]
+    now = day.replace(hour=16)
+    doc = {
+        **old,
+        "ar_pin": "new",
+        "ar_attribution_rule": "ar-reference-scope-v2",
+        "legacy_ar_categories": {},
+        "bundle": {"catalog_composition": {identity: {"root": {"FECHA_OFF": change.isoformat()}}}},
+    }
+    review = ar_revisions(
+        tmp_path,
+        visible,
+        doc,
+        lambda _: ([event], [accepted]),
+        now,
+        1000,
+        bounds=bounds,
+    )
+    retries = retry_closures(
+        visible,
+        [],
+        now,
+        1000,
+        older=bounds,
+        ar_changed=review,
+        ar_only=True,
+        ar_observed=lambda _: True,
+    )
+    assert [row[-1] for row in retries] == [end.isoformat() for end in ends]
+
+    fact = {
+        "id_produccion": identity,
+        "zona": "ZC",
+        "fecha_on": event["FECHA_ON"],
+        "fecha_off": event["FECHA_OFF"],
+        "cavidad": "6F",
+        "categoria": "Menor",
+        "codigo_defecto": "41",
+        "grupo_dar": None,
+    }
+    capacity = {
+        "id_produccion": identity,
+        "estado_capacidad": "CONFIRMED",
+        "vigente_desde": production["fecha_inicio_zc"],
+        "vigente_hasta": None,
+        "cavidades_asignadas": 24,
+    }
+    for start, minutes in [(w.start, 60) for w in windows] + [
+        (day.replace(hour=6), 7),
+        (day.replace(hour=7), 0),
+    ]:
+        window = Window(identity, "HOUR", start, start + HOUR, start + HOUR)
+        details = ar_bases([fact, fact], [capacity], window, production=production)
+        assert sum(row["tiempo_afectado_us"] for row in details["amounts"]) == minutes * 60_000_000
+
+
 def test_official_mdl_catalog_overrides_legacy_conflicts_and_retains_other_configuration(tmp_path):
     expected = {
         "17": "Menor",
