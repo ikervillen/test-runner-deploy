@@ -187,15 +187,18 @@ def smoke(image, gold_context):
                 published = probe(
                     "gold-live",
                     dedent(f"""
+                        from pathlib import Path
+
                         from app.gold.publications import Snapshot
 
                         published = Snapshot.open(
-                            '/pipelines/live/gold/published', require_gold_contract=True
+                            Path('/pipelines/live/gold/published'), require_gold_contract=True
                         )
                         tables = {GOLD_TABLES!r}
                         for name in tables:
                             published.rows(name)
-                        raise SystemExit(0 if published.rows('quality_scores') else 1)
+                        scopes = published.rows('publication_scope_status')
+                        raise SystemExit(0 if scopes else 1)
                     """),
                 )
                 if published:
@@ -233,8 +236,8 @@ def smoke(image, gold_context):
                     assert app
                     for name in tables:
                         live.rows(name)
-                    scores = live.rows("quality_scores")
-                    assert scores
+                    assert live.rows("publication_scope_status")
+                    live.rows("quality_scores")
                     expected = json.loads(
                         VERSIONED_AR_SEVERITY.read_text(encoding="utf-8")
                     )["defect_categories"]
