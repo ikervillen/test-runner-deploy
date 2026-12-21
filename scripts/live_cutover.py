@@ -197,6 +197,16 @@ def run(root, deadline):
             while not envelope(root)[1].get("business_history"):
                 budget()
                 result = history.advance(root, seconds=45)
+                print(
+                    json.dumps(
+                        {
+                            "history": result.get("status"),
+                            "verified": result.get("verified"),
+                            "next_hour": result.get("next_hour"),
+                        }
+                    ),
+                    flush=True,
+                )
                 if result["status"] == "ARCHIVE_CATCHUP":
                     budget()
                     result = finish_archive(
