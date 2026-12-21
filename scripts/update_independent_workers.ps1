@@ -71,7 +71,7 @@ function Assert-WindowsDiskReserve {
     if (!$GuardWindowsDisk) { return }
     $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
     Write-Output "Windows C: free_bytes=$free"
-    if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
+    if ($free -le 5GB) { throw 'Windows C: reached the 5 GiB reserve.' }
 }
 
 function Get-FrontendBinding($Backend) {

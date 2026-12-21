@@ -113,15 +113,16 @@ jobs:
           overwrite: true
 
   recover-migrate:
-    needs: publish-live
+    needs: [prepare-image, publish-live]
     runs-on: [self-hosted, Windows, X64, fenix-ingesta]
     environment: develop
-    timeout-minutes: 90
+    timeout-minutes: 300
     concurrency:
       group: ingesta-deploy-${{ github.repository }}-develop
       cancel-in-progress: false
     env:
       FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
+      FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -136,28 +137,12 @@ jobs:
           ref: ${{ env.RESTORED_GOLD_COMMIT }}
           path: .gold-installed
           persist-credentials: false
-      - name: Recover storage and migrate Gold to the six industrial tables
-        shell: powershell
-        run: ./scripts/recover_migrate_live.ps1
-
-  deploy-live:
-    needs: [publish-live, recover-migrate]
-    runs-on: [self-hosted, Windows, X64, fenix-ingesta]
-    environment: develop
-    timeout-minutes: 90
-    concurrency:
-      group: ingesta-deploy-${{ github.repository }}-develop
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
       - name: Report physical Windows storage before downloading the rollout
         shell: powershell
         run: |
           $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
           Write-Output "Windows C: free_bytes=$free"
-          if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
+          if ($free -le 5GB) { throw 'Windows C: reached the 5 GiB reserve' }
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           pattern: live-image-*
@@ -166,13 +151,12 @@ jobs:
       - name: Deploy the validated Live services
         shell: powershell
         env:
-          FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
-          FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
           IMAGE: ${{ needs.publish-live.outputs.digest }}
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP "fenix-image-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           try {
-            ./scripts/update_independent_workers.ps1 -ApplicationLive -IncludeIngestion -CorporateLan `
+            ./scripts/recover_migrate_live.ps1
+            ./scripts/update_independent_workers.ps1 -GuardWindowsDisk -ApplicationLive -IncludeIngestion -CorporateLan `
               -Bundle $bundle -Image $env:IMAGE -Revision $env:GITHUB_SHA -GoldRevision $env:GOLD_CONTEXT_COMMIT
           } finally {
             Remove-Item -LiteralPath (Join-Path $bundle 'image.tar.gz'), (Join-Path $bundle 'image.json') -ErrorAction SilentlyContinue
