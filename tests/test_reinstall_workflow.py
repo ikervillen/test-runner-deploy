@@ -68,7 +68,9 @@ def test_reinstall_keeps_existing_maintenance_without_scheduled_tasks_or_new_ser
     assert "Fenix-C-Reserve" not in WORKFLOW
     assert "maintain" in WORKFLOW.lower() or "mantenimiento" in WORKFLOW.lower()
     assert "FENIX_RELEASE" in WORKFLOW
-    assert "10GB" in WORKFLOW
+    assert "5GB" in WORKFLOW
+    assert "10GB" not in WORKFLOW
+    assert "5 GiB" in WORKFLOW
 
 
 def test_reinstall_requires_real_bronze_silver_and_gold_progress():

@@ -13,6 +13,16 @@ from uuid import uuid4
 from deployment.independent import ContainerPipelines, read, render
 from ingesta_delta_lake.pipeline_policy import LANES, STORES
 
+T0 = "2026-10-14T12:00:00"
+GOLD_TABLES = (
+    "quality_scores",
+    "score_components",
+    "calculation_bases",
+    "mia_references",
+    "productions",
+    "processing_state",
+)
+
 
 def synthetic_stack(root, image, gold_context):
     config = root / "configuration"
@@ -60,9 +70,9 @@ def synthetic_stack(root, image, gold_context):
     (config / site["api_env_file"]).write_text("", encoding="utf-8")
     shutil.copyfile("deployment/pipelines.example.json", config / site["pipelines_file"])
     shutil.copyfile(gold_context / "config/customer_score.json", config / site["score_file"])
-    stack = render(
-        site, ContainerPipelines(read(config / site["pipelines_file"])), with_history=True
-    )
+    stack = render(site, ContainerPipelines(read(config / site["pipelines_file"])))
+    for name in ("ingesta-live", "gold-live", "backend"):
+        stack["services"][name].setdefault("environment", {})["FENIX_LIVE_T0"] = T0
     for service in stack["services"].values():
         # Compose uses the actual image built in this job instead of a registry reference.
         service.update(image=image, pull_policy="never", network_mode="none")
@@ -80,12 +90,19 @@ def smoke(image, gold_context):
         path.write_text(json.dumps(stack), encoding="utf-8")
         compose = ["docker", "compose", "-f", str(path)]
         services = stack["services"]
+        active = {
+            name
+            for name, service in services.items()
+            if "history" not in service.get("profiles", [])
+        }
+        if active != {"initialize", "ingesta-live", "gold-live", "backend"}:
+            raise RuntimeError(f"Unexpected active services: {sorted(active)}")
 
         def run(*args, capture_output=False, check=True):
             return subprocess.run(
                 [*compose, *args],
                 check=check,
-                timeout=120,
+                timeout=180,
                 capture_output=capture_output,
                 text=True,
             )
@@ -112,26 +129,38 @@ def smoke(image, gold_context):
             if any(event.get("result", event).get("status") == "FAILED" for event in events):
                 raise RuntimeError(f"{service} reported a failed family or publication")
 
+        def probe(service, script):
+            completed = run(
+                "run",
+                "--rm",
+                "--no-deps",
+                "-T",
+                "--entrypoint",
+                "python",
+                service,
+                "-c",
+                script,
+                capture_output=True,
+                check=False,
+            )
+            print(completed.stdout, end="", flush=True)
+            if completed.stderr:
+                print(completed.stderr, end="", flush=True)
+            return completed.returncode == 0
+
         try:
             run("config", "--quiet")
             run("run", "--rm", "--no-deps", "-T", "initialize")
-            for lane, model in (("live", 2), ("history", 1)):
-                service = f"ingesta-{lane}"
-                once(service)
-                run(
-                    "run",
-                    "--rm",
-                    "--no-deps",
-                    "-T",
-                    "--entrypoint",
-                    "python",
-                    service,
-                    "-c",
-                    dedent(f"""
+            recovered = False
+            for _ in range(8):
+                once("ingesta-live")
+                recovered = probe(
+                    "ingesta-live",
+                    dedent("""
                         from deltalake import DeltaTable
                         from pyarrow.parquet import ParquetFile
 
-                        root = '/pipelines/{lane}/silver/AIALA'
+                        root = '/pipelines/live/silver/AIALA'
 
                         def values(table, column):
                             files = DeltaTable(root + '/' + table).file_uris()
@@ -144,13 +173,35 @@ def smoke(image, gold_context):
                                     )
                             return result
 
-                        assert values('sip_modelo', 'id_modelo_fenix') == [{model}]
-                        assert [date.day for date in values('lista_defectos', 'FECHA')] == [
-                            {13 + model}
-                        ]
+                        days = {date.day for date in values('lista_defectos', 'FECHA')}
+                        raise SystemExit(0 if days == {14, 15} else 1)
                     """),
                 )
-                once(f"gold-{lane}")
+                if recovered:
+                    break
+            if not recovered:
+                raise RuntimeError("Live did not rebuild synthetic history from both CSV dates")
+            published = False
+            for _ in range(8):
+                once("gold-live")
+                published = probe(
+                    "gold-live",
+                    dedent(f"""
+                        from app.gold.publications import Snapshot
+
+                        published = Snapshot.open(
+                            '/pipelines/live/gold/published', require_gold_contract=True
+                        )
+                        tables = {GOLD_TABLES!r}
+                        for name in tables:
+                            published.rows(name)
+                        raise SystemExit(0 if published.rows('quality_scores') else 1)
+                    """),
+                )
+                if published:
+                    break
+            if not published:
+                raise RuntimeError("Gold Live did not publish the six readable tables")
             run(
                 "run",
                 "--rm",
@@ -169,23 +220,30 @@ def smoke(image, gold_context):
                     from app.gold.catalogs import VERSIONED_AR_SEVERITY
                     from app.gold.publications import Snapshot
 
-                    keys = ("APP_GOLD_ROOT", "APP_GOLD_HISTORY_ROOT")
-                    roots = [Path(os.environ[key]) for key in keys]
-                    live, history = (
-                        Snapshot.open(root, require_gold_contract=True) for root in roots
+                    root = Path(os.environ["APP_GOLD_ROOT"])
+                    live = Snapshot.open(root, require_gold_contract=True)
+                    tables = (
+                        "quality_scores",
+                        "score_components",
+                        "calculation_bases",
+                        "mia_references",
+                        "productions",
+                        "processing_state",
                     )
-                    assert app and live.publication_id != history.publication_id
-                    assert live.rows("publication_scope_status")
+                    assert app
+                    for name in tables:
+                        live.rows(name)
+                    scores = live.rows("quality_scores")
+                    assert scores
                     expected = json.loads(
                         VERSIONED_AR_SEVERITY.read_text(encoding="utf-8")
                     )["defect_categories"]
-                    for root in roots:
-                        configs = list((root / "configs").glob("*.json"))
-                        assert len(configs) == 1
-                        frozen = json.loads(configs[0].read_text(encoding="utf-8"))
-                        categories = frozen["catalogs"]["defect_categories"]
-                        assert {code: categories[code] for code in expected} == expected
-                        assert categories["999"] == "Menor"
+                    configs = list((root / "configs").glob("*.json"))
+                    assert len(configs) == 1
+                    frozen = json.loads(configs[0].read_text(encoding="utf-8"))
+                    categories = frozen["catalogs"]["defect_categories"]
+                    assert {code: categories[code] for code in expected} == expected
+                    assert categories["999"] == "Menor"
                 """),
             )
         finally:

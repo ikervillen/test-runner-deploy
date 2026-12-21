@@ -37,51 +37,10 @@ from .runtime import atomic_json
 from .sources import SILVER_EXPORTS
 from .workers import PHASES, run_phase
 
-# Reserve one overdue source batch after three ordinary dispatches.
-_LIVE_BACKLOG_CREDIT = 3
-_LIVE_BACKLOG_SETTING = "live_dispatch_backlog_v1"
 _LIVE_FIRST = (*LIVE_SLOT_FAMILIES, "LISTA_AR")
 
 # Exact contract registry of fea4e490, before the additive MIA catalog change.
 _PRE_MIA_CONTRACTS = "c11c125685a7c2f6e21701d458461d19050dfe96562f15568002fa87b67992e2"
-
-
-class _LiveBacklog:
-    def __init__(self, intake):
-        self.intake = intake
-        stored = json.loads(intake.setting(_LIVE_BACKLOG_SETTING) or "{}")
-        self.credit = stored.get("credit", 0)
-        self.served = stored.get("served", [])
-        self.active = None
-
-    def choose(self, candidates):
-        if self.active or self.credit < _LIVE_BACKLOG_CREDIT or not candidates:
-            return None
-        order = {family: position for position, family in enumerate(self.served)}
-        return min(
-            candidates,
-            key=lambda cfg: (order.get(cfg.family, -1), cfg.processing_window[0], cfg.family),
-        )
-
-    def dispatched(self, config, *, reserved):
-        if not config.intake_ids:
-            return
-        if reserved:
-            self.active = config.family
-            self.credit = 0
-            self.served = [family for family in self.served if family != config.family]
-            self.served.append(config.family)
-        elif self.credit < _LIVE_BACKLOG_CREDIT:
-            self.credit += 1
-        else:
-            return
-        self.intake.set(
-            _LIVE_BACKLOG_SETTING, canonical({"credit": self.credit, "served": self.served})
-        )
-
-    def completed(self, family):
-        if self.active == family:
-            self.active = None
 
 
 def prospective(lanes, policy, t0):
@@ -783,7 +742,6 @@ class PipelineWorker:
         derived = set(CONTRACTS) - SILVER_EXPORTS
         dirty_since = {family: time.monotonic() for family in families}
         history_revision = None
-        backlog = _LiveBacklog(intake) if self.lane == "live" else None
         with ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix=self.lane) as pool:
             while not self.stop.is_set():
                 began = time.monotonic()
@@ -835,8 +793,6 @@ class PipelineWorker:
                         ),
                     )
                     del active[family]
-                    if backlog is not None:
-                        backlog.completed(family)
                     if result.get("remaining_versions", 0) or (
                         result.get("status") == "FAILED" and not cfg.scheduled_lot_attempt
                     ):
@@ -874,12 +830,24 @@ class PipelineWorker:
                 if self.lane == "live" and "LISTA_AR" in families and "LISTA_AR" not in active:
                     self.release_ar_references(intake)
                 ready = []
+                current_pending = bool(window) and any(
+                    intake.pending(family, 1, window=window, include_untimed=False)
+                    for family in families
+                )
                 for family in families:
                     if family in active or retry_at.get(family, 0) > time.monotonic():
                         continue
                     cfg = self.selected_config(
                         intake, family, window, reviews_only=family in reviews
                     )
+                    if (
+                        current_pending
+                        and cfg.intake_ids
+                        and cfg.processing_window
+                        and window
+                        and cfg.processing_window[0] < window.start.isoformat()
+                    ):
+                        continue
                     if cfg.intake_ids or family in dirty:
                         first_seen = dirty_since.setdefault(family, time.monotonic())
                         overdue = time.monotonic() - first_seen
@@ -902,33 +870,7 @@ class PipelineWorker:
                                 cfg,
                             )
                         )
-                normal = [entry[-1] for entry in sorted(ready)]
-                reserved = None
-                if (
-                    backlog is not None
-                    and not backlog.active
-                    and backlog.credit >= _LIVE_BACKLOG_CREDIT
-                    and window is not None
-                    and len(active) < self.parallel
-                ):
-                    eligible = set(active) | {cfg.family for cfg in normal if cfg.intake_ids}
-                    delayed = [
-                        self.selected_config(
-                            intake, family, window, reviews_only=family in reviews, backlog=True
-                        )
-                        for family in families
-                        if family in eligible and family in SILVER_EXPORTS
-                    ]
-                    chosen = backlog.choose([cfg for cfg in delayed if cfg.intake_ids])
-                    # Keep the reservation for the next family while its ordinary
-                    # batch runs. Other families continue using Live capacity.
-                    if chosen is not None and chosen.family not in active:
-                        reserved = chosen
-                        normal = [
-                            reserved,
-                            *(cfg for cfg in normal if cfg.family != reserved.family),
-                        ]
-                for cfg in normal:
+                for cfg in (entry[-1] for entry in sorted(ready)):
                     if len(active) >= self.parallel:
                         break
                     if (
@@ -940,8 +882,6 @@ class PipelineWorker:
                     dirty.discard(cfg.family)
                     dirty_since.pop(cfg.family, None)
                     intake.lots.claim(cfg.intake_ids, self.policy, datetime.now(UTC))
-                    if backlog is not None:
-                        backlog.dispatched(cfg, reserved=cfg is reserved)
                     active[cfg.family] = pool.submit(self.transform, cfg, executor), cfg
                 if len(active) < self.parallel:
                     cfg = self.maintenance_config(intake, active, dirty, reviews)

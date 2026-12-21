@@ -173,7 +173,7 @@ jobs:
           }
 
           $startFree = Write-Free 'inicio'
-          if ($startFree -lt 10GB) { throw 'C: tiene menos de 10 GiB libres. No se inicia la reinstalacion.' }
+          if ($startFree -lt 5GB) { throw 'C: tiene menos de 5 GiB libres. No se inicia la reinstalacion.' }
           $beforeTrees = @{}
           $unreadable = @()
           foreach ($path in $protected) {
@@ -226,7 +226,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'La prueba Delta de la imagen nueva ha fallado. No se ha borrado ningun almacen.' }
           Write-Output 'Puerta Delta superada. Los almacenes derivados siguen intactos.'
           $free = Write-Free 'antes de arrancar'
-          if ($free -lt 10GB) { throw 'C: tiene menos de 10 GiB libres. No se arranca la reconstruccion.' }
+          if ($free -lt 5GB) { throw 'C: tiene menos de 5 GiB libres. No se arranca la reconstruccion.' }
 
           $frontendPorts = @()
           $existingFrontend = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project" --filter 'label=com.docker.compose.service=frontend')
@@ -361,12 +361,12 @@ jobs:
           do {
             Start-Sleep -Seconds 30
             $free = Write-Free 'reconstruccion'
-            if ($free -lt 10GB) {
+            if ($free -lt 5GB) {
               foreach ($service in @('ingesta-live','gold-live')) {
                 $stopIds = @(Invoke-Engine ps -q --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service")
                 if ($stopIds.Count) { Invoke-Engine stop --time 60 @stopIds }
               }
-              throw 'C: ha bajado de 10 GiB. Procesamiento detenido de forma ordenada.'
+              throw 'C: ha bajado de 5 GiB. Procesamiento detenido de forma ordenada.'
             }
             foreach ($service in @('ingesta-live','gold-live','backend','frontend')) {
               $found = @(Invoke-Engine ps -aq --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=$service")

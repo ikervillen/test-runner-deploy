@@ -265,11 +265,7 @@ class Intake:
                 "WHERE ri.input_id=selected.input_id) THEN 0 ELSE 1 END,producer_time ASC"
             )
             return tuple(r[0] for r in self.db.execute(query + " LIMIT ?", [*params, limit]))
-        query += (
-            " ORDER BY producer_time ASC, rowid ASC"
-            if oldest_before is not None
-            else " ORDER BY producer_time DESC"
-        )
+        query += " ORDER BY producer_time DESC"
         return tuple(r[0] for r in self.db.execute(query + " LIMIT ?", [*params, limit]))
 
     @staticmethod
@@ -521,7 +517,12 @@ class Intake:
         for tier, items in tiers.items():
             cursor = cursors.setdefault(tier, {})
             audit = tier in {"current_ar_audit", "audit"}
-            for item in balanced_candidates(items, cursor, one_per_origin=audit):
+            ordered = (
+                newest_candidates(items)
+                if tier == "unseen"
+                else balanced_candidates(items, cursor, one_per_origin=audit)
+            )
+            for item in ordered:
                 if (
                     attempts >= policy.live_batch_files
                     or (
@@ -557,6 +558,30 @@ class Intake:
             self.set("cursor", canonical(last))
         counts["ar_capture_pending"] = sorted(set(ar_pending.values()))
         return counts
+
+
+def newest_candidates(items):
+    """Rotate origins while recovering the newest unseen delivery of each line."""
+    grouped = defaultdict(list)
+    for item in items:
+        grouped[item.origin].append(item)
+    queues = {
+        origin: deque(
+            sorted(
+                candidates,
+                key=lambda candidate: (candidate.clock or datetime.min, candidate.path.name),
+                reverse=True,
+            )
+        )
+        for origin, candidates in grouped.items()
+    }
+    lanes = deque(sorted(queues))
+    while lanes:
+        origin = lanes.popleft()
+        queue = queues[origin]
+        yield queue.popleft()
+        if queue:
+            lanes.append(origin)
 
 
 def balanced_candidates(items, cursor, *, one_per_origin=False):

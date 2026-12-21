@@ -427,8 +427,11 @@ def test_continuous_live_drains_old_windows_after_restart(config, pipeline_confi
     observed_handled = set()
     paths = {}
 
+    turns = 0
+
     def capture(intake, **kwargs):
-        nonlocal next_index
+        nonlocal next_index, turns
+        turns += 1
         observed_handled.update(
             tuple(row)
             for row in intake.db.execute(
@@ -437,11 +440,12 @@ def test_continuous_live_drains_old_windows_after_restart(config, pipeline_confi
                 (oldest, second),
             )
         )
-        if len(observed_handled) == 4 or next_index >= 50:
+        if len(observed_handled) == 4 or turns >= 40:
             live.stop.set()
             return original_capture(intake, **kwargs)
-        arrive(next_index)
-        next_index += 1
+        if next_index < 5:
+            arrive(next_index)
+            next_index += 1
         return original_capture(intake, **kwargs)
 
     def execute(_config, phase, _stop, _stop_file, callback, *, configs, lane, **_):
@@ -461,8 +465,8 @@ def test_continuous_live_drains_old_windows_after_restart(config, pipeline_confi
         assert dispatches[0][1] == latest
         for family in families:
             assert [slot for f, slot in dispatches if f == family and slot in {oldest, second}] == [
-                oldest,
                 second,
+                oldest,
             ]
         assert len(dispatches) == len(set(dispatches))
         assert all(DeltaTable(str(paths[family])).count() >= 3 for family in families)
