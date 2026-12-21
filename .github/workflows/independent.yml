@@ -89,6 +89,11 @@ jobs:
           uv run --locked --extra gold ruff check backend
           uv run --locked --extra gold ruff format --check backend
           uv run --locked --extra gold mypy
+      - name: Offline cutover on a synthetic 36-table store
+        working-directory: .quality-context
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: uv run --locked --python 3.12 --extra gold python -m pytest -c pyproject.toml -o addopts="" ../tests/gold_cutover_contract.py --tb=short -q
       - name: Real Gold publications and cross-lane metrics with native contracts
         working-directory: .quality-context
         env:

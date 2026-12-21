@@ -26,10 +26,10 @@ function Get-Instance([string]$Name) {
     if ($items.Count -ne 1) { throw "Expected one instance of $Name" }
     return @(((Invoke-Engine inspect $items[0]) -join "`n" | ConvertFrom-Json))[0]
 }
-function Assert-Free {
+function Assert-Free([long]$Extra = 0) {
     $free = [int64](Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
     Write-Host "C free_bytes=$free"
-    if ($free -lt $Reserve) { throw 'Windows C: has less than 5 GiB free.' }
+    if ($free -lt ($Reserve + $Extra)) { throw 'Insufficient physical C: headroom above 5 GiB.' }
     return $free
 }
 function Get-LockHash([string]$Root) {
@@ -38,7 +38,9 @@ function Get-LockHash([string]$Root) {
     return (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-$free = Assert-Free
+$imageBudget = 3 * [long]$env:EXPANDED_BYTES
+if (!$Preflight -and $imageBudget -le 0) { throw 'Missing image budget' }
+$free = Assert-Free (1GB + $imageBudget)
 $workers = @{}
 $services = @('gold-live', 'ingesta-live', 'backend', 'frontend')
 foreach ($name in $services) {
@@ -113,8 +115,8 @@ try {
     }
     foreach ($id in @(Invoke-Engine ps -q --filter "volume=$volume")) {
         $instance = @(((Invoke-Engine inspect $id) -join "`n" | ConvertFrom-Json))[0]
-        if (@($instance.Mounts | Where-Object { $_.Name -ceq $volume -and $_.RW }).Count) {
-            throw 'Gold writer still active'
+        if (@($instance.Mounts | Where-Object { $_.Name -ceq $volume }).Count) {
+            throw 'Gold volume still in use'
         }
     }
 
@@ -146,53 +148,64 @@ try {
     if ($preview.status -cne 'DRY_RUN') { throw "Unexpected dry-run status $($preview.status)" }
     $tableCount = @($preview.tables).Count
     if ($tableCount -notin 6, 36) { throw "Unexpected Gold table count $tableCount" }
-    if (@($preview.pending).Count) { throw "Pending Gold operations: $($preview.pending -join ',')" }
-    Assert-Free | Out-Null
-
-    $wrote = $true
-    $terminal = @('MAINTAINED', 'INDEPENDENT')
-    $retry = @('PARTIAL', 'VERIFYING', 'IMPORTING_REVISIONS', 'ARCHIVE_CATCHUP')
-    $outcome = $null
-    for ($round = 1; $round -le 8; $round++) {
-        Assert-Free | Out-Null
-        $raw = (Invoke-Engine @runtime --mount $goldMount @command --apply --turns 24) -join "`n"
-        Write-Host $raw
-        $outcome = $raw | ConvertFrom-Json
-        if ($outcome.status -in $terminal) { break }
-        if ($outcome.status -notin $retry) { throw "Recovery stopped: $($outcome.status)" }
-    }
-    if ($outcome.status -notin $terminal) { throw "Recovery did not finish: $($outcome.status)" }
-
-    $probe = @'
-import json
+    # Size the migration before granting write access. Old and new data coexist.
+    $estimate = @'
+import os
 from pathlib import Path
-from app.gold.industrial import INDUSTRIAL, industrial_id, is_industrial
-from app.gold.publications import Snapshot
 root = Path("/recovery-gold/published")
-snap = Snapshot.open(root, require_gold_contract=True, scoped=True)
-if not is_industrial(snap.manifest):
-    raise SystemExit("Gold publication is not industrial")
-names = [ref["name"] for ref in snap.manifest["tables"]]
-if set(names) != set(INDUSTRIAL) or len(names) != 6:
-    raise SystemExit("Gold publication does not expose the six industrial tables")
-if any(not str(ref.get("uri", "")).startswith("tables/industrial/") for ref in snap.manifest["tables"]):
-    raise SystemExit("Industrial table URI is outside tables/industrial")
-journals = sorted((root / "operations").glob("migrate-*.json"))
-if journals:
-    journal = json.loads(journals[-1].read_text(encoding="utf-8"))
-    if journal.get("kind") == "industrial-migration" and journal.get("state") != "ACKNOWLEDGED":
-        raise SystemExit("Industrial migration journal is not acknowledged")
-print(json.dumps({
-    "status": "INDUSTRIAL",
-    "publication_id": snap.publication_id,
-    "contract_id": industrial_id(),
-    "tables": names,
-}, sort_keys=True))
+size = 0
+def fail(exc):
+    raise exc
+for directory in ("tables", "live-archive"):
+    if not (root/directory).exists():
+        continue
+    for folder, _, names in os.walk(root/directory, onerror=fail):
+        size += sum((Path(folder)/n).stat().st_size for n in names)
+print(size)
 '@
-    $proof = ($probe | docker --context $context run --rm -i --pull never --network none --read-only --cap-drop ALL --user $gold.Config.User --mount "$goldMount,readonly" --mount "type=bind,source=$(Join-Path $recoverRoot 'backend/app'),target=/opt/quality/backend/app,readonly" --entrypoint /opt/venv/bin/python $image.Id -B -) -join "`n"
-    if ($LASTEXITCODE) { throw 'Industrial contract accreditation failed' }
-    Write-Host $proof
-    Assert-Free | Out-Null
+    $bytes = ($estimate | docker --context $context @runtime -i --mount "$goldMount,readonly" --entrypoint /opt/venv/bin/python $image.Id -B -) -join ''
+    if ($LASTEXITCODE -or $bytes -notmatch '^[1-9][0-9]*$') { throw 'Cannot estimate migration space' }
+    Assert-Free (1GB + $imageBudget + 2 * [long]$bytes) | Out-Null
+    $tool = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'live_cutover.py')).ProviderPath
+    $name = "$Project-gold-recover-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+    $runtime[3] = $name
+    $arguments = @('--context', $context) + $runtime + @(
+        '--mount', $goldMount, '--mount', "type=bind,source=$tool,target=/cutover.py,readonly",
+        '--entrypoint', '/opt/venv/bin/python', $image.Id, '-B', '/cutover.py', '/recovery-gold', '11400'
+    )
+    $until = [DateTime]::UtcNow.AddMinutes(195)
+    $runner = [PowerShell]::Create()
+    $finished = $false
+    $task = $null
+    try {
+        $null = $runner.AddScript({
+            param($cli)
+            & docker @cli 2>&1 | ForEach-Object { "$_" }
+            [int]$LASTEXITCODE
+        }).AddArgument($arguments)
+        $wrote = $true
+        $task = $runner.BeginInvoke()
+        while (!$task.AsyncWaitHandle.WaitOne(500)) {
+            if ([IO.DriveInfo]::new('C').AvailableFreeSpace -lt ($Reserve + 1GB + $imageBudget) -or [DateTime]::UtcNow -ge $until) {
+                docker --context $context stop --time 5 $name
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot confirm migration stop' }
+                if ($task.AsyncWaitHandle.WaitOne(5000)) {
+                    foreach ($line in $runner.EndInvoke($task)) { Write-Host $line }
+                }
+                throw 'Physical disk or time guard reached; resume from durable journals'
+            }
+        }
+        $result = @($runner.EndInvoke($task))
+        foreach ($line in $result) { Write-Host $line }
+        if ($runner.HadErrors -or !$result.Count -or $result[-1] -ne 0 -or !($result -match '^VERIFIED: 6 industrial tables, 0 pending legacy directories$')) { throw 'Industrial contract accreditation failed' }
+        $finished = $true
+    } finally {
+        if (!$finished -and $task -and !$task.IsCompleted) {
+            docker --context $context stop --time 5 $name
+        }
+        $runner.Dispose()
+    }
+    Assert-Free (1GB + $imageBudget) | Out-Null
 } catch {
     if (-not $wrote) {
         foreach ($name in $stopped) {

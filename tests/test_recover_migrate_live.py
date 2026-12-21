@@ -21,3 +21,16 @@ def test_preflight_accepts_restored_beabec9_without_dropping_integrity_gates():
     assert "workflow_dispatch" in WORKFLOW
     assert "recover_migrate_live.ps1" in WORKFLOW
     assert "VerifyLiveAr" not in WORKFLOW
+
+
+def test_recovery_guards_the_writable_phase_and_reserves_rollout_time():
+    assert "timeout-minutes: 300" in WORKFLOW
+    assert "AddMinutes(195)" in SCRIPT
+    assert "WaitOne(500)" in SCRIPT
+    assert "AvailableFreeSpace -lt ($Reserve + 1GB + $imageBudget)" in SCRIPT
+    assert "stop --time 5 $name" in SCRIPT
+    assert "VERIFIED: 6 industrial tables, 0 pending legacy directories" in SCRIPT
+    assert WORKFLOW.index("Insufficient download") < WORKFLOW.index("pattern: live-image-*")
+    assert WORKFLOW.index("./scripts/recover_migrate_live.ps1") < WORKFLOW.index(
+        "./scripts/update_independent_workers.ps1 -GuardWindowsDisk"
+    )

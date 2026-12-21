@@ -67,11 +67,11 @@ function Invoke-Docker {
     if ($LASTEXITCODE -ne 0) { throw "Docker falló al ejecutar $($args[0])." }
 }
 
-function Assert-WindowsDiskReserve {
+function Assert-WindowsDiskReserve([long]$Extra = 0) {
     if (!$GuardWindowsDisk) { return }
     $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
     Write-Output "Windows C: free_bytes=$free"
-    if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
+    if ($free -lt (5GB + $Extra)) { throw 'Windows C: has less than 5 GiB free.' }
 }
 
 function Get-FrontendBinding($Backend) {
@@ -371,7 +371,7 @@ if ($proof.registry_ref -cne $Image -or $proof.local_tag -cne $tag -or
     (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $proof.archive_sha256) {
     throw 'El artefacto de imagen no coincide con su comprobante.'
 }
-Assert-WindowsDiskReserve
+Assert-WindowsDiskReserve (1GB + 3 * [long]$env:EXPANDED_BYTES)
 Invoke-Docker image load --input $archive
 Assert-WindowsDiskReserve
 $loaded = @(((Invoke-Docker image inspect $tag) -join "`n") | ConvertFrom-Json)[0]
