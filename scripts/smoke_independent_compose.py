@@ -30,12 +30,39 @@ def synthetic_stack(root, image, gold_context):
     incoming = root / "incoming"
     origin = incoming / "AV21"
     origin.mkdir(parents=True)
-    for day, model in ((14, 1), (15, 2)):
-        (origin / f"{day}102026_120000_SIP_MODELO.csv").write_text(f"{model};MODEL/{model};1;\n")
-        columns = [f"{day}/10/2026 12:00:00", 0, 1, 13, 15, 96, 2, 2, *([0] * 9), ""]
-        (origin / f"{day}102026_120000_LISTA_DEFECTOS.csv").write_text(
-            ";".join(map(str, columns)) + ";\n"
+    (origin / "SIP_MODELO.csv").write_text("1;MODEL/1;1;\n2;MODEL/2;1;\n", encoding="utf-8")
+    (origin / "SIP_DEFECTO.csv").write_text("501;15;15: Synthetic;Synth;0;\n", encoding="utf-8")
+    (origin / "SIP_DEFECTO_STATUS.csv").write_text("21;1;Tiempo Real;1;TR;2;1;\n", encoding="utf-8")
+    (origin / "SIP_DEFECTO_AR.csv").write_text("71;3;Aviso ZF;2;\n", encoding="utf-8")
+    (origin / "SIP_MAQUINA_MOLDEO.csv").write_text(
+        "13;AV21A;1;13;10;2;0;01/01/1900;;21;\n", encoding="utf-8"
+    )
+    (origin / "SIP_LINEA_ZF.csv").write_text("16;1;LV;LV;13;01/01/1900;;\n", encoding="utf-8")
+    mp9 = []
+    ident = 100
+    # Day 14 observations close at 13:00 so the scored hour starts at T0.
+    for day, model, hour in ((14, 1, 13), (15, 2, 12)):
+        start = f"{day}/10/2026 {hour - 1:02d}:00:00"
+        mid = f"{day}/10/2026 {hour:02d}:00:00"
+        end = f"{day}/10/2026 {hour + 1:02d}:00:00"
+        stamp = f"{day}102026_{hour:02d}0000"
+        mp9.append(f"{ident};{model};{start};{end};13;1;1;;2;1;\n")
+        mp9.append(f"{ident + 1};{model};{start};{end};13;1;2;{ident};2;1;\n")
+        ident += 2
+        (origin / f"{stamp}_LISTA_DEFECTOS.csv").write_text(
+            f"{mid};0;1;13;15;96;2;2;0;0;0;0;0;0;0;0;0;;\n", encoding="utf-8"
         )
+        (origin / f"{stamp}_LISTA_RECH.csv").write_text(
+            f"{mid};0;1;13;96;8;0;;;\n", encoding="utf-8"
+        )
+        (origin / f"{stamp}_CONT_ZC.csv").write_text(
+            f"21;{mid};100;100;100;100;0;180;0;100;100;0;0;80.00;80.00;0;1;\n",
+            encoding="utf-8",
+        )
+        (origin / f"{stamp}_LISTA_AR.csv").write_text(
+            f"15;{mid};1;2F;1;3;MODEL/{model};{end};O;PS;34;1;\n", encoding="utf-8"
+        )
+    (origin / "MP9_CAMBIO_MODELO.csv").write_text("".join(mp9), encoding="utf-8")
 
     site = read(Path("deployment/independent.example.json"))
     project = f"fenix-smoke-{uuid4().hex[:12]}"
@@ -51,18 +78,43 @@ def synthetic_stack(root, image, gold_context):
         f'environment = "test"\nplant = "AIALA"\ninput_root = "{site["input_target"]}"\n'
         'bronze_root = "/unused/bronze"\nsilver_root = "/unused/silver"\n'
         'control_root = "/unused/control"\ntimestamp_policy = "local_naive_test_v1"\n'
-        '[sources]\nAV21 = "AV21"\n[line_by_origin]\nAV21 = "AV21"\n',
+        "topology_enabled = true\n"
+        '[sources]\nAV21 = "AV21"\n[line_by_origin]\nAV21 = "AV21"\n'
+        "[line_code_by_origin]\nAV21 = 21\n",
         encoding="utf-8",
     )
     (config / site["catalogs_file"]).write_text(
         json.dumps(
             {
                 "schema_id": "quality-catalog-bundle-v1",
-                "defect_categories": {"13": None, "39": "Leve", "999": "Menor"},
+                "defect_categories": {"13": None, "15": "Menor", "39": "Leve", "999": "Menor"},
                 "mia_labels": {"15": "Synthetic defect"},
-                "zone_rules": {},
-                "profiles": [],
-                "model_segments": [],
+                "zone_rules": {"1": "ZF"},
+                "profiles": [
+                    {
+                        "id": "profile",
+                        "segment_id": "wine",
+                        "groups": [
+                            {
+                                "id": "synth",
+                                "label": "Synthetic",
+                                "normalized_codes": [15],
+                            }
+                        ],
+                    }
+                ],
+                "model_segments": [
+                    {
+                        "codigo_modelo_botella": code,
+                        "segmento_marble": "Wine",
+                        "segmento_calidad": "wine",
+                        "profile_id": "profile",
+                        "tipo_cierre": None,
+                        "estado_correspondencia": "CONFIRMED",
+                        "estado_dar": "CONFIRMED",
+                    }
+                    for code in ("MODEL/1", "MODEL/2")
+                ],
             }
         ),
         encoding="utf-8",
@@ -146,7 +198,7 @@ def smoke(image, gold_context):
             print(completed.stdout, end="", flush=True)
             if completed.stderr:
                 print(completed.stderr, end="", flush=True)
-            return completed.returncode == 0
+            return completed.returncode == 0, completed.stdout
 
         try:
             run("config", "--quiet")
@@ -154,7 +206,7 @@ def smoke(image, gold_context):
             recovered = False
             for _ in range(8):
                 once("ingesta-live")
-                recovered = probe(
+                recovered, _ = probe(
                     "ingesta-live",
                     dedent("""
                         from deltalake import DeltaTable
@@ -174,17 +226,19 @@ def smoke(image, gold_context):
                             return result
 
                         days = {date.day for date in values('lista_defectos', 'FECHA')}
-                        raise SystemExit(0 if days == {14, 15} else 1)
+                        productions = values('catalogo_producciones', 'id_produccion')
+                        raise SystemExit(0 if days == {14, 15} and len(productions) == 2 else 1)
                     """),
                 )
                 if recovered:
                     break
             if not recovered:
                 raise RuntimeError("Live did not rebuild synthetic history from both CSV dates")
+            current_only = False
             published = False
-            for _ in range(8):
+            for _ in range(12):
                 once("gold-live")
-                published = probe(
+                published, output = probe(
                     "gold-live",
                     dedent(f"""
                         from pathlib import Path
@@ -197,14 +251,51 @@ def smoke(image, gold_context):
                         tables = {GOLD_TABLES!r}
                         for name in tables:
                             published.rows(name)
-                        scopes = published.rows('publication_scope_status')
-                        raise SystemExit(0 if scopes else 1)
+                        scores = published.rows('quality_scores')
+                        productions = published.rows('productions')
+                        days = sorted({{row['corte'].day for row in scores}})
+                        print('SCORE_DAYS', days, 'n', len(scores), 'productions', len(productions))
+                        if not scores:
+                            raise SystemExit(1)
+                        if days == [15]:
+                            raise SystemExit(2)
+                        ready = days == [14, 15] and len(productions) == 2
+                        raise SystemExit(0 if ready else 1)
                     """),
                 )
+                if "SCORE_DAYS [15]" in output:
+                    current_only = True
                 if published:
                     break
+            if not current_only:
+                raise RuntimeError("Gold Live did not score current production before history")
             if not published:
-                raise RuntimeError("Gold Live did not publish the six readable tables")
+                raise RuntimeError(
+                    "Gold Live did not publish current and historical quality_scores"
+                )
+            maintained, _ = probe(
+                "gold-live",
+                dedent("""
+                    from pathlib import Path
+
+                    from app.gold.maintenance import maintain_live
+                    from app.gold.publications import Snapshot
+
+                    root = Path('/pipelines/live/gold')
+                    published = Snapshot.open(root / 'published', require_gold_contract=True)
+                    before = published.rows('quality_scores')
+                    assert before
+                    for phase in range(8):
+                        maintain_live(root, seconds=10, phase=phase)
+                    after = Snapshot.open(
+                        root / 'published', require_gold_contract=True
+                    ).rows('quality_scores')
+                    days = {row['corte'].day for row in after}
+                    raise SystemExit(0 if after == before and days == {14, 15} else 1)
+                """),
+            )
+            if not maintained:
+                raise RuntimeError("Gold maintenance lost published quality_scores")
             run(
                 "run",
                 "--rm",
@@ -236,8 +327,10 @@ def smoke(image, gold_context):
                     assert app
                     for name in tables:
                         live.rows(name)
-                    assert live.rows("publication_scope_status")
-                    live.rows("quality_scores")
+                    scores = live.rows("quality_scores")
+                    assert scores
+                    days = {row["corte"].day for row in scores}
+                    assert days == {14, 15}
                     expected = json.loads(
                         VERSIONED_AR_SEVERITY.read_text(encoding="utf-8")
                     )["defect_categories"]

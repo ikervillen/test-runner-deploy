@@ -209,3 +209,12 @@ def test_github_smoke_rebuilds_live_history_without_history_workers():
     assert "APP_GOLD_HISTORY_ROOT" not in SMOKE
     assert "quality_scores" in SMOKE
     assert "calculation_bases" in SMOKE
+    assert "assert scores" in SMOKE or "if not scores" in SMOKE
+    assert 'live.rows("quality_scores")' not in SMOKE or "assert scores" in SMOKE
+    assert "{14, 15}" in SMOKE
+    assert "days == [15]" in SMOKE
+    assert "maintain_live" in SMOKE
+    assert "MP9_CAMBIO_MODELO" in SMOKE
+    assert "LISTA_RECH" in SMOKE
+    assert "catalogo_producciones" in SMOKE
+    assert "raise SystemExit(0 if scopes else 1)" not in SMOKE
