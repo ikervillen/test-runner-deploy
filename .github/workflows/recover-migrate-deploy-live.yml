@@ -1,0 +1,179 @@
+name: Recover, migrate and deploy restored Live
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_PYTHON: '3.12'
+  UV_PYTHON_DOWNLOADS: never
+  FRONTEND_CONTEXT_COMMIT: 6dba0c1eec962606226578a5d2554fce51910cf5
+  GOLD_CONTEXT_COMMIT: 9dcf1050a89a0b1250182437a2aced48f2f91fe7
+  GOLD_SOURCE_COMMIT: ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
+  RESTORED_GOLD_COMMIT: 3a116f0a9ec888fb66afd44428865d93475c2f13
+
+jobs:
+  prepare-image:
+    if: github.repository == 'ikervillen/test-runner-deploy' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.GOLD_CONTEXT_COMMIT }}
+          path: .quality-context
+          persist-credentials: false
+      - name: Verify the pinned Gold source
+        run: test "$(cat .quality-context/GOLD_REVISION)" = "$GOLD_SOURCE_COMMIT"
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8
+        with:
+          context: .
+          file: Dockerfile.independent
+          build-contexts: quality=.quality-context
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: fenix-independent:validation
+          build-args: |
+            REVISION=${{ github.sha }}
+            GOLD_REVISION=${{ env.GOLD_CONTEXT_COMMIT }}
+          cache-from: type=gha,scope=independent
+          cache-to: type=gha,scope=independent,mode=max
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.FRONTEND_CONTEXT_COMMIT }}
+          path: .frontend-context
+          persist-credentials: false
+      - name: Build the application frontend image
+        run: docker build --file .frontend-context/Dockerfile.frontend --tag "fenix-quality:sha-$GITHUB_SHA" .frontend-context
+      - name: Prepare the Live image bundle
+        run: |
+          set -euo pipefail
+          mkdir -p bundle
+          docker tag fenix-independent:validation "fenix-independent:sha-$GITHUB_SHA"
+          docker image save "fenix-independent:sha-$GITHUB_SHA" "fenix-quality:sha-$GITHUB_SHA" | gzip -1 > bundle/image.tar.gz
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: live-image-tar
+          path: bundle/image.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  publish-live:
+    needs: prepare-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.proof.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: live-image-tar
+          path: bundle
+      - name: Publish the tested image and write its proof
+        id: proof
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="fenix-independent:sha-$GITHUB_SHA"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:independent-sha-$GITHUB_SHA"
+          docker image load --input bundle/image.tar.gz
+          docker tag "$tag" "$image"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          docker push "$image"
+          digest=$(docker image inspect --format '{{json .RepoDigests}}' "$image" |
+            jq -er --arg repo "${image%:*}" '
+              [.[] | select(startswith($repo + "@sha256:"))]
+              | if length == 1 then .[0] else error("Expected one digest from GHCR") end')
+          [[ "$digest" =~ ^ghcr\.io/[a-z0-9_./-]+@sha256:[0-9a-f]{64}$ ]]
+          jq -n --arg registry_ref "$digest" --arg local_tag "$tag" \
+            --arg image_id "$(docker image inspect "$tag" --format '{{.Id}}')" \
+            --arg archive_sha256 "$(sha256sum bundle/image.tar.gz | cut -d' ' -f1)" \
+            --arg frontend_id "$(docker image inspect "fenix-quality:sha-$GITHUB_SHA" --format '{{.Id}}')" \
+            '{$registry_ref,$local_tag,$image_id,$archive_sha256,$frontend_id}' > bundle/image.json
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: live-image-proof
+          path: bundle/image.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  recover-migrate:
+    needs: publish-live
+    runs-on: [self-hosted, Windows, X64, fenix-ingesta]
+    environment: develop
+    timeout-minutes: 90
+    concurrency:
+      group: ingesta-deploy-${{ github.repository }}-develop
+      cancel-in-progress: false
+    env:
+      FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.GOLD_CONTEXT_COMMIT }}
+          path: .quality-context
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.RESTORED_GOLD_COMMIT }}
+          path: .gold-installed
+          persist-credentials: false
+      - name: Recover storage and migrate Gold to the six industrial tables
+        shell: powershell
+        run: ./scripts/recover_migrate_live.ps1
+
+  deploy-live:
+    needs: [publish-live, recover-migrate]
+    runs-on: [self-hosted, Windows, X64, fenix-ingesta]
+    environment: develop
+    timeout-minutes: 90
+    concurrency:
+      group: ingesta-deploy-${{ github.repository }}-develop
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Report physical Windows storage before downloading the rollout
+        shell: powershell
+        run: |
+          $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
+          Write-Output "Windows C: free_bytes=$free"
+          if ($free -lt 5GB) { throw 'Windows C: has less than 5 GiB free.' }
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          pattern: live-image-*
+          path: ${{ runner.temp }}/fenix-image-${{ github.run_id }}-${{ github.run_attempt }}
+          merge-multiple: true
+      - name: Deploy the validated Live services
+        shell: powershell
+        env:
+          FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
+          FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
+          IMAGE: ${{ needs.publish-live.outputs.digest }}
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP "fenix-image-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          try {
+            ./scripts/update_independent_workers.ps1 -ApplicationLive -IncludeIngestion -CorporateLan `
+              -Bundle $bundle -Image $env:IMAGE -Revision $env:GITHUB_SHA -GoldRevision $env:GOLD_CONTEXT_COMMIT
+          } finally {
+            Remove-Item -LiteralPath (Join-Path $bundle 'image.tar.gz'), (Join-Path $bundle 'image.json') -ErrorAction SilentlyContinue
+          }
