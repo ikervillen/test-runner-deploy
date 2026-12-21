@@ -87,6 +87,54 @@ def test_missing_historical_components_recover_and_release_without_changing_scor
     assert after["simulated"] == before["simulated"]
 
 
+def test_history_advance_persists_a_score_when_setup_reads_exceed_the_budget(tmp_path, monkeypatch):
+    from time import sleep
+
+    from app.gold.industrial import migrate
+
+    from .test_industrial import _create_legacy_176_store
+
+    _, root, _, _ = _create_legacy_176_store(tmp_path, historical_pins=True)
+    migrate(root, min_free_bytes=0, cleanup=False)
+    scores = Snapshot.open(root, scoped=True).rows("quality_scores")
+    floor = min(row["inicio"] for row in scores)
+    monkeypatch.setenv("FENIX_LIVE_T0", floor.isoformat())
+
+    reads = {"hour": 0, "package": 0}
+    real_hour = business_history._hour_rows
+    real_package = business_history._package
+
+    def slow_hour(*args, **kwargs):
+        reads["hour"] += 1
+        sleep(0.08)
+        return real_hour(*args, **kwargs)
+
+    def slow_package(*args, **kwargs):
+        reads["package"] += 1
+        sleep(0.08)
+        return real_package(*args, **kwargs)
+
+    monkeypatch.setattr(business_history, "_hour_rows", slow_hour)
+    monkeypatch.setattr(business_history, "_package", slow_package)
+
+    first = business_history.advance(root, seconds=0.05, floor=floor)
+    saved = read_json(root / "history-cutover.json")
+    assert first["status"] == "VERIFYING"
+    assert saved["verified"] > 0
+    hour_reads = reads["hour"]
+    package_reads = reads["package"]
+
+    second = business_history.advance(root, seconds=0.05, floor=floor)
+    progressed = read_json(root / "history-cutover.json")
+    assert second["status"] in {"VERIFYING", "IMPORTING_REVISIONS", "INDEPENDENT"}
+    assert progressed["verified"] > saved["verified"] or progressed.get("next_hour") != saved.get(
+        "next_hour"
+    )
+    if progressed.get("next_hour") == saved.get("next_hour"):
+        assert reads["hour"] == hour_reads
+    assert reads["package"] >= package_reads
+
+
 def test_interrupted_business_append_reuses_the_committed_delta_revision(gold_api, monkeypatch):
     _, root = gold_api
     head = Snapshot.open(root, scoped=True)

@@ -24,6 +24,85 @@ OPERATION = "gold-business-history-append"
 REVISION = "business_score_revision"
 FLOOR_SLICE = timedelta(hours=4)
 IGNORED = frozenset(("plant_key", "machine_key", "model_key", "defect_key", "date_key"))
+TABLE_CACHE = 2
+_HEADS: dict = {}
+_PINS: dict = {}
+_SLICES: dict = {}
+
+
+class _Budget:
+    """Keep setup reads outside the verification window and finish the score in flight."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.started = monotonic()
+        self.paused = False
+
+    def __call__(self):
+        if not self.paused and monotonic() - self.started >= self.seconds:
+            raise TimeoutError("Historical verification budget exhausted")
+
+    def restart(self):
+        self.started = monotonic()
+
+
+def _remember(cache, key, factory, *, limit):
+    found = cache.get(key)
+    if found is not None:
+        return found
+    while len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = factory()
+    return cache[key]
+
+
+def _open_head(root):
+    publication = envelope(root)[0]["publication_id"]
+    return _remember(
+        _HEADS,
+        (str(root), publication),
+        lambda: Snapshot.open(
+            root,
+            require_gold_contract=True,
+            scoped=True,
+            table_cache_size=TABLE_CACHE,
+        ),
+        limit=1,
+    )
+
+
+def _open_pin(root, publication_id):
+    return _remember(
+        _PINS,
+        (str(root), publication_id),
+        lambda: Snapshot.open(
+            root, publication_id=publication_id, scoped=True, table_cache_size=TABLE_CACHE
+        ),
+        limit=TABLE_CACHE,
+    )
+
+
+def _slice_rows(head, start, end):
+    key = (
+        str(head.root),
+        head.ref("quality_scores")["uri"],
+        head.ref("quality_scores")["delta_version"],
+        head.ref("processing_state")["uri"],
+        head.ref("processing_state")["delta_version"],
+        start.isoformat(),
+        end.isoformat(),
+    )
+    cached = _SLICES.get(key)
+    if cached is not None:
+        return cached
+    scores = _hour_rows(head, "quality_scores", "inicio", start, end)
+    scopes = {
+        row["scope_id"]: row
+        for row in _hour_rows(head, "publication_scope_status", "period_start", start, end)
+    }
+    _SLICES.clear()
+    _SLICES[key] = (scores, scopes)
+    return scores, scopes
 
 
 def basis_publication(snapshot, score):
@@ -101,11 +180,10 @@ def recover_components(root, original, current, score, scope):
 
 
 def _stage_period(root, head, start, end, floor, check, after=None):
-    scores = _hour_rows(head, "quality_scores", "inicio", start, end)
-    scopes = {
-        row["scope_id"]: row
-        for row in _hour_rows(head, "publication_scope_status", "period_start", start, end)
-    }
+    scores, scopes = _slice_rows(head, start, end)
+    restart = getattr(check, "restart", None)
+    if restart is not None:
+        restart()
     staged = defaultdict(dict)
     sources = {}
     checked = 0
@@ -119,15 +197,16 @@ def _stage_period(root, head, start, end, floor, check, after=None):
             continue
         batch = defaultdict(dict)
         recovered_gap = None
+        paused = getattr(check, "paused", None)
+        if paused is not None:
+            check.paused = True
         try:
             check()
             pin = score.get("basis_publication_id")
             source = head
             if pin and pin != head.publication_id:
                 if pin not in sources:
-                    sources[pin] = Snapshot.open(
-                        root, publication_id=pin, scoped=True, table_cache_size=2
-                    )
+                    sources[pin] = _open_pin(root, pin)
                 source = sources[pin]
             scope = scopes.get(score["id_resultado"])
             try:
@@ -175,6 +254,9 @@ def _stage_period(root, head, start, end, floor, check, after=None):
             if checked:
                 return staged, checked, last, recovered, None
             raise
+        finally:
+            if paused is not None:
+                check.paused = False
         for name, additions in batch.items():
             for identity, row in additions.items():
                 if staged[name].setdefault(identity, row) != row:
@@ -185,6 +267,10 @@ def _stage_period(root, head, start, end, floor, check, after=None):
         if recovered_gap is not None:
             recovered.append(recovered_gap)
         last = key
+        try:
+            check()
+        except TimeoutError:
+            return staged, checked, last, recovered, None
     return staged, checked, None, recovered, None
 
 
@@ -567,12 +653,7 @@ def advance(root: Path, *, seconds=20, floor=None, protected_clear=False):
     floor = floor or live_epoch()
     if floor is None:
         raise IntegrityError("Set the existing Live T0 for historical verification")
-    started = monotonic()
-
-    def check():
-        if monotonic() - started >= seconds:
-            raise TimeoutError("Historical verification budget exhausted")
-
+    check = _Budget(seconds)
     root = root.resolve(strict=True)
     progress = root / "history-cutover.json"
     try:
@@ -588,7 +669,7 @@ def advance(root: Path, *, seconds=20, floor=None, protected_clear=False):
 
 
 def _advance(root, floor, check, progress, protected_clear, require_free):
-    head = Snapshot.open(root, require_gold_contract=True, scoped=True)
+    head = _open_head(root)
     if not is_industrial(head.manifest) or head.ref(BASES)["uri"] != BASES_URI:
         return {"status": "MIGRATION_REQUIRED"}
     if head.manifest.get("business_history"):
@@ -657,6 +738,7 @@ def _advance(root, floor, check, progress, protected_clear, require_free):
         ):
             return {"status": "ARCHIVE_CATCHUP", **state}
     staged = defaultdict(dict)
+    check.restart()
     if not _stage_archive(root, head, state, staged, check):
         _append(root, head, staged)
         atomic_json(progress, state)
