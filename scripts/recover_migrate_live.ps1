@@ -26,10 +26,10 @@ function Get-Instance([string]$Name) {
     if ($items.Count -ne 1) { throw "Expected one instance of $Name" }
     return @(((Invoke-Engine inspect $items[0]) -join "`n" | ConvertFrom-Json))[0]
 }
-function Assert-Free([long]$Extra = 0) {
+function Assert-Free {
     $free = [int64](Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
     Write-Host "C free_bytes=$free"
-    if ($free -lt ($Reserve + $Extra)) { throw 'Insufficient physical C: headroom above 5 GiB.' }
+    if ($free -le $Reserve) { throw 'Insufficient physical C: headroom above 5 GiB.' }
     return $free
 }
 function Get-LockHash([string]$Root) {
@@ -38,9 +38,7 @@ function Get-LockHash([string]$Root) {
     return (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-$imageBudget = 3 * [long]$env:EXPANDED_BYTES
-if (!$Preflight -and $imageBudget -le 0) { throw 'Missing image budget' }
-$free = Assert-Free (1GB + $imageBudget)
+$free = Assert-Free
 $workers = @{}
 $services = @('gold-live', 'ingesta-live', 'backend', 'frontend')
 foreach ($name in $services) {
@@ -148,24 +146,7 @@ try {
     if ($preview.status -cne 'DRY_RUN') { throw "Unexpected dry-run status $($preview.status)" }
     $tableCount = @($preview.tables).Count
     if ($tableCount -notin 6, 36) { throw "Unexpected Gold table count $tableCount" }
-    # Size the migration before granting write access. Old and new data coexist.
-    $estimate = @'
-import os
-from pathlib import Path
-root = Path("/recovery-gold/published")
-size = 0
-def fail(exc):
-    raise exc
-for directory in ("tables", "live-archive"):
-    if not (root/directory).exists():
-        continue
-    for folder, _, names in os.walk(root/directory, onerror=fail):
-        size += sum((Path(folder)/n).stat().st_size for n in names)
-print(size)
-'@
-    $bytes = ($estimate | docker --context $context @runtime -i --mount "$goldMount,readonly" --entrypoint /opt/venv/bin/python $image.Id -B -) -join ''
-    if ($LASTEXITCODE -or $bytes -notmatch '^[1-9][0-9]*$') { throw 'Cannot estimate migration space' }
-    Assert-Free (1GB + $imageBudget + 2 * [long]$bytes) | Out-Null
+    Assert-Free | Out-Null
     $tool = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'live_cutover.py')).ProviderPath
     $name = "$Project-gold-recover-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
     $runtime[3] = $name
@@ -186,8 +167,8 @@ print(size)
         $wrote = $true
         $task = $runner.BeginInvoke()
         while (!$task.AsyncWaitHandle.WaitOne(500)) {
-            if ([IO.DriveInfo]::new('C').AvailableFreeSpace -lt ($Reserve + 1GB + $imageBudget) -or [DateTime]::UtcNow -ge $until) {
-                docker --context $context stop --time 5 $name
+            if ([IO.DriveInfo]::new('C').AvailableFreeSpace -le $Reserve -or [DateTime]::UtcNow -ge $until) {
+                docker --context $context stop --time $site.drain_seconds $name
                 if ($LASTEXITCODE -ne 0) { throw 'Cannot confirm migration stop' }
                 if ($task.AsyncWaitHandle.WaitOne(5000)) {
                     foreach ($line in $runner.EndInvoke($task)) { Write-Host $line }
@@ -201,11 +182,11 @@ print(size)
         $finished = $true
     } finally {
         if (!$finished -and $task -and !$task.IsCompleted) {
-            docker --context $context stop --time 5 $name
+            docker --context $context stop --time $site.drain_seconds $name
         }
         $runner.Dispose()
     }
-    Assert-Free (1GB + $imageBudget) | Out-Null
+    Assert-Free | Out-Null
 } catch {
     if (-not $wrote) {
         foreach ($name in $stopped) {

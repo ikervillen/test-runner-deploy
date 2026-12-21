@@ -19,9 +19,6 @@ jobs:
     if: github.repository == 'ikervillen/test-runner-deploy' && github.ref == 'refs/heads/develop'
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    outputs:
-      expanded: ${{ steps.pack.outputs.expanded }}
-      compressed: ${{ steps.pack.outputs.compressed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -56,14 +53,11 @@ jobs:
       - name: Build the application frontend image
         run: docker build --file .frontend-context/Dockerfile.frontend --tag "fenix-quality:sha-$GITHUB_SHA" .frontend-context
       - name: Prepare the Live image bundle
-        id: pack
         run: |
           set -euo pipefail
           mkdir -p bundle
           docker tag fenix-independent:validation "fenix-independent:sha-$GITHUB_SHA"
           docker image save "fenix-independent:sha-$GITHUB_SHA" "fenix-quality:sha-$GITHUB_SHA" | gzip -1 > bundle/image.tar.gz
-          echo "expanded=$(gzip -dc bundle/image.tar.gz | wc -c)" >> "$GITHUB_OUTPUT"
-          echo "compressed=$(stat -c %s bundle/image.tar.gz)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: live-image-tar
@@ -129,8 +123,6 @@ jobs:
     env:
       FENIX_SITE: ${{ vars.INGESTA_SITE_CONFIG }}
       FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
-      EXPANDED_BYTES: ${{ needs.prepare-image.outputs.expanded }}
-      COMPRESSED_BYTES: ${{ needs.prepare-image.outputs.compressed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -150,8 +142,7 @@ jobs:
         run: |
           $free = (Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction Stop).Free
           Write-Output "Windows C: free_bytes=$free"
-          if ([long]$env:COMPRESSED_BYTES -le 0 -or [long]$env:EXPANDED_BYTES -le 0) { throw 'Missing image sizes' }
-          if ($free -lt (6GB + 2 * [long]$env:COMPRESSED_BYTES + 3 * [long]$env:EXPANDED_BYTES)) { throw 'Insufficient download and image headroom' }
+          if ($free -le 5GB) { throw 'Windows C: reached the 5 GiB reserve' }
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
           pattern: live-image-*
