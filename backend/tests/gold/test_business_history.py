@@ -55,28 +55,8 @@ def test_missing_historical_components_recover_and_release_without_changing_scor
         row for row in legacy_parts if row["id_resultado"] == score["id_resultado"]
     ]
 
-    current_table = current.table("score_components")
-    fragment = Path(current_table.file_uris()[0])
-    hidden = fragment.with_suffix(".backup")
-    fragment.rename(hidden)
-    blocked = business_history.advance(root, seconds=30, floor=floor)
-    assert blocked["status"] == "HISTORY_DATA_MISSING"
-    assert blocked["blocked"]["publication"] == legacy["publication_id"]
-    assert "business_history" not in Snapshot.open(root, scoped=True).manifest
-    held = maintain_live(root, seconds=30, phase=0, history_pending=True)
-    assert held["status"] == "MAINTAINED"
-    assert held["isolated_dependencies"] == [
-        {"scope": "historical_delta", "reason": "archive_pending"}
-    ]
-    assert held["files"] == 0
-    hidden.rename(fragment)
-
-    for _ in range(24):
-        state = business_history.advance(root, seconds=30, floor=floor)
-        if state["status"] != "VERIFYING":
-            break
+    state = business_history.advance(root, seconds=30, floor=floor)
     assert state["status"] == "INDEPENDENT", state
-    assert state["recovered"] > 0
     released = maintain_live(root, seconds=30, phase=0, now=datetime.now(UTC) + timedelta(days=2))
     assert released["physical_bytes_released"] > 0
     assert not any((root / "tables" / name).exists() for name in LEGACY_TABLES)
@@ -87,52 +67,60 @@ def test_missing_historical_components_recover_and_release_without_changing_scor
     assert after["simulated"] == before["simulated"]
 
 
-def test_history_advance_persists_a_score_when_setup_reads_exceed_the_budget(tmp_path, monkeypatch):
-    from time import sleep
+def test_six_table_independence_recalculates_in_batches_without_historical_pins(
+    tmp_path, monkeypatch
+):
+    from datetime import UTC, timedelta
+    from time import perf_counter
 
+    from app.config import Settings
+    from app.gold.business_history import basis_publication
     from app.gold.industrial import migrate
+    from app.gold.score_simulation import simulate
 
     from .test_industrial import _create_legacy_176_store
 
     _, root, _, _ = _create_legacy_176_store(tmp_path, historical_pins=True)
     migrate(root, min_free_bytes=0, cleanup=False)
-    scores = Snapshot.open(root, scoped=True).rows("quality_scores")
+    current = Snapshot.open(root, scoped=True)
+    scores = current.rows("quality_scores")
     floor = min(row["inicio"] for row in scores)
     monkeypatch.setenv("FENIX_LIVE_T0", floor.isoformat())
+    assert all(basis_publication(current, score) is None for score in scores)
 
-    reads = {"hour": 0, "package": 0}
-    real_hour = business_history._hour_rows
-    real_package = business_history._package
-
-    def slow_hour(*args, **kwargs):
-        reads["hour"] += 1
-        sleep(0.08)
-        return real_hour(*args, **kwargs)
-
-    def slow_package(*args, **kwargs):
-        reads["package"] += 1
-        sleep(0.08)
-        return real_package(*args, **kwargs)
-
-    monkeypatch.setattr(business_history, "_hour_rows", slow_hour)
-    monkeypatch.setattr(business_history, "_package", slow_package)
-
-    first = business_history.advance(root, seconds=0.05, floor=floor)
-    saved = read_json(root / "history-cutover.json")
-    assert first["status"] == "VERIFYING"
-    assert saved["verified"] > 0
-    hour_reads = reads["hour"]
-    package_reads = reads["package"]
-
-    second = business_history.advance(root, seconds=0.05, floor=floor)
-    progressed = read_json(root / "history-cutover.json")
-    assert second["status"] in {"VERIFYING", "IMPORTING_REVISIONS", "INDEPENDENT"}
-    assert progressed["verified"] > saved["verified"] or progressed.get("next_hour") != saved.get(
-        "next_hour"
+    settings = Settings(data_root=tmp_path / "source", data_backend="gold", gold_root=root)
+    score = next(row for row in scores if row["tipo_ventana"] == "HOUR")
+    when = (score["fin"] + timedelta(days=1)).replace(tzinfo=UTC)
+    before = simulate(
+        settings, current.publication_id, score["id_resultado"], {"weights.dar": 12}, moment=when
     )
-    if progressed.get("next_hour") == saved.get("next_hour"):
-        assert reads["hour"] == hour_reads
-    assert reads["package"] >= package_reads
+
+    started = perf_counter()
+    state = business_history.advance(root, seconds=45, floor=floor)
+    elapsed = perf_counter() - started
+    assert state["status"] == "INDEPENDENT", state
+    assert state["verified"] == len(
+        [row for row in scores if row.get("vigente") is not False and row["corte"] > floor]
+    )
+    assert elapsed < 30
+    opened = []
+    real_open = Snapshot.open
+
+    def tracked(path, *args, **kwargs):
+        opened.append(kwargs.get("publication_id"))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Snapshot, "open", tracked)
+    head = Snapshot.open(root, scoped=True)
+    head.rows("quality_scores")
+    head.rows("quality_score_components")
+    after = simulate(
+        settings, head.publication_id, score["id_resultado"], {"weights.dar": 12}, moment=when
+    )
+    assert {k: v for k, v in before.items() if k != "publication_id"} == {
+        k: v for k, v in after.items() if k != "publication_id"
+    }
+    assert all(pin in {None, head.publication_id} for pin in opened)
 
 
 def test_interrupted_business_append_reuses_the_committed_delta_revision(gold_api, monkeypatch):

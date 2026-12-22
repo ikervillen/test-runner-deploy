@@ -1290,7 +1290,9 @@ def _require_evidence(root: Path, dependencies: list[dict]) -> None:
 
 
 def _basis_publications(root: Path, manifest: dict, *, check=lambda: None, cursor=None) -> set[str]:
-    if manifest.get("business_history"):
+    from .industrial import is_industrial
+
+    if manifest.get("business_history") or is_industrial(manifest):
         return set()
     ref = next((item for item in manifest["tables"] if item["name"] == "quality_scores"), None)
     if ref is None:

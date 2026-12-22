@@ -319,7 +319,6 @@ class Worker:
     def maintain_storage(self, result):
         from .business_history import advance
         from .common import live_epoch
-        from .live_retention import migrate
         from .maintenance import maintain_live
 
         if self.lane != "live" or live_epoch() is None or monotonic() < self.maintenance_due:
@@ -333,14 +332,6 @@ class Worker:
         try:
             status = advance(published, seconds=min(20, remaining / 2), protected_clear=True)
             result["storage_history"] = status
-            if status.get("status") == "ARCHIVE_CATCHUP":
-                result["storage_archive"] = migrate(
-                    published,
-                    budget=64,
-                    max_publications=64,
-                    seconds=min(20, remaining / 2),
-                    plan=self.archive_plan,
-                )
         except Exception as exc:
             result["storage_history"] = {"status": "DEFERRED", "reason": str(exc)}
         left = remaining - (monotonic() - started)

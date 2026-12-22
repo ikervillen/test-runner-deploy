@@ -259,6 +259,8 @@ class GoldService:
                 for r in own
                 if r["tipo_ventana"] == "PRODUCTION"
                 and not q.snapshot.manifest.get("business_history")
+                and "calculation_bases"
+                not in {row["name"] for row in q.snapshot.manifest.get("tables", [])}
             ),
             None,
         )

@@ -1615,11 +1615,14 @@ def _protected_files(root: Path, now: datetime) -> set[Path]:
     if previous:
         retained.add(previous)
     snap = Snapshot.open(root)
-    if _has(snap, "quality_scores"):
-        for score in snap.rows("quality_scores"):
-            basis = score.get("basis_publication_id")
-            if basis:
-                retained.add(basis)
+    if not manifest.get("business_history") and _has(snap, "quality_scores"):
+        from .industrial import is_industrial
+
+        if not is_industrial(manifest):
+            for score in snap.rows("quality_scores"):
+                basis = score.get("basis_publication_id")
+                if basis:
+                    retained.add(basis)
     readers = root / "readers"
     if readers.is_dir():
         for path in readers.glob("*.json"):

@@ -14,7 +14,7 @@ from .common import IntegrityError, atomic_json, canonical, digest, live_epoch, 
 from .compact_results import _basis_tables, _groups, _hour_rows, _typed, replay
 from .industrial import BASES, BASES_URI, LEGACY, PACKED, _pack, is_industrial, keep_base
 from .live_retention import DETAILS, _load_fragment, _semantic
-from .publications import MissingDeltaData, Snapshot, envelope, promote, reference, table_revisions
+from .publications import MissingDeltaData, Snapshot, envelope, promote, reference
 from .schemas import KEYS, SCHEMAS, check_row
 from .score_policy import configuration
 from .scoring import has_official_total
@@ -106,8 +106,12 @@ def _slice_rows(head, start, end):
 
 
 def basis_publication(snapshot, score):
-    """Use a legacy pin until its effective bases were accredited in the six tables."""
-    return None if snapshot.manifest.get("business_history") else score.get("basis_publication_id")
+    """Industrial stores calculate and query from the six tables only."""
+    from .industrial import is_industrial
+
+    if is_industrial(snapshot.manifest) or snapshot.manifest.get("business_history"):
+        return None
+    return score.get("basis_publication_id")
 
 
 def _lock(root):
@@ -647,7 +651,7 @@ def _verifying(progress: Path) -> dict:
 
 
 def advance(root: Path, *, seconds=20, floor=None, protected_clear=False):
-    """Certify documented rows in bounded periods; keep the old pins on every failure."""
+    """Fill missing six-table business rows and accredit recalculated scores in one pass."""
     from .industrial import require_free
 
     floor = floor or live_epoch()
@@ -669,6 +673,8 @@ def advance(root: Path, *, seconds=20, floor=None, protected_clear=False):
 
 
 def _advance(root, floor, check, progress, protected_clear, require_free):
+    from .industrial_independence import fill_missing, verify
+
     head = _open_head(root)
     if not is_industrial(head.manifest) or head.ref(BASES)["uri"] != BASES_URI:
         return {"status": "MIGRATION_REQUIRED"}
@@ -679,77 +685,31 @@ def _advance(root, floor, check, progress, protected_clear, require_free):
         for path in (root / "operations").glob("*.json")
     ):
         return {"status": "PENDING_OPERATION"}
-    if progress.is_file():
-        state = read_json(progress)
-    else:
-        # The file list is the fixed ceiling. Later scores do not extend this scan.
-        state = {
-            "schema_id": SCHEMA,
-            "floor": floor.isoformat(),
-            "verified": 0,
-            "archive_target": head.publication_id,
-            "archive_generation": envelope(root)[0]["generation"] - 1,
-        }
-        atomic_json(progress, state)
-    if state["schema_id"] != SCHEMA or state["floor"] != floor.isoformat():
-        raise IntegrityError("Historical verification was started with a different T0")
-    if "next_hour" not in state:
-        state = _bound_limits(root, head, floor, check, state, progress)
     require_free(root)
-    start, end = map(datetime.fromisoformat, (state["next_hour"], state["end"]))
-    if start < end:
-        stop = min(end, start + FLOOR_SLICE)
-        revisions = digest(
-            table_revisions(head, "calculation_bases", "score_components", "mia_references")
-        )
-        blocked = state.get("blocked")
-        if (
-            blocked
-            and state.get("blocked_revisions") == revisions
-            and not within(root, blocked["missing_file"]).is_file()
-            and not (blocked.get("retry_file") and within(root, blocked["retry_file"]).is_file())
-        ):
-            return {"status": "HISTORY_DATA_MISSING", **state}
-        staged, count, after, recovered, blocked = _stage_period(
-            root, head, start, stop, floor, check, after=state.get("after_score")
-        )
+    recovered = 0
+    for _ in range(2):
+        staged, count = fill_missing(root, head)
+        recovered += count
+        if not staged:
+            break
         _append(root, head, staged)
-        if after is None and not blocked:
-            state["next_hour"] = stop.isoformat()
-        state["after_score"] = after
-        state["verified"] += count
-        state["recovered"] = state.get("recovered", 0) + len(recovered)
-        if recovered:
-            state["last_recovered_gap"] = recovered[-1]
-        if blocked:
-            state.update(blocked=blocked, blocked_revisions=revisions)
-        else:
-            state.pop("blocked", None)
-            state.pop("blocked_revisions", None)
-        atomic_json(progress, state)
-        return {"status": "HISTORY_DATA_MISSING" if blocked else "VERIFYING", **state}
-    archive_root = root / "live-archive"
-    if (archive_root / "root.json").is_file() or (archive_root / "pending.json").is_file():
-        path = archive_root / "root.json"
-        cursor = read_json(path).get("cursor", {}) if path.is_file() else {}
-        if not cursor.get("complete") or (
-            cursor.get("publication_id") != state["archive_target"]
-            and cursor.get("generation", -1) < state["archive_generation"]
-        ):
-            return {"status": "ARCHIVE_CATCHUP", **state}
-    staged = defaultdict(dict)
-    check.restart()
-    if not _stage_archive(root, head, state, staged, check):
-        _append(root, head, staged)
-        atomic_json(progress, state)
-        return {"status": "IMPORTING_REVISIONS", **state}
+        _HEADS.clear()
+        head = _open_head(root)
+    verified = verify(root, head, floor)
+    state = {
+        "schema_id": SCHEMA,
+        "floor": floor.isoformat(),
+        "verified": verified,
+        "recovered": recovered,
+    }
+    atomic_json(progress, state)
     certificate = {
         "schema_id": SCHEMA,
-        "floor": state["floor"],
-        "verified": state["verified"],
-        "recovered": state.get("recovered", 0),
+        "floor": floor.isoformat(),
+        "verified": verified,
+        "recovered": recovered,
     }
-    _append(root, head, staged, certificate=certificate)
+    _append(root, head, defaultdict(dict), certificate=certificate)
     return {"status": "INDEPENDENT", **certificate}
 
 

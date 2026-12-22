@@ -6,7 +6,6 @@ from .business_history import OPERATION, advance, resume
 from .calculation_storage import MIGRATION, acknowledge_upgrade, upgrade
 from .common import IntegrityError, read_json
 from .industrial import acknowledge_promoted_migration, is_industrial, migrate
-from .live_retention import migrate as finish_archive
 from .maintenance import _layout, _pending_operations, maintain_live
 from .publications import Snapshot, envelope
 
@@ -24,9 +23,7 @@ def recover(root, *, apply=False, turns=24):
             "publication": current.publication_id,
             "business_history": current.manifest.get("business_history"),
             "history_progress": {
-                key: state[key]
-                for key in ("next_hour", "verified", "recovered", "last_recovered_gap", "blocked")
-                if key in state
+                key: state[key] for key in ("verified", "recovered", "floor") if key in state
             },
             "tables": [ref["uri"] for ref in current.manifest["tables"]],
             "pending": [path.name for path, _ in _pending_operations(published)],
@@ -38,7 +35,6 @@ def recover(root, *, apply=False, turns=24):
     acknowledged: set = set()
     reclaimed = 0
     phase = 0
-    plan: dict = {}
     maintenance: dict = {}
     with portalocker.Lock(worker / "worker.lock", timeout=0):
         for path, pending in _pending_operations(published, acknowledged):
@@ -55,20 +51,11 @@ def recover(root, *, apply=False, turns=24):
         else:
             upgrade(published, Snapshot.open(published, scoped=True))
         outcome = {}
+        if not envelope(published)[1].get("business_history"):
+            outcome = advance(published, seconds=45, protected_clear=True)
+            if outcome["status"] != "INDEPENDENT":
+                return outcome
         for _ in range(turns):
-            if not envelope(published)[1].get("business_history"):
-                outcome = advance(published, seconds=45, protected_clear=True)
-                if outcome["status"] == "ARCHIVE_CATCHUP":
-                    outcome = finish_archive(
-                        published, budget=96, max_publications=96, seconds=45, plan=plan
-                    )
-                if outcome["status"] in {
-                    "HISTORY_DATA_MISSING",
-                    "PENDING_OPERATION",
-                    "MIGRATION_REQUIRED",
-                }:
-                    return outcome
-                continue
             outcome = maintain_live(
                 published,
                 seconds=30,

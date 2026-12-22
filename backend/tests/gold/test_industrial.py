@@ -475,7 +475,7 @@ def test_offline_cutover_removes_legacy_storage_and_preserves_simulation(tmp_pat
     before = simulate(
         settings, current.publication_id, score["id_resultado"], {"weights.dar": 12}, moment=when
     )
-    assert basis_publication(current, score) == legacy["publication_id"]
+    assert basis_publication(current, score) is None
     assert maintain_live(root, seconds=20, phase=0, offline=True)["status"] == (
         "BUSINESS_HISTORY_REQUIRED"
     )
@@ -515,10 +515,7 @@ def test_offline_cutover_removes_legacy_storage_and_preserves_simulation(tmp_pat
 
     reader = root / "readers" / "active.json"
     atomic_json(reader, {"publication_id": current.publication_id})
-    for _ in range(24):
-        state = advance(root, seconds=30, floor=floor)
-        if state["status"] == "INDEPENDENT":
-            break
+    state = advance(root, seconds=30, floor=floor)
     assert state["status"] == "INDEPENDENT"
     assert maintain_live(root, seconds=20, phase=0, offline=True)["status"] == "READER_PINNED"
     reader.unlink()

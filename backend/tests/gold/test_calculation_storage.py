@@ -96,7 +96,6 @@ def test_six_table_cutover_preserves_scores_components_and_simulation(
     from app.gold.business_history import advance
     from app.gold.calculation_storage import upgrade
     from app.gold.common import atomic_json
-    from app.gold.live_retention import migrate
     from app.gold.maintenance import maintain_live
     from app.gold.pipeline import build
     from app.gold.publications import Publisher, Snapshot
@@ -145,12 +144,7 @@ def test_six_table_cutover_preserves_scores_components_and_simulation(
     assert not upgrade(root, after)
     floor = min(row["inicio"] for row in before.rows("quality_scores"))
     monkeypatch.setenv("FENIX_LIVE_T0", floor.isoformat())
-    for _ in range(24):
-        state = advance(root, seconds=25, floor=floor)
-        if state["status"] == "INDEPENDENT":
-            break
-        if state["status"] == "ARCHIVE_CATCHUP":
-            migrate(root, max_publications=16, budget=64)
+    state = advance(root, seconds=25, floor=floor)
     assert state["status"] == "INDEPENDENT"
     assert maintain_live(root, seconds=20, phase=0, offline=True)["files"] > 0
     assert not (root / before.ref(BASES)["uri"]).exists()

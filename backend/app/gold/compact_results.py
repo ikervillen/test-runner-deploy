@@ -174,7 +174,10 @@ def _basis_tables(root, snapshot, scores, *, components_by_result=None):
     generations = defaultdict(list)
     for score in scores:
         pin = (
-            None if snapshot.manifest.get("business_history") else score.get("basis_publication_id")
+            None
+            if snapshot.manifest.get("business_history")
+            or "calculation_bases" in {row["name"] for row in snapshot.manifest.get("tables", [])}
+            else score.get("basis_publication_id")
         )
         generations[pin or snapshot.publication_id].append(score)
     for pin, group in generations.items():
