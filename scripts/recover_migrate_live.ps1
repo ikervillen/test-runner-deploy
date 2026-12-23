@@ -148,10 +148,12 @@ try {
     if ($tableCount -notin 6, 36) { throw "Unexpected Gold table count $tableCount" }
     Assert-Free | Out-Null
     $tool = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'live_cutover.py')).ProviderPath
+    $equivalence = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'cutover_equivalence.py')).ProviderPath
     $name = "$Project-gold-recover-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
     $runtime[3] = $name
     $arguments = @('--context', $context) + $runtime + @(
         '--mount', $goldMount, '--mount', "type=bind,source=$tool,target=/cutover.py,readonly",
+        '--mount', "type=bind,source=$equivalence,target=/cutover_equivalence.py,readonly",
         '--entrypoint', '/opt/venv/bin/python', $image.Id, '-B', '/cutover.py', '/recovery-gold', '11400'
     )
     $until = [DateTime]::UtcNow.AddMinutes(195)

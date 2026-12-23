@@ -8,6 +8,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Event, Thread
 
 import portalocker
 import pyarrow.dataset as ds
@@ -20,6 +21,11 @@ from app.gold.common import atomic_json, canonical, live_epoch, read_json
 from app.gold.publications import Snapshot, envelope
 from deltalake import DeltaTable
 
+if __package__:
+    from .cutover_equivalence import differences, verify_batch
+else:
+    from cutover_equivalence import differences, verify_batch
+
 
 def require(condition, reason):
     if not condition:
@@ -29,19 +35,40 @@ def require(condition, reason):
 BATCH = 2048
 
 
+_status = {}
+
+
 def events(table, stage, records, released=0, **extra):
-    print(
-        json.dumps(
-            dict(
-                current_table=table,
-                phase=stage,
-                records=records,
-                physical_bytes_released=released,
-                **extra,
-            )
-        ),
-        flush=True,
+    global _status
+    _status = dict(
+        current_table=table,
+        phase=stage,
+        records=records,
+        physical_bytes_released=released,
+        files_removed=_status.get("files_removed", 0) + extra.pop("files", 0),
+        discrepancies=extra.pop("discrepancies", 0),
+        **extra,
     )
+    print(json.dumps(_status), flush=True)
+
+
+@contextmanager
+def heartbeat():
+    _status.clear()
+    events("Gold", "open", 0)
+    done = Event()
+
+    def pulse():
+        while not done.wait(5):
+            print(json.dumps(_status), flush=True)
+
+    reporter = Thread(target=pulse, daemon=True)
+    reporter.start()
+    try:
+        yield
+    finally:
+        done.set()
+        reporter.join()
 
 
 def signature(row):
@@ -92,10 +119,47 @@ def actual(head, name, batches=None, *, released=0):
     return index
 
 
+class RemainingSources:
+    """Expose surviving legacy datasets and use industrial parent keys after retirement."""
+
+    def __init__(self, source, head, existing):
+        self.source, self.head, self.existing = source, head, existing
+        self.manifest = {
+            "tables": [
+                r
+                for r in source.manifest["tables"]
+                if r["name"] in existing
+                or r["name"]
+                in {
+                    "quality_scores",
+                    "quality_score_components",
+                    "productions",
+                    "publication_scope_status",
+                }
+            ]
+        }
+
+    def table(self, name):
+        require(name in self.existing, f"Missing legacy dataset {name}")
+        return self.source.table(name)
+
+    def batches(self, name, **kwargs):
+        if name in self.existing:
+            return self.source.batches(name, **kwargs)
+        kwargs.pop("_physical", None)
+        return self.head.batches(name, **kwargs)
+
+
 def transfer(root, head, source, name, progress, released):
     progress(name, "index", 0, head)
     index = actual(head, name, released=released)
     key = "id_resultado" if name == "quality_scores" else "base_id"
+    if name != "quality_scores":
+        source.manifest["tables"] = [
+            ref
+            for ref in source.manifest["tables"]
+            if ref["name"] in source.existing or ref["name"] not in ind.FOLDED[name]
+        ]
     batches = (
         ind._stream_quality_scores(source, BATCH)
         if name == "quality_scores"
@@ -125,10 +189,25 @@ def transfer(root, head, source, name, progress, released):
         for row in batch.to_pylist():
             identity = row[key]
             if identity in index:
-                require(
-                    index[identity] == signature(row),
-                    f"Full row equivalence failed: {name} {identity}",
-                )
+                if index[identity] != signature(row):
+                    rows = head.rows(
+                        name,
+                        expression=ds.field(key).cast("string") == identity,
+                        _physical=True,
+                        max_rows=2,
+                    )
+                    diff = differences(row, rows[0]) if len(rows) == 1 else {"matches": len(rows)}
+                    events(
+                        name,
+                        "mismatch",
+                        count,
+                        released,
+                        discrepancies=1,
+                        score_id=row.get("id_resultado"),
+                        key=identity,
+                        fields=json.loads(json.dumps(diff or {"duplicate": identity}, default=str)),
+                    )
+                    raise RuntimeError(f"Full row equivalence failed: {name} {identity}")
             else:
                 pending[identity] = row
             index[identity] = None  # a second source row must fail, even if identical
@@ -226,6 +305,7 @@ def dependencies(root, head):
     return protected
 
 
+@heartbeat()
 def run(root, deadline):
     worker = root.parent / "checkpoint"
     require(read_json(worker / "identity.json").get("lane") == "live", "Not Live")
@@ -274,7 +354,11 @@ def run(root, deadline):
             validate_target(head)
             journals = list((root / "operations").glob("migrate-*.json"))
             require(len(journals) == 1 or not initial, "Missing or ambiguous source transaction")
-            source = check_source(root, read_json(journals[0]), head) if initial else None
+            source = (
+                check_source(root, read_json(journals[0]), head)
+                if initial.difference(ind.OMITTED)
+                else None
+            )
             for name in ind.INDUSTRIAL:
                 table = head.table(name)
                 require(
@@ -347,68 +431,91 @@ def run(root, deadline):
                     )
                     resuming = saved["sources"]
 
-            # Bases use the original score start and component values. No source
-            # in this first dependency group can be retired before the third match.
+            # All six groups feed the same score. No physical removal until
+            # the last dependent result has passed the original calculation.
             groups = [
                 ("quality_scores", "score_components", ind.BASES),
                 ("mia_references",),
                 ("productions",),
                 ("processing_state",),
             ]
-            deferred = set()
             for group in groups:
                 names = {n for target in group for n in ind.FOLDED.get(target, (target,))}
-                existing = {n for n in names if (root / "tables" / n).exists()}
-                if not existing:
+                existing = names & initial
+                if not existing or resuming == sorted(names):
+                    for target in group:
+                        progress(target, "industrial", 0, head)
                     continue
                 require(source is not None, "Unidentified source")
-                # If an earlier run stopped between removals, never read partially
-                # retired siblings. Finish the already compared group first.
-                if resuming == sorted(names):
-                    retire(names)
-                    handoff(set())
-                    continue
-                else:
-                    require(existing == names, "Incomplete legacy group without handoff")
-                    for name in sorted(names):
-                        ref = source.ref(name)
-                        table = DeltaTable(str(root / ref["uri"]))
-                        require(
-                            table.metadata().id == ref["table_id"]
-                            and table.version() == ref["delta_version"],
-                            f"Unpublished legacy changes: {name}",
-                        )
-                    for target in group:
-                        reason = f"comparing {target}"
-                        head, added = transfer(root, head, source, target, progress, released)
-                        recovered += added
-                if names.intersection(dependencies(root, head.manifest)):
-                    deferred.update(names)
-                else:
-                    handoff(names)
-                    retire(names)
-                    handoff(set())
+                for name in sorted(existing):
+                    ref = source.ref(name)
+                    table = DeltaTable(str(root / ref["uri"]))
+                    require(
+                        table.metadata().id == ref["table_id"]
+                        and table.version() == ref["delta_version"],
+                        f"Unpublished legacy changes: {name}",
+                    )
+                for target in group:
+                    available = set(ind.FOLDED.get(target, (target,))) & existing
+                    if not available:
+                        progress(target, "industrial", 0, head)
+                        continue
+                    reason = f"comparing {target}"
+                    inputs = RemainingSources(source, head, initial)
+                    head, added = transfer(root, head, inputs, target, progress, released)
+                    recovered += added
 
             reason = "six-table replay"
             configs = {}
             batch = []
             verified = 0
             floor = live_epoch()
+            progress("processing_state", "scope_index", 0, head)
+            scopes = {}
+            for block in head.batches("publication_scope_status", batch_size=BATCH, max_rows=2**31):
+                for scope in block.to_pylist():
+                    if scope["source"] != "quality_scores":
+                        continue
+                    identity = scope["scope_id"]
+                    require(
+                        identity not in scopes, f"Duplicate publication_scope_status: {identity}"
+                    )
+                    scopes[identity] = scope
             progress("quality_scores", "replay", 0, head)
             for block in head.batches(
                 "quality_scores", batch_size=business.BATCH, max_rows=2**31, _physical=True
             ):
                 for row in block.to_pylist():
                     if row.get("vigente") is False or row["corte"] <= floor:
+                        scopes.pop(row["id_resultado"], None)
                         continue
                     batch.append(row)
                     if len(batch) == business.BATCH:
-                        verified += business._verify_batch(root, head, batch, configs)
+                        verified += verify_batch(root, head, batch, configs, scopes)
                         progress("quality_scores", "replay", verified, head)
                         batch.clear()
             if batch:
-                verified += business._verify_batch(root, head, batch, configs)
+                verified += verify_batch(root, head, batch, configs, scopes)
                 progress("quality_scores", "replay", verified, head)
+            missing = [
+                key
+                for key, scope in scopes.items()
+                if scope["estado"] == "READY"
+                and scope["period_end"] is not None
+                and scope["period_end"] > floor
+            ]
+            if missing:
+                for key in missing:
+                    events(
+                        "quality_scores",
+                        "missing",
+                        verified,
+                        released,
+                        discrepancies=len(missing),
+                        score_id=key,
+                        fields=["quality_scores.id_resultado"],
+                    )
+                raise RuntimeError(f"Missing quality_scores for {len(missing)} READY scopes")
             cert = dict(
                 schema_id=history.SCHEMA,
                 floor=floor.isoformat(),
@@ -424,7 +531,7 @@ def run(root, deadline):
             reason = "retirement incomplete"
             for group in groups:
                 names = {n for target in group for n in ind.FOLDED.get(target, (target,))}
-                if deferred.intersection(names):
+                if initial.intersection(names):
                     require(
                         not names.intersection(dependencies(root, head.manifest)), "Protected group"
                     )
@@ -452,6 +559,14 @@ def run(root, deadline):
             )
             progress("quality_scores", "complete", verified, head, recovered)
     except Exception as exc:
+        events(
+            _status["current_table"],
+            "blocked",
+            _status["records"],
+            released=_status["physical_bytes_released"],
+            discrepancies=_status.get("discrepancies") or 1,
+            error=str(exc),
+        )
         reason = f"{reason}: {exc}"
         raise
     finally:
