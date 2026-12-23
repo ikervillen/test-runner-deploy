@@ -158,15 +158,24 @@ try {
     $runner = [PowerShell]::Create()
     $finished = $false
     $task = $null
+    $lines = [System.Collections.Concurrent.ConcurrentQueue[string]]::new()
+    function Receive-MigrationProgress {
+        $line = ''
+        while ($lines.TryDequeue([ref]$line)) { Write-Host $line }
+    }
     try {
         $null = $runner.AddScript({
-            param($cli)
-            & docker @cli 2>&1 | ForEach-Object { "$_" }
+            param($cli, $outputQueue)
+            & docker @cli 2>&1 | ForEach-Object {
+                $outputQueue.Enqueue("$_")
+                if ("$_" -ceq 'VERIFIED: 6 industrial tables, 0 pending legacy directories') { "$_" }
+            }
             [int]$LASTEXITCODE
-        }).AddArgument($arguments)
+        }).AddArgument($arguments).AddArgument($lines)
         $wrote = $true
         $task = $runner.BeginInvoke()
         while (!$task.AsyncWaitHandle.WaitOne(500)) {
+            Receive-MigrationProgress
             if ([IO.DriveInfo]::new('C').AvailableFreeSpace -le $Reserve -or [DateTime]::UtcNow -ge $until) {
                 docker --context $context stop --time $site.drain_seconds $name
                 if ($LASTEXITCODE -ne 0) { throw 'Cannot confirm migration stop' }
@@ -177,13 +186,14 @@ try {
             }
         }
         $result = @($runner.EndInvoke($task))
-        foreach ($line in $result) { Write-Host $line }
+        Receive-MigrationProgress
         if ($runner.HadErrors -or !$result.Count -or $result[-1] -ne 0 -or !($result -match '^VERIFIED: 6 industrial tables, 0 pending legacy directories$')) { throw 'Industrial contract accreditation failed' }
         $finished = $true
     } finally {
         if (!$finished -and $task -and !$task.IsCompleted) {
             docker --context $context stop --time $site.drain_seconds $name
         }
+        Receive-MigrationProgress
         $runner.Dispose()
     }
     Assert-Free | Out-Null

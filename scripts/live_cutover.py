@@ -5,16 +5,20 @@ import json
 import sys
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import portalocker
+import pyarrow.dataset as ds
 from app.gold import business_history as history
 from app.gold import industrial as ind
+from app.gold import industrial_independence as business
 from app.gold import maintenance as maint
-from app.gold.calculation_storage import MIGRATION, acknowledge_upgrade, upgrade
-from app.gold.common import atomic_json, canonical, digest, live_epoch, read_json
+from app.gold.calculation_storage import MIGRATION, OLD_BASES_URIS, acknowledge_upgrade, upgrade
+from app.gold.common import atomic_json, canonical, live_epoch, read_json
 from app.gold.publications import Snapshot, envelope
+from deltalake import DeltaTable
 
 
 def require(condition, reason):
@@ -22,31 +26,126 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def fingerprint(batches):
-    # Order-independent, bounded multiset digest. Preserve duplicates and nulls.
-    count = total = squares = 0
-    modulus = 2**521 - 1
-    for batch in batches:
-        for row in batch.to_pylist():
-            value = int.from_bytes(hashlib.sha256(canonical(row)).digest(), "big")
-            count += 1
-            total = (total + value) % modulus
-            squares = (squares + value * value) % modulus
-    return [count, digest([total, squares])]
+BATCH = 2048
 
 
-def actual(snapshot, name):
-    return fingerprint(
-        snapshot.table(name)
-        .to_pyarrow_dataset()
-        .scanner(batch_size=1024, use_threads=False, batch_readahead=1, fragment_readahead=1)
+def events(table, stage, records, released=0, **extra):
+    print(
+        json.dumps(
+            dict(
+                current_table=table,
+                phase=stage,
+                records=records,
+                physical_bytes_released=released,
+                **extra,
+            )
+        ),
+        flush=True,
+    )
+
+
+def signature(row):
+    # Per-key equality only. Never accumulate a table digest or persist hashes.
+    return hashlib.sha256(canonical({k: v for k, v in row.items() if v is not None})).digest()
+
+
+@contextmanager
+def packed_writes():
+    # The legacy productions view shares its name with the packed physical
+    # table. Limit the writer schema override to this isolated offline process.
+    original = history.SCHEMAS
+    try:
+        history.SCHEMAS = {**original, **ind.PACKED}
+        yield
+    finally:
+        history.SCHEMAS = original
+
+
+def new_rows(before, head, name):
+    dataset = head.table(name).to_pyarrow_dataset()
+    fragments = [f for f in dataset.get_fragments() if f.path not in before]
+    require(before.issubset(dataset.files) and fragments, f"Unexpected Delta replacement: {name}")
+    head._verify_files(name, [head.root / head.ref(name)["uri"] / f.path for f in fragments])
+    return (
+        ds.FileSystemDataset(fragments, dataset.schema, dataset.format, dataset.filesystem)
+        .scanner(batch_size=BATCH, use_threads=False)
         .to_batches()
     )
 
 
+def actual(head, name, batches=None, *, released=0):
+    key = "id_resultado" if name == "quality_scores" else "base_id"
+    index = {}
+    last = time.monotonic()
+    if batches is None:
+        batches = head.batches(name, _physical=True, batch_size=BATCH, max_rows=2**31)
+    for batch in batches:
+        for row in batch.to_pylist():
+            identity = row[key]
+            require(
+                identity and identity not in index, f"Duplicate or absent {name} key: {identity}"
+            )
+            index[identity] = signature(row)
+        if time.monotonic() - last >= 5:
+            events(name, "index", len(index), released)
+            last = time.monotonic()
+    return index
+
+
+def transfer(root, head, source, name, progress, released):
+    progress(name, "index", 0, head)
+    index = actual(head, name, released=released)
+    key = "id_resultado" if name == "quality_scores" else "base_id"
+    batches = (
+        ind._stream_quality_scores(source, BATCH)
+        if name == "quality_scores"
+        else ind._stream_packed(source, name, BATCH)
+    )
+    added = count = 0
+    pending = {}
+    last = time.monotonic()
+
+    def flush():
+        nonlocal head, added
+        if not pending:
+            return
+        before = set(head.table(name).to_pyarrow_dataset().files)
+        with packed_writes():
+            history._append(root, head, {name: pending})
+        head = snapshot(root)
+        recovered = actual(head, name, new_rows(before, head, name))
+        require(
+            recovered == {k: signature(v) for k, v in pending.items()}, f"Append differs: {name}"
+        )
+        added += len(pending)
+        pending.clear()
+        progress(name, "appended", count, head, added)
+
+    for batch in batches:
+        for row in batch.to_pylist():
+            identity = row[key]
+            if identity in index:
+                require(
+                    index[identity] == signature(row),
+                    f"Full row equivalence failed: {name} {identity}",
+                )
+            else:
+                pending[identity] = row
+            index[identity] = None  # a second source row must fail, even if identical
+            count += 1
+        if len(pending) >= BATCH:
+            flush()
+        if time.monotonic() - last >= 5:
+            progress(name, "compare", count, head, added)
+            last = time.monotonic()
+    flush()
+    progress(name, "matched", count, head, added)
+    return head, added
+
+
 def snapshot(root, identity=None):
     return Snapshot.open(
-        root, publication_id=identity, require_gold_contract=True, table_cache_size=0, scoped=True
+        root, publication_id=identity, require_gold_contract=True, table_cache_size=6, scoped=True
     )
 
 
@@ -64,42 +163,30 @@ def validate_target(target):
     )
 
 
-def prove(root, journal):
-    target = snapshot(root, journal["migrated_publication_id"])
-    validate_target(target)
-    source_id = journal["source_publication_id"]
+def check_source(root, state, head):
+    # Only the two endpoints of the transaction, never the publication chain.
     require(
-        ind.is_industrial(target.manifest)
-        and target.manifest["previous_publication_id"] == source_id
-        and journal["completed_tables"] == {r["name"]: r for r in target.manifest["tables"]},
-        "Migration journal differs from publication",
+        state.get("kind") == "industrial-migration" and state["state"] == "ACKNOWLEDGED",
+        "Invalid migration journal",
     )
-    receipt = root / ("verified-cutover-" + target.publication_id + ".json")
-    proof = {
-        "source": source_id,
-        "target": target.publication_id,
-        "manifest": target.manifest["manifest_hash"],
-        "tables": {},
-    }
-    if receipt.exists():
-        prior = read_json(receipt)
-        for name in ind.INDUSTRIAL:
-            proof["tables"][name] = actual(target, name)
-        require(proof == prior, "Migration proof changed")
-        return
-    source = snapshot(root, source_id)
-    require(ind.persisted_names(source.manifest) == set(ind.LEGACY_TABLES), "Unexpected source")
+    migrated = envelope(root, state["migrated_publication_id"])[1]
+    require(
+        migrated["previous_publication_id"] == state["source_publication_id"]
+        and state["completed_tables"] == {r["name"]: r for r in migrated["tables"]},
+        "Unrelated migration journal",
+    )
     for name in ind.INDUSTRIAL:
-        batches = (
-            ind._stream_quality_scores(source, 1024)
-            if name == "quality_scores"
-            else ind._stream_packed(source, name, 1024)
+        old, current = state["completed_tables"][name], head.ref(name)
+        require(
+            old["table_id"] == current["table_id"]
+            and old["delta_version"] <= current["delta_version"],
+            f"Unrelated industrial table: {name}",
         )
-        expected = fingerprint(batches)
-        require(actual(target, name) == expected, f"Full row equivalence failed: {name}")
-        proof["tables"][name] = expected
-        print("verified", name, expected[0], flush=True)
-    atomic_json(receipt, proof)
+    source = snapshot(root, state["source_publication_id"])
+    require(ind.persisted_names(source.manifest) == set(ind.LEGACY_TABLES), "Unexpected source")
+    for ref in source.manifest["tables"]:
+        require(ref["uri"] == "tables/" + ref["name"], "Unexpected source path")
+    return source
 
 
 def report(root, initial, blockers, reason):
@@ -166,7 +253,8 @@ def run(root, deadline):
                 kind = state.get("kind")
                 reason = "operation:" + path.name
                 if kind == history.OPERATION:
-                    history.resume(root, path, state)
+                    with packed_writes():
+                        history.resume(root, path, state)
                 elif kind == MIGRATION:
                     acknowledge_upgrade(root, path, state)
                 elif kind == "industrial-migration":
@@ -176,84 +264,193 @@ def run(root, deadline):
             budget()
             head = snapshot(root)
             if not ind.is_industrial(head.manifest):
-                ind.migrate(root, cleanup=False)
+                ind.migrate(
+                    root, cleanup=False, failpoint=lambda stage: events(stage, "migrating", 0)
+                )
             else:
                 upgrade(root, head)
             require(not maint._pending_operations(root), "Unfinished publication")
-            reason = "unverified migration"
-            journals = list((root / "operations").glob("migrate-*.json"))
-            require(journals or not initial, "Legacy data without migration journal")
-            for path in journals:
-                state = read_json(path)
-                require(
-                    state.get("kind") == "industrial-migration"
-                    and state["state"] == "ACKNOWLEDGED",
-                    "Invalid migration journal",
-                )
-                prove(root, state)
-            reason = "business_history incomplete"
-            budget()
-            result = history.advance(root, seconds=45)
-            print(
-                json.dumps(
-                    {
-                        "history": result.get("status"),
-                        "verified": result.get("verified"),
-                        "recovered": result.get("recovered"),
-                    }
-                ),
-                flush=True,
-            )
-            reason = result["status"]
-            require(reason == "INDEPENDENT", reason)
             head = snapshot(root)
-            cert = head.manifest["business_history"]
-            require(
-                cert.get("schema_id") == history.SCHEMA
-                and cert.get("floor") == live_epoch().isoformat()
-                and isinstance(cert.get("verified"), int),
-                "Invalid history certificate",
-            )
             validate_target(head)
-            # History may append revisions, but must never replace migrated files.
-            for path in journals:
-                target = snapshot(root, read_json(path)["migrated_publication_id"])
-                for name in ind.INDUSTRIAL:
-                    require(
-                        set(target.table(name).file_uris()).issubset(head.table(name).file_uris()),
-                        f"Lost migrated files: {name}",
-                    )
-            before = {name: actual(head, name) for name in ind.INDUSTRIAL}
-            blockers = dependencies(root, head.manifest)
-            require(not blockers, "Legacy dependencies still pinned")
-            reason = "retirement incomplete"
-            plan = {}
-            while True:
+            journals = list((root / "operations").glob("migrate-*.json"))
+            require(len(journals) == 1 or not initial, "Missing or ambiguous source transaction")
+            source = check_source(root, read_json(journals[0]), head) if initial else None
+            for name in ind.INDUSTRIAL:
+                table = head.table(name)
+                require(
+                    table.version() == DeltaTable(str(root / head.ref(name)["uri"])).version(),
+                    f"Unpublished industrial changes: {name}",
+                )
+            progress_path = root / "group-cutover.json"
+            released = recovered = 0
+
+            def progress(name, stage, count, current, added=0):
                 budget()
-                check_readers()
-                require(not maint._pending_operations(root), "Pending operation")
-                require(envelope(root)[1]["publication_id"] == head.publication_id, "Head moved")
-                result = maint.maintain_live(root, seconds=30, phase=0, offline=True, plan=plan)
-                reason = result["status"]
-                require(
-                    reason in {"MAINTAINED", "PARTIAL"} and not result.get("isolated_dependencies"),
-                    "Retention blocked: " + reason,
+                record = dict(
+                    table=name,
+                    phase=stage,
+                    records=count,
+                    publication=current.publication_id,
+                    added=added,
+                    physical_bytes_released=released,
                 )
-                remaining = [n for n in ind.LEGACY_TABLES if (root / "tables" / n).exists()]
-                if not remaining:
-                    break
-                require(
-                    result["files"] or reason == "PARTIAL", "Protected or unretired legacy tables"
-                )
-            after = snapshot(root)
-            require(
-                after.publication_id == head.publication_id
-                and all(actual(after, n) == before[n] for n in ind.INDUSTRIAL),
-                "Industrial data changed during retirement",
+                atomic_json(progress_path, record)
+                events(name, stage, count, released, added=added)
+
+            def retire(names):
+                nonlocal blockers, released
+                if not names:
+                    return
+                with (
+                    portalocker.Lock(root / "live.priority.lock", timeout=0),
+                    portalocker.Lock(root / "pipeline.lock", timeout=0),
+                    portalocker.Lock(root / "writer.lock", timeout=0),
+                ):
+                    check_readers()
+                    require(not maint._pending_operations(root), "Pending operation")
+                    require(
+                        envelope(root)[1]["publication_id"] == head.publication_id, "Head moved"
+                    )
+                    blockers = dependencies(root, head.manifest)
+                    for name in sorted(set(names) - blockers.keys()):
+                        path = root / "tables" / name
+                        if not path.exists():
+                            continue
+                        # All sources except this one stay pinned, including the old bases layout.
+                        pins = {f"tables/{other}" for other in ind.LEGACY_TABLES if other != name}
+                        pins.update(OLD_BASES_URIS)
+                        progress(name, "retiring", 0, head)
+                        while path.exists():
+                            budget()
+                            sweep = maint._LiveSweep(time.monotonic() + 30, time.time())
+                            maint._retire_live_tables(root, pins, sweep)
+                            released += sweep.physical
+                            events(name, "retiring", 0, released, files=sweep.files)
+                            require(
+                                sweep.files or not path.exists(), "Protected or unretired: " + name
+                            )
+                        progress(name, "removed", 0, head)
+
+            # This is a delete-in-progress marker, not a proof cache. It never
+            # authorizes a different group or a different published generation.
+            intent = root / "retiring-group.json"
+            resuming = []
+
+            def handoff(names):
+                atomic_json(intent, dict(publication=head.publication_id, sources=sorted(names)))
+
+            if initial and intent.is_file():
+                saved = read_json(intent)
+                if saved["sources"]:
+                    require(
+                        saved["publication"] == head.publication_id, "Interrupted removal differs"
+                    )
+                    resuming = saved["sources"]
+
+            # Bases use the original score start and component values. No source
+            # in this first dependency group can be retired before the third match.
+            groups = [
+                ("quality_scores", "score_components", ind.BASES),
+                ("mia_references",),
+                ("productions",),
+                ("processing_state",),
+            ]
+            deferred = set()
+            for group in groups:
+                names = {n for target in group for n in ind.FOLDED.get(target, (target,))}
+                existing = {n for n in names if (root / "tables" / n).exists()}
+                if not existing:
+                    continue
+                require(source is not None, "Unidentified source")
+                # If an earlier run stopped between removals, never read partially
+                # retired siblings. Finish the already compared group first.
+                if resuming == sorted(names):
+                    retire(names)
+                    handoff(set())
+                    continue
+                else:
+                    require(existing == names, "Incomplete legacy group without handoff")
+                    for name in sorted(names):
+                        ref = source.ref(name)
+                        table = DeltaTable(str(root / ref["uri"]))
+                        require(
+                            table.metadata().id == ref["table_id"]
+                            and table.version() == ref["delta_version"],
+                            f"Unpublished legacy changes: {name}",
+                        )
+                    for target in group:
+                        reason = f"comparing {target}"
+                        head, added = transfer(root, head, source, target, progress, released)
+                        recovered += added
+                if names.intersection(dependencies(root, head.manifest)):
+                    deferred.update(names)
+                else:
+                    handoff(names)
+                    retire(names)
+                    handoff(set())
+
+            reason = "six-table replay"
+            configs = {}
+            batch = []
+            verified = 0
+            floor = live_epoch()
+            progress("quality_scores", "replay", 0, head)
+            for block in head.batches(
+                "quality_scores", batch_size=business.BATCH, max_rows=2**31, _physical=True
+            ):
+                for row in block.to_pylist():
+                    if row.get("vigente") is False or row["corte"] <= floor:
+                        continue
+                    batch.append(row)
+                    if len(batch) == business.BATCH:
+                        verified += business._verify_batch(root, head, batch, configs)
+                        progress("quality_scores", "replay", verified, head)
+                        batch.clear()
+            if batch:
+                verified += business._verify_batch(root, head, batch, configs)
+                progress("quality_scores", "replay", verified, head)
+            cert = dict(
+                schema_id=history.SCHEMA,
+                floor=floor.isoformat(),
+                verified=verified,
+                recovered=recovered,
             )
+            previous = head.manifest.get("business_history") or {}
+            if any(previous.get(k) != cert[k] for k in ("schema_id", "floor", "verified")):
+                history._append(root, head, {}, certificate=cert)
+                head = snapshot(root)
+                require(head.manifest.get("business_history") == cert, "Unconfirmed history")
+            validate_target(head)
+            reason = "retirement incomplete"
+            for group in groups:
+                names = {n for target in group for n in ind.FOLDED.get(target, (target,))}
+                if deferred.intersection(names):
+                    require(
+                        not names.intersection(dependencies(root, head.manifest)), "Protected group"
+                    )
+                    handoff(names)
+                    retire(names)
+                    handoff(set())
+            retire(set(ind.OMITTED))
+            require(
+                not any((root / "tables" / n).exists() for n in ind.LEGACY_TABLES),
+                "Protected legacy sources remain",
+            )
+            check_readers()
+            require(not maint._pending_operations(root), "Pending operation")
+            require(envelope(root)[1]["publication_id"] == head.publication_id, "Head moved")
+            if maint._technical_floor(root) != head.publication_id:
+                atomic_json(
+                    root / "technical-retention.json",
+                    {
+                        "schema_id": "gold-offline-technical-floor-v1",
+                        "publication_id": head.publication_id,
+                    },
+                )
             require(
                 maint._technical_floor(root) == head.publication_id, "Unconfirmed technical floor"
             )
+            progress("quality_scores", "complete", verified, head, recovered)
     except Exception as exc:
         reason = f"{reason}: {exc}"
         raise
