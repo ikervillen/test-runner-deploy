@@ -292,7 +292,6 @@ def install_progress():
     def trace_rows(fn, phase):
         def traced(*args, **kwargs):
             name = next((arg for arg in reversed(args) if isinstance(arg, str)), "")
-            progress(phase + "_start", table=name)
             started = last = time.monotonic()
             count = 0
             for row in fn(*args, **kwargs):
@@ -302,8 +301,9 @@ def install_progress():
                     progress(phase, table=name, rows=count, seconds=round(now-started, 1))
                     last = now
                 yield row
-            progress(phase + "_end", table=name, rows=count,
-                     seconds=round(time.monotonic()-started, 1))
+            if time.monotonic() - started >= 15:
+                progress(phase + "_end", table=name, rows=count,
+                         seconds=round(time.monotonic()-started, 1))
         return traced
 
     independent._legacy_rows = trace_rows(independent._legacy_rows, "legacy_scan")
