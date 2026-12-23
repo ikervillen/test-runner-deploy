@@ -33,11 +33,20 @@ def test_cutover_requires_full_equality_and_resumes_after_partial_removal(
     reader.unlink()
     dirs = [root / "tables" / n for n in cut.ind.LEGACY_TABLES]
     assert len(dirs) == 36 and all(d.is_dir() for d in dirs)
+    (root / "verified-cutover-stale.json").write_text("invalid")
+    (root / "history-cutover.json").write_text('{"verified":999999}')
+
+    def forbid(*args, **kwargs):
+        pytest.fail("No publication-chain recovery during industrial cutover")
+
+    monkeypatch.setattr(cut.business, "_fill_from_pins", forbid)
     actual = cut.actual
 
-    def changed(head, name):
-        count, sig = actual(head, name)
-        return [count, "changed" if name == "score_components" else sig]
+    def changed(head, name, **kwargs):
+        index = actual(head, name, **kwargs)
+        if name == "score_components":
+            index[next(iter(index))] = b"changed"
+        return index
 
     with monkeypatch.context() as patch:
         patch.setattr(cut, "actual", changed)
@@ -64,6 +73,9 @@ def test_cutover_requires_full_equality_and_resumes_after_partial_removal(
         for line in capsys.readouterr().out.splitlines()
         if line.startswith('{"table":')
     ]
+    progress = json.loads((root / "group-cutover.json").read_text())
+    assert progress["phase"] == "complete"
+    assert progress["physical_bytes_released"] > 0
     assert len(rows) == 36
     assert {row["table"] for row in rows} == set(cut.ind.LEGACY_TABLES)
     assert all(row["state"] == "REMOVED" and not row["dependencies"] for row in rows)
