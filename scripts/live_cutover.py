@@ -14,7 +14,6 @@ from app.gold import industrial as ind
 from app.gold import maintenance as maint
 from app.gold.calculation_storage import MIGRATION, acknowledge_upgrade, upgrade
 from app.gold.common import atomic_json, canonical, digest, live_epoch, read_json
-from app.gold.live_retention import migrate as finish_archive
 from app.gold.publications import Snapshot, envelope
 
 
@@ -193,31 +192,20 @@ def run(root, deadline):
                 )
                 prove(root, state)
             reason = "business_history incomplete"
-            plan = {}
-            while not envelope(root)[1].get("business_history"):
-                budget()
-                result = history.advance(root, seconds=45)
-                print(
-                    json.dumps(
-                        {
-                            "history": result.get("status"),
-                            "verified": result.get("verified"),
-                            "next_hour": result.get("next_hour"),
-                        }
-                    ),
-                    flush=True,
-                )
-                if result["status"] == "ARCHIVE_CATCHUP":
-                    budget()
-                    result = finish_archive(
-                        root, budget=96, max_publications=96, seconds=45, plan=plan
-                    )
-                reason = result["status"]
-                require(
-                    reason
-                    in {"VERIFYING", "IMPORTING_REVISIONS", "INDEPENDENT", "PARTIAL", "COMPLETE"},
-                    reason,
-                )
+            budget()
+            result = history.advance(root, seconds=45)
+            print(
+                json.dumps(
+                    {
+                        "history": result.get("status"),
+                        "verified": result.get("verified"),
+                        "recovered": result.get("recovered"),
+                    }
+                ),
+                flush=True,
+            )
+            reason = result["status"]
+            require(reason == "INDEPENDENT", reason)
             head = snapshot(root)
             cert = head.manifest["business_history"]
             require(
