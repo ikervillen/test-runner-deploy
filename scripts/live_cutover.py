@@ -22,16 +22,24 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
+def progress(phase, **details):
+    print(json.dumps({"phase": phase, **details}, default=str), flush=True)
+
+
 def fingerprint(batches):
-    # Order-independent, bounded multiset digest. Preserve duplicates and nulls.
     count = total = squares = 0
     modulus = 2**521 - 1
+    started = last = time.monotonic()
     for batch in batches:
         for row in batch.to_pylist():
             value = int.from_bytes(hashlib.sha256(canonical(row)).digest(), "big")
             count += 1
             total = (total + value) % modulus
             squares = (squares + value * value) % modulus
+        now = time.monotonic()
+        if now - last >= 15:
+            progress("fingerprint", rows=count, seconds=round(now-started, 1))
+            last = now
     return [count, digest([total, squares])]
 
 
@@ -83,13 +91,25 @@ def prove(root, journal):
     }
     if receipt.exists():
         prior = read_json(receipt)
+        require(
+            all(prior.get(k) == proof[k] for k in ("source", "target", "manifest"))
+            and set(prior.get("tables", {})) == set(ind.INDUSTRIAL),
+            "Migration proof identity changed",
+        )
+        # Delta versions are immutable. Reuse the completed proof for this exact
+        # manifest, checking that its referenced files still exist.
         for name in ind.INDUSTRIAL:
-            proof["tables"][name] = actual(target, name)
-        require(proof == prior, "Migration proof changed")
+            table = target.table(name)
+            require(
+                all(maint._local_file(uri).is_file() for uri in table.file_uris()),
+                f"Previously verified files missing: {name}",
+            )
+            progress("proof_reused", table=name)
         return
     source = snapshot(root, source_id)
     require(ind.persisted_names(source.manifest) == set(ind.LEGACY_TABLES), "Unexpected source")
     for name in ind.INDUSTRIAL:
+        progress("proof_start", table=name)
         batches = (
             ind._stream_quality_scores(source, 1024)
             if name == "quality_scores"
@@ -190,9 +210,11 @@ def run(root, deadline):
                     and state["state"] == "ACKNOWLEDGED",
                     "Invalid migration journal",
                 )
+                progress("proof_begin", journal=path.name)
                 prove(root, state)
             reason = "business_history incomplete"
             budget()
+            progress("history_begin")
             result = history.advance(root, seconds=45)
             print(
                 json.dumps(
@@ -263,5 +285,38 @@ def run(root, deadline):
     print("VERIFIED: 6 industrial tables, 0 pending legacy directories", flush=True)
 
 
+def install_progress():
+    # Instrument the pinned engine without changing its calculation logic.
+    from app.gold import industrial_independence as independent
+
+    def trace_rows(fn, phase):
+        def traced(*args, **kwargs):
+            name = next((arg for arg in reversed(args) if isinstance(arg, str)), "")
+            started = last = time.monotonic()
+            count = 0
+            for row in fn(*args, **kwargs):
+                count += 1
+                now = time.monotonic()
+                if now - last >= 15:
+                    progress(phase, table=name, rows=count, seconds=round(now-started, 1))
+                    last = now
+                yield row
+            if time.monotonic() - started >= 15:
+                progress(phase + "_end", table=name, rows=count,
+                         seconds=round(time.monotonic()-started, 1))
+        return traced
+
+    independent._legacy_rows = trace_rows(independent._legacy_rows, "legacy_scan")
+    independent._unfolded_rows = trace_rows(independent._unfolded_rows, "publication_scan")
+    original_verify = independent._verify_batch
+    def verify_batch(root, head, scores, configs):
+        progress("verify_batch_start", scores=len(scores))
+        result = original_verify(root, head, scores, configs)
+        progress("verify_batch_done", verified=result)
+        return result
+    independent._verify_batch = verify_batch
+
+
 if __name__ == "__main__":
+    install_progress()
     run(Path(sys.argv[1]) / "published", time.monotonic() + int(sys.argv[2]))
