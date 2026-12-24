@@ -2049,11 +2049,13 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
     for ref in snapshot.wire_document["tables"]:
         for page in ref.get("parts_pages", []):
             publish_reference(snapshot.root, target, page)
-    immutable_json(
-        target / f"{snapshot.publication_id}.json",
-        snapshot.wire_document,
-        max_bytes=MAX_MANIFEST_BYTES,
-    )
+    manifest_name = f"{snapshot.publication_id}.json"
+    if (snapshot.root / manifest_name).is_file():
+        publish_reference(
+            snapshot.root, target, {"uri": manifest_name, "hash": snapshot.publication_id}
+        )
+    else:
+        immutable_json(target / manifest_name, snapshot.wire_document, max_bytes=MAX_MANIFEST_BYTES)
     copied = Evidence.open(target, snapshot.publication_id)
     if copied.document["schema_id"] != SCHEMA:
         raise IntegrityError("Gold copied evidence schema differs")

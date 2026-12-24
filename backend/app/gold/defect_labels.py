@@ -89,12 +89,15 @@ def _evidence_labels(evidence_root, identity, cache=None):
     return names
 
 
-def preserve(root, evidence_root, identity, cache):
+def preserve(root, evidence_root, identity, cache, *, dry_run=False):
     """Keep the original labels independently of a retiring input manifest."""
     if _binding(root, identity).is_file():
+        if load(root, identity) is None:
+            raise IntegrityError("Missing bound catalog")
         return
     names = _evidence_labels(evidence_root, identity, cache)
-    publish(root, identity, names)
+    if not dry_run:
+        publish(root, identity, names)
 
 
 def load(root, identity):

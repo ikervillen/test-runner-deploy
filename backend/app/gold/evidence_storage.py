@@ -16,7 +16,7 @@ OBJECT = re.compile(r"([0-9a-f]{64})\.parquet")
 
 
 def publish_reference(source, target, ref):
-    from ingesta_delta_lake.association_cas import publish, sync
+    from ingesta_delta_lake.association_cas import sync
 
     src = within(source, ref["uri"])
     dst = within(target, ref["uri"])
@@ -37,9 +37,31 @@ def publish_reference(source, target, ref):
         kind = "existing_link" if src.samefile(dst) else "existing_copy"
     except OSError as exc:
         # Separate filesystems can still use the existing, self-contained copy protocol.
-        if exc.errno not in {errno.EXDEV, errno.ENOTSUP}:
+        if exc.errno not in {errno.EXDEV, errno.ENOTSUP, errno.EPERM, errno.EACCES, errno.ENOSYS}:
             raise
-        publish(dst, src.read_bytes())
+        # The Gold writer owns the destination. Docker Desktop binds may not
+        # support links even between two names inside the target directory.
+        import shutil
+        from hashlib import file_digest
+
+        temporary = dst.with_name(f".copy-{uuid4().hex}")
+        try:
+            with src.open("rb") as reader, temporary.open("xb") as writer:
+                shutil.copyfileobj(reader, writer, 1024 * 1024)
+                writer.flush()
+                os.fsync(writer.fileno())
+            with temporary.open("rb") as reader:
+                if file_digest(reader, "sha256").hexdigest() != ref["hash"]:
+                    raise IntegrityError("Cross-device evidence differs")
+            from ingesta_delta_lake.association_cas import install_immutable
+
+            try:
+                install_immutable(temporary, dst)
+            except FileExistsError:
+                checked_file(target, ref)
+                return "existing_copy"
+        finally:
+            temporary.unlink(missing_ok=True)
         kind = "new_copy"
     sync(dst.parent)
     return kind

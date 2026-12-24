@@ -407,6 +407,12 @@ def referenced_files(root, identity: str, *, files=None, check=lambda: None) -> 
     return files
 
 
+def object_key(path):
+    # A full Path per immutable page consumed hundreds of MiB on the live store.
+    # Include the directory: two objects can legitimately have the same digest.
+    return (path.parent.name, path.suffix, bytes.fromhex(_publication_id(path.stem)))
+
+
 def walk_references(root, identity, paths, complete):
     """Provide checkpoints during an immutable graph walk.
 
@@ -419,19 +425,22 @@ def walk_references(root, identity, paths, complete):
     document = read_json(manifest, max_bytes=MAX_MANIFEST_BYTES)
     if digest(document) != identity or "tables" not in document:
         raise IntegrityError("Gold input pin is corrupt")
-    paths.add(manifest)
+    paths.add(object_key(manifest))
 
     def visit(ref):
         if not isinstance(ref, dict) or "uri" not in ref:
             return
-        path = within(root, ref["uri"])
-        if not path.is_file():
-            raise IntegrityError("Gold input pin is incomplete")
-        if path in complete:
-            if path.suffix == ".json" and complete[path] != ref.get("hash"):
-                raise IntegrityError("Gold input pin confirms a different immutable object")
+        path = root / ref["uri"]
+        key = object_key(path)
+        if ref.get("hash", path.stem) != path.stem:
+            raise IntegrityError("Gold input pin confirms a different immutable object")
+        if path.parent not in (root / "data", root / "index", root / "index" / "tree"):
+            raise IntegrityError("Invalid immutable object path")
+        if key in complete:
             return
-        paths.add(path)
+        if within(root, ref["uri"]) != path or not path.is_file():
+            raise IntegrityError("Gold input pin is incomplete")
+        paths.add(key)
         yield
         if path.suffix == ".json":
             node = read_json(path, max_bytes=max(PAGE_LIMIT, MAX_MANIFEST_BYTES))
@@ -439,7 +448,7 @@ def walk_references(root, identity, paths, complete):
                 raise IntegrityError("Gold input pin is corrupt")
             for child in (*node.get("parts", ()), *node.get("children", {}).values()):
                 yield from visit(child)
-        complete[path] = ref.get("hash")
+        complete.add(key)
 
     yield
     for ref in document["tables"]:

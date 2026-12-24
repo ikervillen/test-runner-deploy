@@ -326,7 +326,7 @@ class Worker:
         remaining = self.policy.latency_seconds - self.last_cycle_seconds
         if remaining <= 5:
             return
-        self.maintenance_due = monotonic() + 60
+        self.maintenance_due = monotonic() + 30
         published = self.root / "published"
         started = monotonic()
         try:
@@ -340,13 +340,17 @@ class Worker:
         try:
             result["storage_maintenance"] = maintain_live(
                 self.root,
-                seconds=min(20, left),
+                seconds=min(10, left),
                 phase=self.maintenance_phase,
                 acknowledged=self.acknowledged,
                 history_pending=result["storage_history"]["status"]
                 in {"VERIFYING", "ARCHIVE_CATCHUP", "IMPORTING_REVISIONS", "HISTORY_DATA_MISSING"},
                 plan=self.storage_plan,
             )
+            # Drain a backlog between cycles; never loop or delay the next score.
+            report = result["storage_maintenance"]
+            if report["status"] == "PARTIAL" or report["files"]:
+                self.maintenance_due = monotonic() + self.policy.poll_seconds
         except Exception as exc:
             result["storage_maintenance"] = {"status": "DEFERRED", "reason": str(exc)}
         finally:
