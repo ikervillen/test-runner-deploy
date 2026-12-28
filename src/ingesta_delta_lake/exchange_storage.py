@@ -102,7 +102,7 @@ def _compact(path):
     return _span(info) - extra
 
 
-def compact_silver(root, plan, *, before, limit, check):
+def compact_silver(root, plan, *, before, limit, check, visit=None):
     """Keep immutable Silver pins readable, replacing only byte-identical copies."""
     directories = (root / "publications", root / "controls")
     if any(path.is_symlink() for path in (root, *directories)):
@@ -119,8 +119,14 @@ def compact_silver(root, plan, *, before, limit, check):
             break
         if len(path.stem) != 64 or any(c not in "0123456789abcdef" for c in path.stem):
             continue
-        if path.stat().st_mtime < before and path.stat().st_size > 4096:
-            released += _compact(path)
+        info = path.lstat()
+        if info.st_mtime >= before or info.st_size <= 4096 or info.st_nlink != 1:
+            continue
+        if not path.is_symlink() and path.is_file():
+            if visit is None:
+                released += _compact(path)
+            else:
+                visit(path)
     return released
 
 

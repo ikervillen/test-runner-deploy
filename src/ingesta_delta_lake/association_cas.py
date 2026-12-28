@@ -4,6 +4,7 @@ Boundaries follow hashes of JSON object segments, so inserting records does not
 shift all subsequent blocks. The bytes remain identical, including legacy JSON.
 """
 
+import errno
 import gzip
 import hashlib
 import json
@@ -38,6 +39,28 @@ def sync(path):
             os.close(fd)
 
 
+def install_immutable(temporary, path):
+    """Atomically publish a complete file without replacing a concurrent writer."""
+    try:
+        os.link(temporary, path)
+        return
+    except OSError as error:
+        if error.errno not in (errno.ENOTSUP, errno.EPERM, errno.EACCES, errno.ENOSYS, errno.EXDEV):
+            raise
+    if os.name == "nt":
+        # Windows rename fails when the destination exists.
+        os.rename(temporary, path)
+        return
+    # NTFS bind via Docker Desktop: same-directory rename without replacement.
+    # Refuse the write if the host cannot offer this primitive either.
+    import ctypes
+
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    if rename(-100, os.fsencode(temporary), -100, os.fsencode(path), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(path))
+
+
 def publish(path, data):
     """Publish immutable, durable bytes; never overwrite an existing object."""
     if path.is_symlink():
@@ -55,7 +78,7 @@ def publish(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temporary, path)
+            install_immutable(temporary, path)
         except FileExistsError:
             if path.read_bytes() != data:
                 raise IntegrityError("Concurrent association object differs") from None

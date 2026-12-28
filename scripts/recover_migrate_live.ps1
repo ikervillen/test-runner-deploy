@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $RestoredRevision = 'beabec97931250f0b0689920f216ab2ddf58c6bf'
 $RestoredGold = '3a116f0a9ec888fb66afd44428865d93475c2f13'
-$RecoverGold = '729a3531b6d8bad5f9b3eabe530516cd37a597a5'
+$RecoverGold = '5068af861bf007fe4c3f41fa77a92d68cf0eae92'
 $TargetRevision = $env:GITHUB_SHA
 $Project = 'fenix-aiala-independent'
 $Reserve = 5GB
@@ -140,7 +140,19 @@ try {
     $command = @('--entrypoint', '/opt/venv/bin/python', $image.Id, '-B', '-m',
         'app.gold', 'recover-storage', '--root', '/recovery-gold', '--offline')
 
-    $dry = (Invoke-Engine @runtime --mount "$goldMount,readonly" @command) -join "`n"
+    $extraRead = @()
+    $extraWrite = @()
+    foreach ($child in $gold.Mounts) {
+        if (-not $child.Destination.StartsWith('/pipelines/live/gold/')) { continue }
+        $relative = $child.Destination.Substring('/pipelines/live/gold/'.Length)
+        if ($child.Type -cne 'bind' -or -not $child.RW -or
+            $relative -cnotmatch '^(inputs|published/evidence|checkpoint/auxiliary)(/(data|index(/(tree|ack))?))?\z' -or
+            $child.Source -match '[,"\r\n]') { throw "Unsupported recovery mount $relative" }
+        $spec = "type=bind,source=$($child.Source),target=/recovery-gold/$relative"
+        $extraRead += @('--mount', "$spec,readonly")
+        $extraWrite += @('--mount', $spec)
+    }
+    $dry = (Invoke-Engine @runtime --mount "$goldMount,readonly" @extraRead @command) -join "`n"
     Write-Host $dry
     $preview = $dry | ConvertFrom-Json
     if ($preview.status -cne 'DRY_RUN') { throw "Unexpected dry-run status $($preview.status)" }
@@ -151,7 +163,7 @@ try {
     $equivalence = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot 'cutover_equivalence.py')).ProviderPath
     $name = "$Project-gold-recover-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
     $runtime[3] = $name
-    $arguments = @('--context', $context) + $runtime + @(
+    $arguments = @('--context', $context) + $runtime + $extraWrite + @(
         '--mount', $goldMount, '--mount', "type=bind,source=$tool,target=/cutover.py,readonly",
         '--mount', "type=bind,source=$equivalence,target=/cutover_equivalence.py,readonly",
         '--entrypoint', '/opt/venv/bin/python', $image.Id, '-B', '/cutover.py', '/recovery-gold', '11400'

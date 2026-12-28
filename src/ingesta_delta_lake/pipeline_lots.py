@@ -211,8 +211,9 @@ def release_lot_files(root, *, apply=False, limit=None):
     return removed, logical, physical
 
 
-def _reachable_lots(root, pins):
-    seen = set()
+def _reachable_lots(root, pins, seen=None):
+    if seen is None:
+        seen = set()
     todo = [(root, identity) for identity in pins]
     while todo:
         folder, identity = todo.pop()
@@ -242,7 +243,7 @@ def _reachable_lots(root, pins):
         yield path
 
 
-def maintain_lots(root, plan, *, before, limit, check):
+def maintain_lots(root, plan, *, before, limit, check, visit=None):
     """Run after publishing, resuming the graph and directory iteration next turn."""
     pointer = root / "current.json"
     if not pointer.is_file():
@@ -254,38 +255,54 @@ def maintain_lots(root, plan, *, before, limit, check):
     pins = {head["publication_id"], *_reader_pins(root)}
     if head.get("previous_publication_id"):
         pins.add(head["previous_publication_id"])
-    if plan.get("roots") != pins:
-        plan.clear()
-        plan.update(roots=pins, walk=_reachable_lots(root, pins), live=set())
-    if plan.get("blocked"):
-        return 0
+    if not plan:
+        plan.update(before=before, roots=set(), seen=set(), young=root.glob("*.json"))
+    # Accumulate pins for just this sweep. Advancing current.json must not
+    # restart the shared page walk. Mark every retained root before sweeping.
+    new = pins - plan["roots"]
+    if new:
+        plan["roots"].update(new)
+        plan["walk"] = itertools.chain(
+            plan.get("walk", ()), _reachable_lots(root, new, plan["seen"])
+        )
     released = 0
-    for _ in range(limit):
-        if not check():
-            break
-        if "walk" in plan:
-            try:
-                path = next(plan["walk"], None)
-            except (OSError, ValueError, IntegrityError, KeyError, TypeError):
+    try:
+        removed = 0
+        for _ in range(4 * limit):
+            if not check() or removed >= limit:
+                break
+            if "walk" in plan:
+                if next(plan["walk"], None) is not None:
+                    continue
+                plan.pop("walk")
+            if "young" in plan:
+                path = next(plan["young"], None)
+                if path is not None:
+                    if valid_hash(path.stem) and path.lstat().st_mtime >= plan["before"]:
+                        plan["walk"] = _reachable_lots(root, [path.stem], plan["seen"])
+                    continue
+                plan.pop("young")
+                plan["files"] = itertools.chain(*(folder.glob("*.json") for folder in directories))
+            path = next(plan["files"], None)
+            if path is None:
                 plan.clear()
-                plan.update(roots=pins, blocked=True)
-                raise
-            if path is not None:
-                plan["live"].add(path)
+                break
+            if (path.parent, path.stem) in plan["seen"] or not valid_hash(path.stem):
                 continue
-            plan.pop("walk")
-            plan["files"] = itertools.chain(*(folder.glob("*.json") for folder in directories))
-        path = next(plan["files"], None)
-        if path is None:
-            plan.clear()
-            break
-        if path in plan["live"] or not valid_hash(path.stem) or path.is_symlink():
-            continue
-        info = path.lstat()
-        if info.st_mtime < before and path.is_file():
-            path.unlink()
-            if info.st_nlink == 1:
-                released += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+            if path.is_symlink() or not path.is_file():
+                continue
+            info = path.lstat()
+            if info.st_mtime < plan["before"]:
+                removed += 1
+                if visit is not None:
+                    visit(path)
+                    continue
+                path.unlink()
+                if info.st_nlink == 1:
+                    released += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+    except Exception:
+        plan.clear()
+        raise
     return released
 
 

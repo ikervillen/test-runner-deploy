@@ -56,18 +56,34 @@ def test_cutover_requires_full_equality_and_resumes_after_partial_removal(
     retire = cut.maint._retire_live_tables
 
     def interrupt(root, pins, sweep):
-        sweep.files = 2047
+        file_limit = 8192
+        sweep.files = file_limit - 1
+        assert not sweep.done
         retire(root, pins, sweep)
-        assert sweep.files == 2048
+        assert sweep.files == file_limit and sweep.done
         raise RuntimeError("interrupted")
+
+    def industrial_rows():
+        head = cut.snapshot(root)
+        cut.validate_target(head)
+        return {
+            name: sorted(
+                cut.signature(row)
+                for batch in head.batches(name, _physical=True)
+                for row in batch.to_pylist()
+            )
+            for name in cut.ind.INDUSTRIAL
+        }
 
     with monkeypatch.context() as patch:
         patch.setattr(cut.maint, "_retire_live_tables", interrupt)
         with pytest.raises(RuntimeError, match="interrupted"):
             execute()
     assert "PENDING" in capsys.readouterr().out
+    before_resume = industrial_rows()
     execute()
     assert all(not d.exists() for d in dirs)
+    assert industrial_rows() == before_resume
     rows = [
         json.loads(line)
         for line in capsys.readouterr().out.splitlines()
