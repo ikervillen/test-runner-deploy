@@ -225,7 +225,18 @@ def test_recovery_finds_missing_and_partial_canonical_hours_with_ar_still_blocke
     )
     assert telemetry["eligible"] == 2
     assert telemetry["discarded"] == {"ALREADY_CLOSED": 1}
-    assert telemetry["silver"] == {"LISTA_AR:WAITING_INPUT": 1}
+    # Both the outgoing truncated cut and the incoming partial hour check AR.
+    # A pending coverage flag is re-evaluated even when only MIA changed.
+    assert telemetry["silver"] == {"LISTA_AR:WAITING_INPUT": 2}
+    for bounds, closure in zip(((START, END), (END, start)), expected, strict=True):
+        individual = {}
+        assert recover_closures(
+            snapshot, coverage, bounds, 100, telemetry=individual, **options
+        ) == [closure]
+        assert individual["silver"] == {"LISTA_AR:WAITING_INPUT": 1}
+    closed = {}
+    assert not recover_closures(snapshot, coverage, (start, end), 100, telemetry=closed, **options)
+    assert closed["silver"] == {}
     assert (
         recover_closures(
             snapshot, coverage, (START, end), 100, after=[START.isoformat(), "outgoing"], **options
