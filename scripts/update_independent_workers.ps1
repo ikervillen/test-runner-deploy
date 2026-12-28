@@ -172,6 +172,66 @@ function Assert-GoldVolumeIdle([string]$Volume) {
     }
 }
 
+function Test-FenixTechnicalTarget([string]$Target) {
+    return $Target -cmatch '^(/pipelines/live/exchange(/(lots|silver|bronze|lot-reviews)(/[a-zA-Z0-9_-]+)*)?|(/pipelines/live)?/gold/(inputs|published/evidence|checkpoint/auxiliary)(/(data|index(/(tree|ack))?))?)\z'
+}
+
+function Copy-FenixTechnicalBinds($Worker, $Definition, [string]$Service) {
+    # Carry only exact Docker Desktop binds already mounted by this service.
+    $actual = @(Get-BackendMounts $Worker | Where-Object {
+        $_.type -ceq 'bind' -and (Test-FenixTechnicalTarget $_.target)
+    })
+    foreach ($declared in $Definition.volumes) {
+        if ($declared.type -ceq 'bind' -and (Test-FenixTechnicalTarget $declared.target) -and
+            $declared.target -cnotin $actual.target) {
+            throw "Montaje sin acreditar en $Service $($declared.target)"
+        }
+    }
+    foreach ($item in $actual) {
+        $target = $item.target
+        $exchange = $target.StartsWith('/pipelines/live/exchange')
+        $owner = if ($exchange) { 'ingesta-live' } else { 'gold-live' }
+        if (($exchange -and $Service -cnotin @('ingesta-live','gold-live')) -or
+            (-not $exchange -and $Service -cnotin @('backend','gold-live')) -or
+            $item.writable -ne ($Service -ceq $owner)) {
+            throw "Permisos de montaje incorrectos en $Service $target"
+        }
+        if ($item.identity -cnotmatch '^/run/desktop/mnt/host/([a-z])/(.+)$') {
+            throw "Origen NTFS no reconocido en $target"
+        }
+        $source = $Matches[1].ToUpperInvariant() + ':/' + $Matches[2]
+        if ($source -match '(^|/)\.\.?(/|$)|[\x00-\x1f$]') { throw "Ruta insegura en $target" }
+        $prior = @($Definition.volumes | Where-Object target -ceq $target)
+        if ($prior.Count -gt 1) { throw "Montaje ambiguo en $target" }
+        if ($prior.Count -eq 1 -and $prior[0].type -ceq 'bind') {
+            $saved = Get-BackendMounts ([pscustomobject]@{ Mounts=@([pscustomobject]@{
+                Type='bind'; Source=$prior[0].source; Destination=$target; RW=(-not $prior[0].read_only)
+            }) })
+            if ($saved.identity -cne $item.identity -or $saved.writable -ne $item.writable) {
+                throw "El bind activo difiere del Compose en $target"
+            }
+            $binding = $prior[0]
+        } else {
+            if ($prior.Count -and ($target -cne '/pipelines/live/exchange' -or
+                $prior[0].source -cne 'live-exchange')) { throw "Colision de montaje en $target" }
+            $binding = [pscustomobject]@{type='bind';source=$source;target=$target;read_only=(-not $item.writable)}
+            $Definition.volumes = @($Definition.volumes | Where-Object target -cne $target) + @($binding)
+        }
+        if (-not $binding.bind) {
+            $binding | Add-Member -NotePropertyName bind -NotePropertyValue ([pscustomobject]@{}) -Force
+        }
+        $binding.bind | Add-Member -NotePropertyName create_host_path -NotePropertyValue $false -Force
+    }
+}
+
+function Assert-FenixTechnicalBinds($Before, $After) {
+    $expected = @(Get-BackendMounts $Before | Where-Object { Test-FenixTechnicalTarget $_.target })
+    $actual = @(Get-BackendMounts $After | Where-Object { Test-FenixTechnicalTarget $_.target })
+    if ((ConvertTo-Json -InputObject $expected -Compress) -cne (ConvertTo-Json -InputObject $actual -Compress)) {
+        throw 'El despliegue cambio las rutas o permisos del almacenamiento tecnico.'
+    }
+}
+
 function Get-BackendMounts($Backend) {
     foreach ($mount in $Backend.Mounts | Sort-Object Destination) {
         # A named volume's Docker identity is Name. Source is a daemon/driver path.
@@ -346,12 +406,19 @@ foreach ($service in $services) {
         $previousServices[$service] = @{ compose = $serviceFile; image = $ownId }
         $definition = $ownCompose.services.$service
         $compose.services.PSObject.Properties[$service].Value = $definition
+        Copy-FenixTechnicalBinds $workers[$service] $definition $service
         $expected = @($definition.volumes | Where-Object type -eq 'volume' | ForEach-Object {
             $volume = $ownCompose.volumes.($_.source).name
             if ($volume -cne $compose.volumes.($_.source).name) {
                 throw "El Compose de $service pertenece a otra generación."
             }
             "${volume}:$($_.target)"
+        } | Sort-Object)
+    }
+    if (-not $ApplicationLive -and $service -in @('gold-live','backend','ingesta-live')) {
+        Copy-FenixTechnicalBinds $workers[$service] $definition $service
+        $expected = @($definition.volumes | Where-Object type -eq 'volume' | ForEach-Object {
+            "$($compose.volumes.($_.source).name):$($_.target)"
         } | Sort-Object)
     }
     $mounted = @($workers[$service].Mounts | Where-Object { $_.Type -eq 'volume' } | ForEach-Object {
@@ -403,6 +470,7 @@ if ($FrontendOnly -or $ApplicationOnly) {
         $rollbackBackend = $oldBackend.Config.Labels.'com.docker.compose.project.config_files'
         $oldCompose = Get-Content -LiteralPath $rollbackBackend -Raw | ConvertFrom-Json
         $backend = $oldCompose.services.backend
+        Copy-FenixTechnicalBinds $oldBackend $backend backend
         $oldBackendImage = (Invoke-Docker image inspect $backend.image --format '{{.Id}}') -join ''
         if ($oldCompose.name -cne $project -or $oldBackend.Image -cne $oldBackendImage -or
             $backend.PSObject.Properties['ports'] -or
@@ -516,7 +584,7 @@ if ($ApplicationLive) {
     }
     if (@($backend.volumes | Where-Object {
         -not $_.read_only -or ($_.type -eq 'volume' -and $_.source -cne 'live-gold') -or
-        ($_.type -eq 'bind' -and $_.target -cne $profile.configuration_target)
+        ($_.type -eq 'bind' -and $_.target -cne $profile.configuration_target -and -not (Test-FenixTechnicalTarget $_.target))
     }).Count) {
         throw 'El backend debe montar exclusivamente Gold Live en lectura.'
     }
@@ -739,6 +807,7 @@ if ($LiveFlowOnly) {
             if ($actual.Image -cne $proof.image_id -or $actual.Config.Env -cnotcontains $t0[0]) {
                 throw "La actualización no conserva la imagen aprobada y T0 en $service."
             }
+            Assert-FenixTechnicalBinds $workers[$service] $actual
             $oldMounts = @($workers[$service].Mounts | Where-Object Type -eq 'volume' |
                 ForEach-Object { "$($_.Name):$($_.Destination)" } | Sort-Object)
             $newMounts = @($actual.Mounts | Where-Object Type -eq 'volume' |
@@ -838,6 +907,7 @@ if ($LiveFlowOnly) {
     Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
         --timeout ([int]$site.drain_seconds) gold-live
     $actual = Get-Worker 'gold-live'
+    Assert-FenixTechnicalBinds $oldGold $actual
     $oldMounts = @($oldGold.Mounts | Where-Object Type -eq 'volume' | ForEach-Object {
         "$($_.Name):$($_.Destination)"
     } | Sort-Object)
