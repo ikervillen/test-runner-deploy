@@ -524,6 +524,19 @@ def test_untimed_administrative_scope_cannot_override_exact_receipts(monkeypatch
     evidence = SimpleNamespace(manifest={"coverage": [confirmed, administrative]})
     prod = dict(origen_fenix="AV32", id_produccion="p")
     assert _coverage_ready(evidence, prod, win, [], {FAMILY})
+    assert _coverage_ready(evidence, prod, win, [administrative], {FAMILY})
+    assert not _coverage_ready(
+        evidence, prod, win, [dict(administrative, source_id="fact")], {FAMILY}
+    )
+    stale = SimpleNamespace(
+        manifest={
+            "coverage": [
+                dict(confirmed, confirmed_slots=confirmed["confirmed_slots"][:-1]),
+                dict(source=FAMILY, origin=None, estado="READY"),
+            ]
+        }
+    )
+    assert not _coverage_ready(stale, prod, win, [], {FAMILY})
     pending = dict(administrative, period_start=START, period_end=START + STEP)
     assert not _coverage_ready(evidence, prod, win, [pending], {FAMILY})
 

@@ -693,3 +693,34 @@ def test_day_of_live_cuts_keeps_numeric_subtotals_when_late_evidence_closes_the_
                     } == expected
                     assert score["total_penalty"] == 5.0
                     assert has_official_total(score["formula_version"]) is not missing
+
+
+def test_local_certificates_override_only_the_global_veto():
+    config = json.loads(
+        (Path(__file__).resolve().parents[3] / "config/customer_score.json").read_text()
+    )
+    args = dict(
+        mia=mia_bases([], [inspection(1, 100)], window()),
+        ar=ar_bases([], capacity(), window()),
+        zc=[dict(rueda=90, teoricos=100, muestras=1, id_base_zc="wheel")],
+        reference={"values": [], "sets": [{"reference_id": "reference"}]},
+        config=config,
+        config_id="c",
+        profile_confirmed=True,
+        calculation_time=END,
+    )
+    original = calculate(window(), coverage_ready=True, **args)
+    local = calculate(window(), coverage_ready=False, component_coverage={}, **args)
+    assert not local.pending and local.tables == original.tables
+    assert len(local.tables["quality_score_components"]) == 8
+    assert local.tables["quality_scores"][0]["total_penalty"] == 5.0
+    assert calculate(window(), coverage_ready=False, **args).tables == {}
+    partial = calculate(
+        window(),
+        coverage_ready=False,
+        component_coverage={"ZC": "ZC_SOURCE_COVERAGE_PENDING"},
+        **args,
+    )
+    assert len(partial.tables["quality_score_components"]) == 8
+    assert partial.pending == ("ZC_SOURCE_COVERAGE_PENDING",)
+    assert partial.tables["quality_scores"][0]["estado_interpretacion"] == "partial"

@@ -99,9 +99,20 @@ def _coverage_ready(
         and r.get("id_produccion") in {None, p["id_produccion"]}
     ]
     missing = False
+    local_proofs = set()
     for family in required:
         rows = [r for r in scopes if r["source"] == family]
         matching = [r for r in rows if r["estado"] == "READY" or "confirmed_slots" in r]
+        # A global horizon must neither veto nor fill gaps in local evidence.
+        local = [
+            r
+            for r in matching
+            if r.get("origin") == p["origen_fenix"]
+            and ("confirmed_slots" in r or r.get("ar_event_source"))
+        ]
+        if local:
+            matching = local
+            local_proofs.add(family)
         if not matching:
             if diagnostics is None:
                 return False
@@ -189,6 +200,16 @@ def _coverage_ready(
         if r.get("estado") == "READY":
             continue
         left, right = r.get("period_start"), r.get("period_end")
+        if (
+            left is None
+            and right is None
+            and not r.get("source_id")
+            and not r.get("id_produccion")
+            and r.get("source") in local_proofs
+            and r.get("estado") == "WAITING_INPUT"
+            and not r.get("reason_code")
+        ):
+            continue
         if left and context.stamp(left) >= coverage_window.cutoff:
             continue
         if right and context.stamp(right) <= coverage_window.start:

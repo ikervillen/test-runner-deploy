@@ -250,6 +250,11 @@ def test_late_bronze_denominator_certifies_a_final_gold_score(tmp_path, monkeypa
     first = Snapshot.open(output)
     partial = next(r for r in first.rows("quality_scores") if r["corte"] == close)
     assert not has_official_total(partial["formula_version"])
+    assert [
+        r["estado"]
+        for r in first.rows("publication_scope_status")
+        if r["scope_id"] == partial["id_resultado"]
+    ] == ["WAITING_DEPENDENCY"]
 
     template = json.loads(
         (Path(native.__file__).parents[2] / "deployment/pipelines.example.json").read_text()
@@ -316,6 +321,11 @@ def test_late_bronze_denominator_certifies_a_final_gold_score(tmp_path, monkeypa
         r for r in final.rows("quality_scores") if r["id_resultado"] == partial["id_resultado"]
     )
     assert has_official_total(score["formula_version"]) and score["total_penalty"] == 130.0
+    assert [
+        r["estado"]
+        for r in final.rows("publication_scope_status")
+        if r["scope_id"] == score["id_resultado"]
+    ] == ["READY"]
 
     class Clock(datetime):
         @classmethod

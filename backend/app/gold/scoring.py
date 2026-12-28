@@ -193,7 +193,8 @@ def calculate(
             else:
                 known.append((rate, stat))
     pending = ar_pending + dar_pending + zc_pending + list(ar_components.values())
-    if not coverage_ready:
+    # Independent windows already carry their own per-family certificates.
+    if not independent and not coverage_ready:
         pending.append("SOURCE_COVERAGE_PENDING")
     reasons = tuple(sorted(set(pending + mia_pending + incomplete) - set(not_applicable)))
     if not independent and (pending or (mia_pending and not live_mia)):
