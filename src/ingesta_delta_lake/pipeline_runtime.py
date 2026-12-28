@@ -676,7 +676,7 @@ class PipelineWorker:
     def maintain_exchange(self, intake, *, seconds):
         if self.lane != "live" or self.t0 is None or seconds <= 0:
             return
-        deadline = time.monotonic() + min(seconds, 0.25)
+        deadline = time.monotonic() + min(seconds, 0.75)
         before = (datetime.now(UTC) - timedelta(days=1)).timestamp()
         phase = self.maintenance_phase % 3
         self.maintenance_phase += 1
@@ -688,15 +688,26 @@ class PipelineWorker:
         try:
             if phase == 0:
                 physical = maintain_lots(
-                    root / "lots", self.lot_maintenance, before=before, limit=4096, check=check
+                    root / "lots", self.lot_maintenance, before=before, limit=16384, check=check
                 )
             elif phase == 1:
                 physical = compact_silver(
-                    root / "silver", self.exchange_maintenance, before=before, limit=32, check=check
+                    root / "silver",
+                    self.exchange_maintenance,
+                    before=before,
+                    limit=256,
+                    check=check,
                 )
             else:
                 through = int(intake.setting(SCAN_KEY) or 0)
-                physical = compact_bronze(root / "bronze", intake, before=before, through=through)
+                physical = 0
+                for _ in range(4):
+                    if not check():
+                        break
+                    size = compact_bronze(root / "bronze", intake, before=before, through=through)
+                    physical += size
+                    if not size:
+                        break
         except (OSError, ValueError, IntegrityError, KeyError, TypeError) as error:
             self.event({"event": "EXCHANGE_MAINTENANCE_ERROR", "phase": phase, "error": str(error)})
             return
@@ -892,10 +903,10 @@ class PipelineWorker:
                     workers=[{"family": f} for f in active],
                     last_capture=captured,
                 )
-                if len(active) < self.parallel:
-                    self.maintain_exchange(
-                        intake, seconds=self.policy.poll_seconds - (time.monotonic() - began)
-                    )
+                slack = self.policy.poll_seconds - (time.monotonic() - began)
+                self.maintain_exchange(
+                    intake, seconds=slack if len(active) < self.parallel else min(0.1, slack)
+                )
                 self.stop.wait(max(0, self.policy.poll_seconds - (time.monotonic() - began)))
             for future, _ in active.values():
                 future.result()
