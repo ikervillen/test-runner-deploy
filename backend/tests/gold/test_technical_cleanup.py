@@ -178,3 +178,64 @@ def test_young_roots_resume_old_children_with_writer_advancing(tmp_path):
         break
     assert not orphan.exists()
     assert all(p.exists() for p in old)
+
+
+def test_resume_rechecks_live_roots_and_skips_completed_zones(tmp_path, capsys, monkeypatch):
+    from app.gold import maintenance
+
+    _store(tmp_path)
+    root = tmp_path / "gold/inputs"
+    data = root / "data"
+    data.mkdir(exist_ok=True)
+    files = []
+    for number in range(5):
+        path = data / f"{number:064x}.parquet"
+        path.write_bytes(b"x" * 8192)
+        files.append(_old(path))
+    technical_cleanup.cleanup(tmp_path, apply=True, limit=2)
+    reports = _reports(capsys)
+    assert {r["mode"] for r in reports} == {"apply"}
+    paused = reports[-1]
+    assert paused["status"] == "paused" and paused["zone"] == "inputs"
+    assert paused["total_files"] == 5 and paused["analyzed_files"] == 2
+    assert paused["percent"] == 40 and paused["eta_seconds"] >= 0
+    assert paused["deleted_files"] == 2 and paused["released_gib"] > 0
+    assert not files[0].exists() and not files[1].exists()
+
+    def no_repeat(*args):
+        pytest.fail("completed zone scanned twice")
+
+    monkeypatch.setattr(maintenance, "_clean_auxiliary", no_repeat)
+    # A reader pins a previously unreferenced child after the first slice.
+    doc = {"tables": [{"uri": "data/" + files[2].name}]}
+    pin = digest(doc)
+    atomic_json(root / f"{pin}.json", doc)
+    _old(root / f"{pin}.json")
+    atomic_json(root / "readers/reader.json", {"publication_id": pin})
+    technical_cleanup.cleanup(tmp_path, apply=True)
+    done = _reports(capsys)[-1]
+    assert done["percent"] == 100 and done["status"] == "complete"
+    assert done["deleted_files"] == 2 and done["eta_seconds"] == 0
+    assert files[2].exists() and not files[3].exists() and not files[4].exists()
+    assert not (tmp_path / "gold/checkpoint/technical-cleanup.json").exists()
+
+
+def test_reader_appearing_immediately_before_unlink_defers_collection(tmp_path, monkeypatch):
+    from app.gold import maintenance
+
+    root = _store(tmp_path)
+    inputs = tmp_path / "gold/inputs"
+    old = inputs / "data" / f"{digest(1)}.parquet"
+    old.parent.mkdir(exist_ok=True)
+    old.write_bytes(b"protected")
+    _old(old)
+    unlink = maintenance._LiveSweep.unlink
+
+    def add_reader(sweep, path, **kwargs):
+        atomic_json(root / "readers/new.json", {"publication_id": digest(0)})
+        unlink(sweep, path, **kwargs)
+
+    monkeypatch.setattr(maintenance._LiveSweep, "unlink", add_reader)
+    with pytest.raises(IntegrityError, match="reader or pointer changed"):
+        maintenance.maintain_live(root, seconds=5, phase=1)
+    assert old.read_bytes() == b"protected"
