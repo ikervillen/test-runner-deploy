@@ -570,3 +570,53 @@ def test_coded_reference_and_an_unmapped_blocker_stay_retryable():
     )
     assert found == [["blocked", START.isoformat(), END.isoformat(), END.isoformat()]]
     assert "NO_RETRYABLE_DEPENDENCY" not in telemetry["discarded"]
+
+
+def test_newest_pending_first_with_same_pin_and_no_duplicate_on_resume():
+    production = dict(prod("line"), fecha_inicio_operativo_zc=START, fecha_inicio_zf=START)
+    windows = [
+        Window(
+            "line",
+            "HOUR",
+            START + timedelta(hours=i),
+            END + timedelta(hours=i),
+            END + timedelta(hours=i),
+        )
+        for i in range(3)
+    ]
+    snapshot = FixtureSnapshot(
+        {
+            "productions": [production],
+            "quality_scores": [
+                dict(
+                    id_resultado=w.identity,
+                    **w.key,
+                    formula_version="shared-score-partial-v2:MIA,ZC",
+                )
+                for w in windows
+            ],
+            "publication_scope_status": [
+                dict(
+                    scope("line", END, "SOURCE_COVERAGE_PENDING"),
+                    period_end=w.cutoff,
+                    scope_id=w.identity,
+                    period_start=w.start,
+                )
+                for w in windows
+            ],
+        }
+    )
+    coverage = [
+        dict(source=name, origin="AV31", estado="READY")
+        for name in ("LISTA_RECH", "LISTA_DEFECTOS", "CONT_ZC", "LISTA_AR")
+    ]
+    options = dict(
+        prepare=lambda *args, **kwargs: None, dependency_changed=lambda *_: False, newest_first=True
+    )
+    bounds = START, windows[-1].end
+    found = recover_closures(snapshot, coverage, bounds, 100, **options)
+    assert [row[1] for row in found] == [w.start.isoformat() for w in reversed(windows)]
+    assert (
+        recover_closures(snapshot, coverage, bounds, 100, after=[found[0][1], "line"], **options)
+        == found[1:]
+    )

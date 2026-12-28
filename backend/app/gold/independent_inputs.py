@@ -1084,7 +1084,11 @@ def export(
                             )
                         ) or before.get("ar_pin") != doc.get("ar_pin"):
                             return True
-                    if needs_coverage and coverage_owner is not None:
+                    if (
+                        needs_coverage
+                        and component in OBSERVATION_FAMILIES
+                        and coverage_owner is not None
+                    ):
                         old_root = before.get("silver_coverage_root")
                         if old_root != coverage_owner.ref:
                             from ingesta_delta_lake.pipeline_coverage import Coverage
@@ -1248,24 +1252,68 @@ def export(
                         "after": state.get("after"),
                         "selected": 0,
                     }
-                    if bounds is not None:
-                        diagnostic["slice"] = [instant.isoformat() for instant in bounds]
-                        candidates = recover_closures(
+
+                    # Always service recently completed hours before advancing the
+                    # outage cursor. Never read overlapping slices twice in this pass.
+                    def eligible_hours(interval, after, stats, *, newest_first=False):
+                        return recover_closures(
                             visible,
                             coverage,
-                            bounds,
+                            interval,
                             policy.read_max_rows,
                             prepare=observed.prepare,
                             dependency_changed=dependency_changed,
                             observed_changes=observed_changes,
                             has_observations=observed.observable_components,
-                            after=state.get("after"),
-                            telemetry=diagnostic,
+                            after=after,
+                            telemetry=stats,
                             positions=positions,
+                            newest_first=newest_first,
                         )
-                        priority, next_after = _recovery_page(candidates, budget - reserved)
-                        diagnostic["selected"] = len(priority)
-                        diagnostic["deferred"] = len(candidates) - len(priority)
+
+                    different_pin = (
+                        acknowledged.get("source_vector") != vector
+                        or acknowledged.get("coverage_rule") != COVERAGE_RULE
+                        or advanced_discovery
+                    )
+                    recent_after = (
+                        acknowledged.get("recent_retry_after")
+                        if not different_pin
+                        and acknowledged.get("recent_retry_cutoff") == horizon.isoformat()
+                        else None
+                    )
+                    recent_start = max(first_hour, window[0] - timedelta(hours=7))
+                    if (different_pin or recent_after is not None) and recent_start < window[0]:
+                        recent = recovery_stats["recent"] = {}
+                        candidates = eligible_hours(
+                            (recent_start, window[0]), recent_after, recent, newest_first=True
+                        )
+                        priority, next_after = _recovery_page(
+                            candidates, budget - reserved, positions
+                        )
+                        recent["selected"] = len(priority)
+                        recent["deferred"] = len(candidates) - len(priority)
+                        if next_after is not None:
+                            doc["recent_retry_after"] = next_after
+                            doc["recent_retry_cutoff"] = horizon.isoformat()
+                        if bounds and bounds[1] > recent_start:
+                            state.pop("after", None)
+                            start = datetime.fromisoformat(state["start"])
+                            upper = max(start, recent_start)
+                            state["before"] = upper.isoformat()
+                            bounds = (
+                                (max(start, upper - timedelta(hours=4)), upper)
+                                if start < upper
+                                else None
+                            )
+                    room = budget - reserved - len(priority)
+                    if bounds is not None and room > 0:
+                        diagnostic["slice"] = [instant.isoformat() for instant in bounds]
+                        candidates = eligible_hours(bounds, state.get("after"), diagnostic)
+                        page, next_after = _recovery_page(candidates, room, positions)
+                        priority.extend(page)
+                        diagnostic["selected"] = len(page)
+                        diagnostic["deferred"] = len(candidates) - len(page)
                         blocked = diagnostic["discarded"]
                         state["blocked"] = bool(
                             state.get("blocked")
@@ -1279,46 +1327,14 @@ def export(
                         else:
                             state["before"] = bounds[0].isoformat()
                             state.pop("after", None)
-                        doc["priority_retry_scan"] = state["before"] > state["start"]
-                    else:
-                        # Keep the ordinary recent reconciliation once the outage is caught up.
-                        different_pin = (
-                            acknowledged.get("source_vector") != vector
-                            or acknowledged.get("coverage_rule") != COVERAGE_RULE
-                            or advanced_discovery
-                        )
-                        recent_after = (
-                            acknowledged.get("recent_retry_after")
-                            if not different_pin
-                            and acknowledged.get("recent_retry_cutoff") == horizon.isoformat()
-                            else None
-                        )
-                        if different_pin or recent_after is not None:
-                            recent = recovery_stats["recent"] = {}
-                            candidates = recover_closures(
-                                visible,
-                                coverage,
-                                (max(first_hour, window[0] - timedelta(hours=7)), window[0]),
-                                policy.read_max_rows,
-                                prepare=observed.prepare,
-                                dependency_changed=dependency_changed,
-                                observed_changes=observed_changes,
-                                has_observations=observed.observable_components,
-                                after=recent_after,
-                                telemetry=recent,
-                                positions=positions,
-                            )
-                            priority, next_after = _recovery_page(candidates, budget - reserved)
-                            recent["selected"] = len(priority)
-                            recent["deferred"] = len(candidates) - len(priority)
-                            if next_after is not None:
-                                doc["recent_retry_after"] = next_after
-                                doc["recent_retry_cutoff"] = horizon.isoformat()
-                                doc["priority_retry_scan"] = True
+                    doc["priority_retry_scan"] = bool(
+                        doc.get("recent_retry_after")
+                        or state.get("before", state["end"]) > state["start"]
+                    )
                     diagnostic["next_cursor"] = state.get("before", state["end"])
                     doc["priority_recovery"] = state
                     doc["recovery_scan"] = True
-                deferred_retries = [r for r in retries if r not in priority]
+                deferred_retries = [r for r in reversed(retries) if r not in priority]
                 retry_limit = budget - reserved - len(priority)
                 retry_page, _ = _recovery_page(deferred_retries, retry_limit, positions)
                 doc["retry_closures"] = [*priority, *retry_page]
@@ -1330,7 +1346,9 @@ def export(
                 # Exclude revised but deferred hours from current-slot calculation as well.
                 if len(deferred_retries) > len(retry_page) or len(invalidations) > 12:
                     doc["more_hourly_revisions"] = True
-                    for identity, start, end, target in deferred_retries[len(retry_page) :]:
+                    for identity, start, end, target in deferred_retries:
+                        if [identity, start, end, target] in retry_page:
+                            continue
                         doc["closed_hours"].append(
                             Window(
                                 identity,

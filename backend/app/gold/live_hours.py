@@ -94,6 +94,7 @@ def recover_closures(
     after=None,
     telemetry=None,
     positions=None,
+    newest_first=False,
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
@@ -152,7 +153,8 @@ def recover_closures(
     }
     ready = SimpleNamespace(manifest={"coverage": coverage})
     candidates = []
-    for offset in range((right - left) // timedelta(hours=1)):
+    offsets = range((right - left) // timedelta(hours=1))
+    for offset in reversed(offsets) if newest_first else offsets:
         start = left + timedelta(hours=offset)
         end = start + timedelta(hours=1)
         owners, ambiguous = canonical_hour(productions, start, end)
@@ -167,8 +169,13 @@ def recover_closures(
                     production.get("origen_fenix") or production.get("linea") or identity,
                     production.get("id_maquina_fenix"),
                 )
-            if after is not None and (start.isoformat(), identity) <= tuple(after):
-                continue
+            if after is not None:
+                stamp = start.isoformat()
+                if stamp == after[0]:
+                    if identity <= after[1]:
+                        continue
+                elif (stamp > after[0]) == newest_first:
+                    continue
             if telemetry is not None:
                 telemetry["examined"] += 1
             chunk = _clip(production, start, end, end)
@@ -181,8 +188,13 @@ def recover_closures(
             revised = (
                 observed_changes(scope, production, window) if scope and observed_changes else set()
             )
-            complete = result == (chunk.cutoff, True) and all(
-                not reason or reason.endswith("_NOT_APPLICABLE") for reason in reasons
+            complete = (
+                result == (chunk.cutoff, True)
+                and (
+                    scope is None
+                    or (scope["estado"] == "READY" and scope["period_end"] == chunk.cutoff)
+                )
+                and all(not reason or reason.endswith("_NOT_APPLICABLE") for reason in reasons)
             )
             if complete and not revised:
                 if telemetry is not None:
@@ -223,7 +235,10 @@ def recover_closures(
                         if telemetry is not None:
                             discarded["NO_RETRYABLE_DEPENDENCY"] += 1
                         continue
-                targets = revised | {c for c in targets if dependency_changed(scope, c)}
+                # A legacy aggregate veto has no component-specific dependency.
+                # Re-evaluate it from the pinned window even with unchanged Silver.
+                if "SOURCE_COVERAGE_PENDING" not in reasons:
+                    targets = revised | {c for c in targets if dependency_changed(scope, c)}
             if not targets:
                 if telemetry is not None:
                     discarded["DEPENDENCY_UNCHANGED"] += 1
@@ -242,7 +257,12 @@ def recover_closures(
                 if has_observations and (scope is None or scope["period_end"] != chunk.cutoff)
                 else set()
             )
-            if not ((targets - blocked.keys()) or revised or targets & observable):
+            resolved = {
+                name
+                for name in targets
+                if name not in blocked or blocked[name].endswith("_NOT_APPLICABLE")
+            }
+            if not (resolved or revised or targets & observable):
                 if telemetry is not None:
                     discarded.update({blocked[c] for c in targets})
                 continue
