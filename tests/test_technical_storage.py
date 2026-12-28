@@ -63,6 +63,30 @@ def test_preserve_actual_ntfs_binds_without_creating_directories():
             "$ErrorActionPreference='Stop'\n"
             + helpers
             + r"""
+foreach ($case in @(
+    @{Service='gold-live'; Store='gold/published/evidence'; Write=$true},
+    @{Service='backend'; Store='gold/published/evidence'; Write=$false},
+    @{Service='ingesta-live'; Store='exchange'; Write=$true},
+    @{Service='gold-live'; Store='exchange'; Write=$false}
+)) {
+    $target = "/pipelines/live/$($case.Store)"
+    $path = "Fenix Data/$($case.Store)"
+    $before = [pscustomobject]@{ Mounts=@([pscustomobject]@{
+        Type='bind';Destination=$target;RW=$case.Write;Source="/run/desktop/mnt/host/d/$path"
+    }) }
+    $compose = [pscustomobject]@{volumes=@()}
+    if ($case.Store -eq 'exchange') {
+        $compose.volumes = @([pscustomobject]@{type='volume';source='live-exchange';target=$target})
+    }
+    Copy-FenixTechnicalBinds $before $compose $case.Service
+    $bind = $compose.volumes[0]
+    if ($compose.volumes.Count -ne 1 -or $bind.source -cne "D:/$path" -or
+        $bind.bind.create_host_path -ne $false) { throw "Bind lost for $target" }
+    $after = [pscustomobject]@{ Mounts=@([pscustomobject]@{
+        Type=$bind.type;Destination=$bind.target;RW=(-not $bind.read_only);Source=$bind.source
+    }) }
+    Assert-FenixTechnicalBinds $before $after
+}
 $worker=[pscustomobject]@{ Mounts=@([pscustomobject]@{
     Type='bind';Destination='/pipelines/live/gold/inputs';RW=$true
     Source='/run/desktop/mnt/host/c/Fenix Data/inputs'
