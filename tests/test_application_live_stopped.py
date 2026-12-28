@@ -105,6 +105,8 @@ def _compose():
         "recovery-frontend-failed",
         "foreign-writer",
         "recovery-wrong-epoch",
+        "cleanup-complete",
+        "cleanup-paused",
     ],
 )
 def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
@@ -161,6 +163,15 @@ def test_application_live_accepts_four_stopped_containers(tmp_path, difference):
         ],
         "frontend": [],
     }
+    if difference in {"cleanup-complete", "cleanup-paused"}:
+        mounts["ingesta-live"].append(
+            {
+                "Type": "bind",
+                "Source": "D:/Checkpoint",
+                "Destination": "/pipelines/live/checkpoint",
+                "RW": True,
+            }
+        )
     present = [
         service for service in SERVICES if not (difference == "missing" and service == "gold-live")
     ]
@@ -284,7 +295,7 @@ function docker {
             $known = @('gold-live', 'backend', 'ingesta-live', 'frontend')
             if ($service -notin $known) { throw "Unexpected service query: $service" }
             if ($null -eq $data.containers.$service) { return }
-            $running = $args -notcontains '--all'
+            $running = $args -notcontains '--all' -and $args -notcontains '-aq'
             if ($running -and -not $global:started.ContainsKey($service)) { return }
             if (-not $running -and -not $global:started.ContainsKey($service)) {
                 Write-Host "seen-stopped $service"
@@ -300,6 +311,9 @@ function docker {
             $item = if ($global:started.ContainsKey($service)) {
                 $data.containers.$service.new
             } else { $data.containers.$service.old }
+            if ($data.scenario -like 'cleanup-*') {
+                $item | Add-Member State @{Running=$false;Status='exited'} -Force
+            }
             if ($service -eq 'frontend' -and $global:started.ContainsKey($service)) {
                 $ip = if ($data.scenario -eq 'frontend-wrong-binding') {
                     '127.0.0.1'
@@ -339,7 +353,19 @@ function docker {
             Write-Host 'action start recovery'
             return
         }
-        'volume' { throw "Refusing to create a volume: $args" }
+        'volume' {
+            if ($args[3] -eq 'inspect' -and $data.scenario -like 'cleanup-*') { return }
+            throw "Refusing to create a volume: $args"
+        }
+        'run' {
+            if ($global:started.Count -or $args -notcontains $data.new_image -or
+                $args -notcontains 'app.gold.technical_cleanup' -or $args -notcontains '--apply') {
+                throw 'Expected offline cleanup with verified image'
+            }
+            Write-Host 'action cleanup'
+            @{mode='apply';status=$data.scenario.Substring(8)} | ConvertTo-Json -Compress
+            return
+        }
         'compose' {
             if ($args -contains 'config') { Write-Host 'action config'; return }
             if ($args -contains 'ps') { return }
@@ -393,7 +419,8 @@ $global:recoveryRunning = $null -ne $data.recovery
 try {
     $corporateLan = $data.scenario -like 'corporate-*'
     & $Script -Bundle $FixtureRoot -Revision $Revision -GoldRevision $GoldRevision `
-        -Image $Digest -ApplicationLive -IncludeIngestion -CorporateLan:$corporateLan
+        -Image $Digest -ApplicationLive -IncludeIngestion -CorporateLan:$corporateLan `
+        -CleanupBeforeLive:($data.scenario -like 'cleanup-*')
 } catch {
     Write-Host $_.ScriptStackTrace
     throw
@@ -422,6 +449,16 @@ try {
         timeout=60,
     )
     output = result.stdout + result.stderr
+    if difference in {"cleanup-complete", "cleanup-paused"}:
+        assert "action cleanup" in output, output
+        assert output.index("action load") < output.index("action cleanup")
+        if difference == "cleanup-paused":
+            assert result.returncode != 0 and "action up" not in output
+            return
+        assert result.returncode == 0, output
+        for service in SERVICES:
+            assert output.index("action cleanup") < output.index(f"action up {service}")
+        return
     if difference in {"foreign-writer", "recovery-wrong-epoch"}:
         assert result.returncode != 0, output
         assert "Escritor Gold no acreditado" in output

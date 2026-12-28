@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      cleanup_before_live:
+        description: Run the offline technical sweep with the verified image before starting Live
+        type: boolean
+        default: false
       rollout_application:
         description: Activate the application-only deployment from develop
         type: boolean
@@ -249,7 +253,7 @@ jobs:
     needs: publish-live
     runs-on: [self-hosted, Windows, X64, fenix-ingesta]
     environment: develop
-    timeout-minutes: 90
+    timeout-minutes: ${{ inputs.cleanup_before_live && 240 || 90 }}
     concurrency:
       group: ingesta-deploy-${{ github.repository }}-develop
       cancel-in-progress: false
@@ -275,14 +279,19 @@ jobs:
           FENIX_DOCKER_CONTEXT: ${{ vars.INGESTA_DOCKER_CONTEXT }}
           IMAGE: ${{ needs.publish-live.outputs.digest }}
           FULL_LIVE: ${{ inputs.rollout_live }}
+          CLEANUP_FIRST: ${{ inputs.cleanup_before_live }}
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP "fenix-image-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           try {
+            if ($env:CLEANUP_FIRST -eq 'true' -and $env:FULL_LIVE -ne 'true') {
+              throw 'Offline cleanup requires the full Live rollout.'
+            }
             $mode = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:FULL_LIVE -ne 'true') {
               @{ ApplicationOnly = $true; CorporateLan = $true }
             } else {
               @{
                 ApplicationLive = $true; IncludeIngestion = $true; CorporateLan = $true
+                CleanupBeforeLive = ($env:CLEANUP_FIRST -eq 'true')
                 VerifyLiveAr = ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:FULL_LIVE -eq 'true')
               }
             }

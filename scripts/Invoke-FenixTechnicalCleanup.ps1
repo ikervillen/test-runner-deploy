@@ -3,6 +3,7 @@
 param(
     [string]$Project = 'fenix-aiala-independent',
     [string]$Context = 'desktop-linux',
+    [ValidatePattern('^sha256:[a-f0-9]{64}$')][string]$VerifiedImage,
     [ValidateRange(1,2147483647)][int]$Limit = 50000,
     [switch]$Apply
 )
@@ -49,7 +50,16 @@ foreach ($store in @('gold','exchange','checkpoint')) {
         $cmd += @('--mount',$spec)
     }
 }
-$cmd += @($gold.Image,'-B','-m','app.gold.technical_cleanup','--limit',"$Limit")
+$image = if ($VerifiedImage) { $VerifiedImage } else { $gold.Image }
+$cmd += @($image,'-B','-m','app.gold.technical_cleanup','--limit',"$Limit")
 if ($Apply) { $cmd += '--apply' }
-docker --context $Context @cmd
+$lastReport = $null
+docker --context $Context @cmd | ForEach-Object {
+    Write-Output $_
+    if ($VerifiedImage -and $_ -match '^\s*\{') { $lastReport = $_ | ConvertFrom-Json }
+}
 if ($LASTEXITCODE -ne 0) { throw "Limpieza interrumpida ($LASTEXITCODE)" }
+if ($VerifiedImage -and $Apply -and
+    ($lastReport.mode -cne 'apply' -or $lastReport.status -cne 'complete')) {
+    throw 'La limpieza extraordinaria no ha terminado. Se conserva Live detenido.'
+}

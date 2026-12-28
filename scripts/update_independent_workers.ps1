@@ -7,6 +7,7 @@ param(
     [switch]$FreshLive,
     [switch]$ApplicationLive,
     [switch]$IncludeIngestion,
+    [switch]$CleanupBeforeLive,
     [switch]$CorporateLan,
     [switch]$FrontendOnly,
     [switch]$ApplicationOnly,
@@ -33,6 +34,9 @@ if (-not $context) { throw 'No se ha configurado el contexto Docker.' }
 $project = $profile.project
 if ($FreshLive -and -not $LiveFlowOnly) { throw 'FreshLive requiere LiveFlowOnly.' }
 if ($IncludeIngestion -and -not $ApplicationLive) { throw 'IncludeIngestion requiere ApplicationLive.' }
+if ($CleanupBeforeLive -and -not ($ApplicationLive -and $IncludeIngestion)) {
+    throw 'CleanupBeforeLive requiere el despliegue Live completo.'
+}
 if ($CorporateLan -and -not ($ApplicationLive -or $ApplicationOnly -or $FrontendOnly)) {
     throw 'CorporateLan requiere un despliegue de la aplicación.'
 }
@@ -773,11 +777,26 @@ if ($LiveFlowOnly) {
     $writerCutover = $false
     $writerStopped = $false
     $ingestionUpdated = $false
+    $cleanupPending = [bool]$CleanupBeforeLive
     try {
         if ($recoveryWriter) {
             Invoke-Docker update --restart=no $recoveryWriter.Id | Out-Null
             $recoveryStopAttempted = $true
             Invoke-Docker stop --time ([int]$site.drain_seconds) $recoveryWriter.Id
+        }
+        if ($CleanupBeforeLive) {
+            # Use the verified candidate by ID. Keep the existing containers and
+            # their actual mounts until the offline collector confirms completion.
+            foreach ($service in @('frontend','backend','gold-live','ingesta-live')) {
+                $owner = Get-Worker $service -AllowStopped
+                if ($owner.State.Running) {
+                    Invoke-Docker stop --time ([int]$site.drain_seconds) $owner.Id
+                }
+            }
+            Assert-GoldVolumeIdle $goldVolume
+            & (Join-Path $PSScriptRoot 'Invoke-FenixTechnicalCleanup.ps1') `
+                -Project $project -Context $context -VerifiedImage $loaded.Id -Apply -Limit 2147483647
+            $cleanupPending = $false
         }
         Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
             --wait --wait-timeout 90 backend
@@ -842,6 +861,7 @@ if ($LiveFlowOnly) {
         Update-LiveFrontend
         if ($VerifyLiveAr) { & (Join-Path $PSScriptRoot 'verify_live_ar.ps1') }
     } catch {
+        if ($cleanupPending) { throw }
         if ($writerCutover -and $recoveryStopAttempted) {
             Invoke-Docker compose -p $project -f $candidate stop --timeout ([int]$site.drain_seconds) gold-live
             Assert-GoldVolumeIdle $goldVolume
