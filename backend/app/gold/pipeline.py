@@ -933,6 +933,9 @@ def _score_production(
                     ar_pending_reason=ar_pending_reason,
                     live_mia=live_mia,
                     component_coverage=component_coverage,
+                    retry_inputs=old_tables.get("retry_inputs", {}).get(w.identity),
+                    previous_score=previous_score,
+                    previous_components=old_tables.get("quality_score_components", ()),
                     provisional_mia=bool(
                         component_coverage
                         and component_coverage.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING"
@@ -1086,8 +1089,55 @@ class _SharedHistoryBudget(Exception):
     """The selected projections cannot be held within a single cycle's row budget."""
 
 
+def _retry_bases(previous, old, scores, remaining, decoded):
+    """One block-pruned read for the approved inputs and details of retry results."""
+    import pyarrow.dataset as ds
+
+    from .industrial import BASES, BASES_BLOCK, BASES_URI, base_block, legacy_rows
+
+    if not scores or previous.ref(BASES)["uri"] != BASES_URI or remaining <= 0:
+        return
+    blocks = sorted({base_block(row["inicio"]) for row in scores.values()})
+    by_window = {window_key(row): key for key, row in scores.items()}
+    counters = {
+        row["basis_reference"]: row["id_resultado"]
+        for tables in old.values()
+        for row in tables.get("quality_score_components", ())
+        if row["componente"] == "ZC"
+    }
+    matched: dict = {}
+    kinds = {*SCORE_TABLES[2:], "ar_window_exposures", "ar_window_bases", "zc_window_bases"}
+    for batch in previous.batches(
+        BASES,
+        _physical=True,
+        batch_size=1024,
+        max_rows=max(remaining, 1) + 1024,
+        expression=ds.field("base_kind").cast("string").isin(sorted(kinds))
+        & ds.field(BASES_BLOCK).cast("string").isin(blocks),
+        file_pruning_predicate=[(BASES_BLOCK, "in", blocks)],
+    ):
+        decoded[BASES] += batch.num_rows
+        remaining -= batch.num_rows
+        if remaining < 0:
+            return  # Never reuse a partially loaded set of bases.
+        for row in batch.to_pylist():
+            kind = row["base_kind"]
+            identity = row.get("id_resultado")
+            if kind.startswith("ar_window_"):
+                identity = by_window.get(window_key(row))
+            elif kind == "zc_window_bases":
+                identity = counters.get(row["id_base_zc"])
+            if identity in scores:
+                matched.setdefault(identity, {}).setdefault(kind, []).append(
+                    legacy_rows([row], kind)[0]
+                )
+    for identity, rows in matched.items():
+        tables = old[scores[identity]["id_produccion"]]
+        tables.setdefault("retry_inputs", {})[identity] = rows
+
+
 def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_before=None):
-    """Load only the inputs that the independent Live MIA reuse path consumes."""
+    """Load only selected windows from the current publication."""
     import pyarrow as pa
     import pyarrow.dataset as ds
 
@@ -1176,6 +1226,24 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_be
                 for w in exposures[r["id_produccion"]]
             ),
         )
+    if recovered_before is not None and "calculation_bases" in available:
+        scores = {
+            r["id_resultado"]: r
+            for tables in old.values()
+            for r in tables.get("quality_scores", [])
+            if r.get("vigente") is not False and window_key(r) in wanted
+        }
+        from .scoring import SCORE_COMPONENTS
+
+        # Optional reuse must not exhaust the shared read budget and trigger
+        # the per-production history fallback.
+        if remaining > len(SCORE_COMPONENTS) * len(scores):
+            load(
+                "quality_score_components",
+                "id_resultado",
+                {key: r["id_produccion"] for key, r in scores.items()},
+            )
+            _retry_bases(previous, old, scores, remaining, decoded)
     return {
         identity: (
             tables,

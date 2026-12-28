@@ -141,6 +141,9 @@ def calculate(
     mia_coverage_ready: bool = True,
     component_coverage: dict[str, str] | None = None,
     provisional_mia: bool = False,
+    retry_inputs=None,
+    previous_score=None,
+    previous_components=(),
 ) -> ScoreResult:
     """Evaluate credited components; partial rows carry an explicit membership and status."""
     validate_config(config)
@@ -227,8 +230,55 @@ def calculate(
             }
         )
 
+    # Only reuse an original component after today's coverage and mathematical
+    # checks, with the same configuration, exact cut and unrounded operands.
+    prior = retry_inputs or {}
+    parts: dict[str, dict] = {}
+    if (
+        independent
+        and prior
+        and previous_score
+        and previous_score["config_id"] == config_id
+        and previous_score["id_resultado"] == identity
+        and all(previous_score.get(k) == v for k, v in window.key.items())
+    ):
+        parts = {r["componente"]: r for r in previous_components if r["id_resultado"] == identity}
+        # A visible contribution can itself be provisional. Recalculate those
+        # families even if the late confirmation leaves the numbers unchanged.
+        reasons = set((previous_score.get("motivo") or "").split(";"))
+        for name in tuple(parts):
+            family = name if name in {"ZC", "MIA"} else "AR"
+            if f"{family}_SOURCE_COVERAGE_PENDING" in reasons:
+                del parts[name]
+
+    def retain(name, table, details):
+        part = parts[name]
+        tables["quality_score_components"].append(part)
+        for row in details:
+            if name not in ("MIA", "DAR"):
+                # Industrial detail rows share the component's persisted values.
+                row = {**row, **{k: part[k] for k in ("score", "peso", "contribucion")}}
+            tables[table].append(row)
+
     mia_weight = float(config["weights"]["mia_defect"])
-    for rate, stat in known if evaluate_mia else ():
+    old_mia = prior.get("mia_score_details", ())
+    reuse_mia = (
+        evaluate_mia
+        and not mia_pending
+        and "MIA" in parts
+        and parts["MIA"]["basis_reference"] == mia["exposure"]["inspected_basis_id"]
+        and reference["sets"]
+        and previous_score["reference_id"] == reference["sets"][0]["reference_id"]
+        and sorted(
+            (r["espacio_defecto"], r["codigo_defecto"], r["rechazos"], r["inspeccionadas"])
+            for r in old_mia
+        )
+        == sorted(
+            (r["espacio_defecto"], r["codigo_defecto"], r["rechazos"], r["inspeccionadas"])
+            for r, _ in known
+        )
+    )
+    for rate, stat in known if evaluate_mia and not reuse_mia else ():
         mean, sigma = stat["media_percent"], stat["sigma_percent"]
         z = (rate["percent"] - mean) / sigma if sigma > 0 else None
         value = (
@@ -256,7 +306,9 @@ def calculate(
                 "muestras": stat["muestras"],
             }
         )
-    if evaluate_mia:
+    if reuse_mia:
+        retain("MIA", "mia_score_details", old_mia)
+    elif evaluate_mia:
         mia_total = sum(r["contribucion"] for r in tables["mia_score_details"])
         weight = mia_weight * len(tables["mia_score_details"])
         # Empty observed defect set has no per-defect evaluated weight, as in legacy.
@@ -267,11 +319,32 @@ def calculate(
     if ar is not None and not ar_pending:
         available = ar["exposure"]["tiempo_disponible_us"]
         by = {(r["ambito"], r["codigo_ambito"]): r for r in ar["amounts"]}
+        same_capacity = prior.get("ar_window_exposures", ())
+        reuse_ar = (
+            not ar_provisional
+            and len(same_capacity) == 1
+            and same_capacity[0]["capacity_basis_id"] == ar["exposure"]["capacity_basis_id"]
+            and same_capacity[0]["tiempo_disponible_us"] == available
+        )
+        old_by = {(r["ambito"], r["codigo_ambito"]): r for r in prior.get("ar_window_bases", ())}
         for category in SEVERITIES:
             if category in ar_components:
                 continue
             affected = by.get(("CATEGORY", category), {}).get("tiempo_afectado_us", 0)
             if ar_provisional and affected <= 0:
+                continue
+            old_detail = [
+                r for r in prior.get("aql_score_details", ()) if r["categoria"] == category
+            ]
+            if (
+                reuse_ar
+                and category in parts
+                and len(old_detail) == 1
+                and parts[category]["basis_reference"] == ar["exposure"]["capacity_basis_id"]
+                and old_by.get(("CATEGORY", category), {}).get("tiempo_afectado_us", 0) == affected
+                and old_detail[0]["top_defect_code"] == ar.get("top_defects", {}).get(category)
+            ):
+                retain(category, "aql_score_details", old_detail)
                 continue
             exposure = affected / available * 100
             limit = float(config["aql"]["category_limits_percent"][category])
@@ -303,36 +376,69 @@ def calculate(
             and "DAR" not in ar_components
             and (not ar_provisional or dar_amount > 0)
         ):
-            dar_value = _dar_score(dar_amount / available * 100, config["dar"])
-            component(
-                "DAR",
-                dar_value,
-                float(config["weights"]["dar"]),
-                ar["exposure"]["capacity_basis_id"],
-            )
-            for r in ar["amounts"]:
-                if r["ambito"] != "DAR_GROUP":
-                    continue
-                affected = r["tiempo_afectado_us"]
-                exposure = affected / available * 100
-                tables["dar_score_details"].append(
-                    {
-                        "id_resultado": identity,
-                        "grupo_id": r["codigo_ambito"],
-                        "eventos": r["eventos"],
-                        "affected_minutes": round(affected / 60_000_000, 4),
-                        "share_percent": round(100 * affected / dar_amount, 4)
-                        if dar_amount
-                        else 0.0,
-                        "exposure_percent": round(exposure, 4),
-                        "score": round(_dar_score(exposure, config["dar"]), 4),
-                        "threshold_rule_id": config_id,
-                    }
+
+            def dar_bases(rows):
+                return {
+                    k: (r["tiempo_afectado_us"], r["eventos"])
+                    for k, r in rows.items()
+                    if k[0] in ("DAR_GROUP", "DAR_TOTAL")
+                }
+
+            old_dar = prior.get("dar_score_details", ())
+            if (
+                reuse_ar
+                and "DAR" in parts
+                and parts["DAR"]["basis_reference"] == ar["exposure"]["capacity_basis_id"]
+                and dar_bases(old_by) == dar_bases(by)
+                and {r["grupo_id"] for r in old_dar}
+                == {code for kind, code in by if kind == "DAR_GROUP"}
+            ):
+                retain("DAR", "dar_score_details", old_dar)
+            else:
+                dar_value = _dar_score(dar_amount / available * 100, config["dar"])
+                component(
+                    "DAR",
+                    dar_value,
+                    float(config["weights"]["dar"]),
+                    ar["exposure"]["capacity_basis_id"],
                 )
-    if not zc_pending:
+                for r in ar["amounts"]:
+                    if r["ambito"] != "DAR_GROUP":
+                        continue
+                    affected = r["tiempo_afectado_us"]
+                    exposure = affected / available * 100
+                    tables["dar_score_details"].append(
+                        {
+                            "id_resultado": identity,
+                            "grupo_id": r["codigo_ambito"],
+                            "eventos": r["eventos"],
+                            "affected_minutes": round(affected / 60_000_000, 4),
+                            "share_percent": round(100 * affected / dar_amount, 4)
+                            if dar_amount
+                            else 0.0,
+                            "exposure_percent": round(exposure, 4),
+                            "score": round(_dar_score(exposure, config["dar"]), 4),
+                            "threshold_rule_id": config_id,
+                        }
+                    )
+    targets = config["zc"]["target_percent"]
+    target = float(targets.get("by_line", {}).get(line, targets["default"]))
+    old_zc = prior.get("zc_score_details", ())
+    old_base = prior.get("zc_window_bases", ())
+    if (
+        not zc_pending
+        and "ZC" in parts
+        and len(old_zc) == len(old_base) == len(zc) == 1
+        and old_zc[0]["target_percent"] == target
+        and old_zc[0]["muestras"] == zc[0]["muestras"]
+        and all(
+            old_base[0][key] == zc[0][key]
+            for key in ("id_base_zc", "rueda", "teoricos", "muestras")
+        )
+    ):
+        retain("ZC", "zc_score_details", old_zc)
+    elif not zc_pending:
         actual = sum(r["rueda"] for r in zc) / sum(r["teoricos"] for r in zc) * 100
-        targets = config["zc"]["target_percent"]
-        target = float(targets.get("by_line", {}).get(line, targets["default"]))
         value = min(10.0, max(0.0, target - actual) / float(config["zc"]["penalty_divisor_points"]))
         weight = float(config["weights"]["zc"])
         component("ZC", value, weight, zc[0]["id_base_zc"])
