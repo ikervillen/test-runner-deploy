@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $RestoredRevision = 'beabec97931250f0b0689920f216ab2ddf58c6bf'
 $RestoredGold = '3a116f0a9ec888fb66afd44428865d93475c2f13'
-$RecoverGold = '5068af861bf007fe4c3f41fa77a92d68cf0eae92'
+$RecoverGold = 'ed87a1d0d084bd3f8d243340affcff3d4cd39216'
 $TargetRevision = $env:GITHUB_SHA
 $Project = 'fenix-aiala-independent'
 $Reserve = 5GB

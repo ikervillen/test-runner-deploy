@@ -685,10 +685,21 @@ class PipelineWorker:
         def check():
             return not self.stop.is_set() and time.monotonic() < deadline
 
+        queue = None
+
+        def report(current):
+            nonlocal queue
+            queue = current
+
         try:
             if phase == 0:
                 physical = maintain_lots(
-                    root / "lots", self.lot_maintenance, before=before, limit=16384, check=check
+                    root / "lots",
+                    self.lot_maintenance,
+                    before=before,
+                    limit=16384,
+                    check=check,
+                    report=report,
                 )
             elif phase == 1:
                 physical = compact_silver(
@@ -697,6 +708,7 @@ class PipelineWorker:
                     before=before,
                     limit=256,
                     check=check,
+                    report=report,
                 )
             else:
                 through = int(intake.setting(SCAN_KEY) or 0)
@@ -711,9 +723,15 @@ class PipelineWorker:
         except (OSError, ValueError, IntegrityError, KeyError, TypeError) as error:
             self.event({"event": "EXCHANGE_MAINTENANCE_ERROR", "phase": phase, "error": str(error)})
             return
-        if physical:
+        if physical or (queue is not None and queue.names):
             self.event(
-                {"event": "EXCHANGE_MAINTENANCE", "phase": phase, "physical_bytes": physical}
+                {
+                    "event": "EXCHANGE_MAINTENANCE",
+                    "phase": phase,
+                    "physical_bytes": physical,
+                    "released_gib": round(physical / 2**30, 6),
+                    **(queue.progress() if queue is not None else {}),
+                }
             )
 
     def cycle(self, intake, *, phases=PHASES, executor=run_phase):
