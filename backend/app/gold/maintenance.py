@@ -19,7 +19,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlparse
 
 import portalocker
@@ -36,10 +36,15 @@ LIVE_GRACE = timedelta(hours=24)
 CURSOR = "gold-maintenance-cursor-v1"
 
 
+def _phase_kind(phase):
+    # Existing cursors and offline callers use a four-turn numeric cycle.
+    return phase if phase == "auxiliary" else phase % 4
+
+
 def _maintenance_result(status, phase, sweep):
     return {
         "status": status,
-        "phase": phase % 5,
+        "phase": _phase_kind(phase),
         "files": sweep.files,
         "physical_bytes_released": sweep.physical,
         "recoverable_bytes": sweep.recoverable,
@@ -53,7 +58,7 @@ def maintain_live(
     root: Path,
     *,
     seconds: float,
-    phase: int,
+    phase: int | Literal["auxiliary"],
     now=None,
     offline=False,
     acknowledged=None,
@@ -120,7 +125,8 @@ def _maintain_live(
         return _maintenance_result("LEGACY", phase, sweep)
     # Accredited calculation_bases-v2 predecessors go first. The reserve and the
     # historical pin scan must not keep a dispensable copy on disk.
-    if phase % 5 in (0, 3):
+    phase_kind = _phase_kind(phase)
+    if phase_kind in (0, 3):
         _release_replaced_bases(published, current, sweep, now)
     if offline and not current.get("business_history"):
         return _maintenance_result("BUSINESS_HISTORY_REQUIRED", phase, sweep)
@@ -153,13 +159,12 @@ def _maintain_live(
             and datetime.fromisoformat(previous["created_at"]).timestamp() < sweep.recent
         ):
             keep_previous = False
-    if phase % 5 == 4:
+    if phase_kind == "auxiliary":
         if not pending and not readers:
             _clean_auxiliary(published, sweep, plan)
         else:
             return _maintenance_result("DEPENDENCIES_PINNED", phase, sweep)
         return _maintenance_result("MAINTAINED", phase, sweep)
-    phase_kind = phase % 5
     if phase_kind == 0 and (pending or readers):
         state = "PENDING_OPERATION" if pending else "READER_PINNED"
         return _maintenance_result(state, phase, sweep)
@@ -236,7 +241,7 @@ def _maintain_live(
         from .storage_audit import _historical_files
 
         refs = current["tables"]
-        index = cursor.setdefault("vacuum_index", (phase // 5) % len(refs))
+        index = cursor.setdefault("vacuum_index", (phase // 4) % len(refs))
         ref = refs[index]
         table = within(published, ref["uri"])
         if DeltaTable(str(table)).version() != ref["delta_version"]:

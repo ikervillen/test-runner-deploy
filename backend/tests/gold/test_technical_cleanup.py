@@ -104,6 +104,21 @@ def test_pending_work_and_worker_lock_block_offline_removal(tmp_path):
         technical_cleanup.cleanup(tmp_path, apply=True)
 
 
+def test_auxiliary_turn_cleans_only_superseded_checkpoints(tmp_path):
+    from app.gold.maintenance import maintain_live
+
+    root = _store(tmp_path)
+    aux = tmp_path / "gold/checkpoint/auxiliary"
+    manifests = []
+    for cursor in range(3):
+        head = save(aux, {"cursor": cursor, "feed_identity": "feed"}, {})
+        manifests.append(_old(aux / f"{head.publication_id}.json"))
+    report = maintain_live(root, seconds=5, phase="auxiliary")
+    assert report["phase"] == "auxiliary"
+    assert report["files"] == 1
+    assert [path.exists() for path in manifests] == [False, True, True]
+
+
 def test_ntfs_cross_mount_verified_single_copy(tmp_path, monkeypatch):
     source = tmp_path / "source"
     target = tmp_path / "target"

@@ -338,10 +338,11 @@ class Worker:
         if left <= 0:
             return
         try:
+            cycle, slot = divmod(self.maintenance_phase, 5)
             result["storage_maintenance"] = maintain_live(
                 self.root,
                 seconds=min(10, left),
-                phase=self.maintenance_phase,
+                phase="auxiliary" if slot == 4 else 4 * cycle + slot,
                 acknowledged=self.acknowledged,
                 history_pending=result["storage_history"]["status"]
                 in {"VERIFYING", "ARCHIVE_CATCHUP", "IMPORTING_REVISIONS", "HISTORY_DATA_MISSING"},
