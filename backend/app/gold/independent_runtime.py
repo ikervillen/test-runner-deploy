@@ -324,7 +324,7 @@ class Worker:
         if self.lane != "live" or live_epoch() is None or monotonic() < self.maintenance_due:
             return
         remaining = self.policy.latency_seconds - self.last_cycle_seconds
-        if remaining <= 5:
+        if self.stop.is_set() or remaining <= 5:
             return
         self.maintenance_due = monotonic() + 30
         published = self.root / "published"
@@ -335,13 +335,13 @@ class Worker:
         except Exception as exc:
             result["storage_history"] = {"status": "DEFERRED", "reason": str(exc)}
         left = remaining - (monotonic() - started)
-        if left <= 0:
+        if self.stop.is_set() or left <= 0:
             return
         try:
             cycle, slot = divmod(self.maintenance_phase, 5)
             result["storage_maintenance"] = maintain_live(
                 self.root,
-                seconds=min(10, left),
+                seconds=min(2, self.policy.poll_seconds, left),
                 phase="auxiliary" if slot == 4 else 4 * cycle + slot,
                 acknowledged=self.acknowledged,
                 history_pending=result["storage_history"]["status"]

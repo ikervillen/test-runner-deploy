@@ -45,6 +45,7 @@ def _maintenance_result(status, phase, sweep):
     return {
         "status": status,
         "phase": _phase_kind(phase),
+        **sweep.progress(),
         "files": sweep.files,
         "physical_bytes_released": sweep.physical,
         "recoverable_bytes": sweep.recoverable,
@@ -101,6 +102,11 @@ def maintain_live(
             except TimeoutError:
                 atomic_json(cursor_path, cursor)
                 return _maintenance_result("PARTIAL", phase, sweep)
+            except Exception:
+                # Never resume a partially marked graph after an integrity or I/O error.
+                if plan is not None:
+                    plan.clear()
+                raise
             atomic_json(cursor_path, cursor)
             return result
     except portalocker.exceptions.LockException:
@@ -133,6 +139,8 @@ def _maintain_live(
     pending = _pending_operations(published, acknowledged)
     if offline and pending:
         return _maintenance_result("PENDING_OPERATION", phase, sweep)
+    if phase_kind in (0, 1, 2, "auxiliary"):
+        sweep.watch(published / "readers", published / "leases", published / "current.json")
     readers = list((published / "readers").glob("*.json")) + [
         path for path in (published / "leases").glob("*.json") if _live_lease(path, now)
     ]
@@ -180,8 +188,10 @@ def _maintain_live(
             return _maintenance_result("MAINTAINED", phase, sweep)
         if phase_kind == 1:
             return _maintenance_result("MAINTAINED", phase, sweep)
-        _retire_technical_records(published, guarded, technical, sweep, acknowledged, plan)
-        _retire_reconciliation_checkpoints(published, inputs, sweep)
+        if "reconciliation" not in plan:
+            _retire_technical_records(published, guarded, technical, sweep, acknowledged, plan)
+        _retire_reconciliation_checkpoints(published, inputs, sweep, plan)
+        sweep.watches.clear()
 
     if offline:
         # Only the existing offline Delta migration has an immediate cutover.
@@ -400,18 +410,16 @@ def _reconciliation_in_use(published, inputs):
     )
 
 
-def _retire_reconciliation_checkpoints(published, inputs, sweep):
+def _retire_reconciliation_checkpoints(published, inputs, sweep, plan):
     checkpoint = published.parent / "checkpoint" / "reconciliation"
     if not checkpoint.is_dir() or _reconciliation_in_use(published, inputs):
+        plan.pop("reconciliation", None)
         return
-    for folder in (checkpoint, checkpoint / "plans"):
-        if folder.is_symlink() or folder.resolve() != folder:
-            raise IntegrityError("Unsafe reconciliation checkpoint directory")
-        for path in folder.glob("*.json"):
-            sweep.check()
-            name = path.stem.removeprefix("archive-")
-            if len(name) == 64 and not set(name) - set("0123456789abcdef"):
-                sweep.unlink(path)
+    folders = [(checkpoint, ".json"), (checkpoint / "plans", ".json")]
+    for path in sweep.candidates(plan, "reconciliation", folders):
+        name = path.stem.removeprefix("archive-")
+        if len(name) == 64 and not set(name) - set("0123456789abcdef"):
+            sweep.unlink(path)
 
 
 def _retire_technical_records(root, guarded, technical, sweep, acknowledged, plan):
@@ -421,44 +429,32 @@ def _retire_technical_records(root, guarded, technical, sweep, acknowledged, pla
         for manifest in (*guarded.values(), *technical.values())
         for ref in manifest.get("tables", ())
     )
-    for folder, status_field in (("runs", "status"), ("operations", "state")):
-        if (root / folder).resolve() != root / folder:
-            raise IntegrityError("Unsafe technical record directory")
-        key = ("technical", folder)
-        if key not in plan:
-            plan[key] = (root / folder).glob("*.json")
-        while True:
-            sweep.check()
-            path = next(plan[key], None)
-            if path is None:
-                del plan[key]
-                break
-            if not path.is_file():
+    folders = [(root / "runs", ".json"), (root / "operations", ".json")]
+    for path in sweep.candidates(plan, "technical-records", folders):
+        folder = path.parent.name
+        status_field = "state" if folder == "operations" else "status"
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime >= sweep.recent:
+            continue
+        record = read_json(path)
+        if record.get(status_field) != "ACKNOWLEDGED":
+            continue
+        if folder == "operations":
+            if record.get("kind") or record.get("schema_id") or not record.get("table_hashes"):
                 continue
-            if path.stat().st_mtime >= sweep.recent:
+            identity = record.get("operation_id")
+            if identity != path.stem or not (root / "publications" / path.name).is_file():
                 continue
-            record = read_json(path)
-            if record.get(status_field) != "ACKNOWLEDGED":
+        else:
+            if record.get("lane") != "live" or not record.get("publication_id"):
                 continue
-            if folder == "operations":
-                if record.get("kind") or record.get("schema_id") or not record.get("table_hashes"):
-                    continue
-                identity = record.get("operation_id")
-                if identity != path.stem or not (root / "publications" / path.name).is_file():
-                    continue
-            else:
-                if record.get("lane") != "live" or not record.get("publication_id"):
-                    continue
-                identity = record.get("publication_id")
-            if identity not in protected:
-                if (
-                    folder == "operations"
-                    and envelope(root, identity)[1]["publication_id"] != identity
-                ):
-                    raise IntegrityError("Operation has no matching publication")
-                sweep.unlink(path)
-                if acknowledged is not None and not path.exists():
-                    acknowledged.discard(path)
+            identity = record.get("publication_id")
+        if identity not in protected:
+            if folder == "operations" and envelope(root, identity)[1]["publication_id"] != identity:
+                raise IntegrityError("Operation has no matching publication")
+            sweep.unlink(path)
+            if acknowledged is not None and not path.exists():
+                acknowledged.discard(path)
 
 
 def _pending_operations(root, acknowledged=None):
@@ -484,6 +480,61 @@ class _LiveSweep:
         self.recoverable = 0
         self.retained = 0
         self.isolated = []
+        self.queue = None
+        self.watches = []
+
+    def watch(self, *paths):
+        from ingesta_delta_lake.technical_files import pin_stamp
+
+        self.watches.append((paths, pin_stamp(*paths)))
+
+    def verify_pins(self):
+        if self.watches:
+            from ingesta_delta_lake.technical_files import pin_stamp
+
+            if any(pin_stamp(*paths) != stamp for paths, stamp in self.watches):
+                raise IntegrityError("Technical reader or pointer changed, retry with fresh pins")
+
+    def progress(self):
+        return {
+            **(
+                self.queue.progress()
+                if self.queue
+                else {
+                    "total_files": None,
+                    "analyzed_files": 0,
+                    "percent": None,
+                    "eta_seconds": None,
+                }
+            ),
+            "deleted_files": self.files,
+            "released_gib": round(self.physical / 2**30, 6),
+        }
+
+    def set_queue(self, queue):
+        self.queue = queue
+
+    def candidates(self, plan, key, folders):
+        from ingesta_delta_lake.technical_files import FileQueue
+
+        state = plan.setdefault(key, {"folder": 0})
+        while state["folder"] < len(folders):
+            directory, suffix = folders[state["folder"]]
+            if "queue" not in state:
+                state["queue"] = FileQueue(directory, suffix)
+            if directory.is_symlink() or directory.resolve() != directory:
+                raise IntegrityError("Unsafe technical directory")
+            self.set_queue(state["queue"])
+            self.queue.prepare(self.check)
+            while True:
+                self.check()
+                path = self.queue.take()
+                if path is None:
+                    break
+                yield path
+            del state["queue"]
+            state["folder"] += 1
+        del plan[key]
 
     @property
     def done(self):
@@ -501,6 +552,7 @@ class _LiveSweep:
             return
         if not stat.S_ISREG(info.st_mode) or (not retired and info.st_mtime >= self.recent):
             return
+        self.verify_pins()
         path.unlink()
         self.files += 1
         size = _span(info)
@@ -822,6 +874,7 @@ def _sweep_evidence(
 
     if root.is_symlink() or root.resolve() != root:
         raise IntegrityError("Unsafe evidence directory")
+    sweep.watch(root / "readers", root / "current.json")
     keep = {*keep, *reader_pins(root)}
     if pointer:
         value = read_json(root / "current.json")
@@ -875,36 +928,23 @@ def _sweep_evidence(
     # they weren't the latest pointer would leave old children unprotected.
     for identity in list(state["walks"]):
         mark(identity)
-    # Another writer turn may have introduced an intermediate manifest using
-    # old fragments. Re-mark young roots when the head changes during sweep.
-    if "files" in state and keep != state.get("heads") and not state.get("refresh"):
-        state.pop("roots", None)
+    # Only the owning writer advances the head. Revisit young roots if we
+    # missed intermediate commits, never restart an interrupted data sweep.
+    heads = state.get("heads", set())
+    if pointer and heads and value.get("previous_publication_id") not in heads and keep - heads:
         state["refresh"] = True
-    state["heads"] = keep
-    if "files" not in state or state.get("refresh"):
-        if "roots" not in state:
-            state["roots"] = root.glob("*.json")
-        while True:
-            sweep.check()
-            path = next(state["roots"], None)
-            if path is None:
-                break
-            if path.name == "current.json" or len(path.stem) != 64:
-                continue
-            if path.lstat().st_mtime >= state["recent"]:
+    if state.get("refresh"):
+        for path in sweep.candidates(state, "new-heads", [(root, ".json")]):
+            if len(path.stem) == 64 and path.lstat().st_mtime >= state["recent"]:
                 mark(_publication_id(path.stem))
-        state.pop("refresh", None)
-        if "files" not in state:
-            state["files"] = _evidence_candidates(root)
-
+        state.pop("refresh")
+    state["heads"] = keep
     paths = state["paths"]
-    while True:
-        sweep.check()
-        item = next(state["files"], None)
-        if item is None:
-            del plan[key]
-            break
-        folder, path = item
+    # Manifests have no incoming edges from one another. Finish marking all
+    # retained manifests before visiting even the first shared page or part.
+    folders = [(root / folder, suffix) for folder, suffix in EVIDENCE_FOLDERS]
+    for path in sweep.candidates(state, "files", folders):
+        folder = path.parent.relative_to(root).as_posix() if path.parent != root else ""
         identity = path.stem
         if len(identity) != 64 or any(c not in "0123456789abcdef" for c in identity):
             continue
@@ -957,6 +997,7 @@ def _sweep_evidence(
             if not folder:
                 plan.pop(key, None)
             raise
+    del plan[key]
 
 
 def _clean_auxiliary(published, sweep, plan):
@@ -970,19 +1011,13 @@ def _clean_auxiliary(published, sweep, plan):
         _sweep_evidence(root, set(), sweep, pointer=True, plan=plan, auxiliary=current)
 
 
-def _evidence_candidates(root):
-    for folder, suffix in (
-        ("", ".json"),
-        ("index/ack", ".json"),
-        ("index", ".json"),
-        ("index/tree", ".json"),
-        ("data", ".parquet"),
-    ):
-        directory = root / folder
-        if directory.is_symlink() or directory.resolve() != directory:
-            raise IntegrityError("Unsafe evidence directory")
-        for path in directory.glob(f"*{suffix}"):
-            yield folder, path
+EVIDENCE_FOLDERS = (
+    ("", ".json"),
+    ("index/ack", ".json"),
+    ("index", ".json"),
+    ("index/tree", ".json"),
+    ("data", ".parquet"),
+)
 
 
 def maintain(
