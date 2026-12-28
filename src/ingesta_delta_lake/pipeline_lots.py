@@ -3,6 +3,7 @@
 import itertools
 import json
 import os
+import stat
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -243,11 +244,16 @@ def _reachable_lots(root, pins, seen=None):
         yield path
 
 
-def maintain_lots(root, plan, *, before, limit, check, visit=None):
+def maintain_lots(root, plan, *, before, limit, check, visit=None, report=None):
     """Run after publishing, resuming the graph and directory iteration next turn."""
+    from .technical_files import FileQueue, pin_stamp
+
     pointer = root / "current.json"
     if not pointer.is_file():
+        plan.clear()
         return 0
+    readers = root / "readers"
+    stamp = pin_stamp(readers, pointer)
     directories = (root, root / "records", root / "pages")
     if any(path.is_symlink() for path in directories):
         raise IntegrityError("Unsafe Exchange lot path")
@@ -256,9 +262,16 @@ def maintain_lots(root, plan, *, before, limit, check, visit=None):
     if head.get("previous_publication_id"):
         pins.add(head["previous_publication_id"])
     if not plan:
-        plan.update(before=before, roots=set(), seen=set(), young=root.glob("*.json"))
+        plan.update(before=before, roots=set(), seen=set(), folder=0)
     # Accumulate pins for just this sweep. Advancing current.json must not
     # restart the shared page walk. Mark every retained root before sweeping.
+    # A head and its predecessor cannot account for skipped publications.
+    # Revisit manifests only in that case, keeping the shared object walk.
+    prior = plan.get("head")
+    if prior and prior not in (head["publication_id"], head.get("previous_publication_id")):
+        plan["folder"] = 0
+        plan.pop("queue", None)
+    plan["head"] = head["publication_id"]
     new = pins - plan["roots"]
     if new:
         plan["roots"].update(new)
@@ -275,31 +288,42 @@ def maintain_lots(root, plan, *, before, limit, check, visit=None):
                 if next(plan["walk"], None) is not None:
                     continue
                 plan.pop("walk")
-            if "young" in plan:
-                path = next(plan["young"], None)
-                if path is not None:
-                    if valid_hash(path.stem) and path.lstat().st_mtime >= plan["before"]:
-                        plan["walk"] = _reachable_lots(root, [path.stem], plan["seen"])
-                    continue
-                plan.pop("young")
-                plan["files"] = itertools.chain(*(folder.glob("*.json") for folder in directories))
-            path = next(plan["files"], None)
-            if path is None:
-                plan.clear()
+            if "queue" not in plan:
+                plan["queue"] = FileQueue(directories[plan["folder"]])
+            queue = plan["queue"]
+            if report is not None:
+                report(queue)
+            if not queue.prepare(check):
                 break
+            path = queue.take()
+            if path is None:
+                plan.pop("queue")
+                plan["folder"] += 1
+                if plan["folder"] == len(directories):
+                    plan.clear()
+                    break
+                continue
             if (path.parent, path.stem) in plan["seen"] or not valid_hash(path.stem):
                 continue
-            if path.is_symlink() or not path.is_file():
-                continue
             info = path.lstat()
-            if info.st_mtime < plan["before"]:
-                removed += 1
-                if visit is not None:
-                    visit(path)
-                    continue
-                path.unlink()
-                if info.st_nlink == 1:
-                    released += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+            if not stat.S_ISREG(info.st_mode):
+                raise IntegrityError("Unsafe lot entry")
+            # Mark every young manifest before entering records or pages. Only
+            # root manifests can be retired independently during this first pass.
+            if info.st_mtime >= plan["before"]:
+                if path.parent == root:
+                    plan["walk"] = _reachable_lots(root, [path.stem], plan["seen"])
+                continue
+            if pin_stamp(readers, pointer) != stamp:
+                raise IntegrityError("Exchange readers changed during collection")
+            removed += 1
+            if visit is not None:
+                visit(path)
+                continue
+            path.unlink()
+            queue.deleted += 1
+            if info.st_nlink == 1:
+                released += info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
     except Exception:
         plan.clear()
         raise

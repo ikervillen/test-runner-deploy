@@ -108,6 +108,59 @@ throw 'Accepted changed source'
     )
 
 
+def test_intermediate_publication_pins_old_record_between_batches(tmp_path):
+    root = tmp_path / "lots"
+    records = root / "records"
+    records.mkdir(parents=True)
+    before = time() - 86400
+    data = {"lot_id": digest("shared")}
+    key = digest(data)
+    old = records / f"{key}.json"
+    immutable_json(old, data)
+    os.utime(old, (before - 10, before - 10))
+
+    def publish(i, lots):
+        doc = {"schema_id": "fenix-lots-v1", "generation": i, "lots": lots}
+        identity = digest(doc)
+        immutable_json(root / f"{identity}.json", doc)
+        _commit_pointer(root, identity)
+
+    publish(0, [])
+    plan = {}
+
+    def pause_at_records():
+        return plan.get("folder") != 1
+
+    maintain_lots(root, plan, before=before, limit=32, check=pause_at_records)
+    assert plan["folder"] == 1
+    publish(1, [{"hash": key}])
+    publish(2, [])
+    publish(3, [])
+    maintain_lots(root, plan, before=before, limit=32, check=lambda: True)
+    assert not plan
+    assert old.is_file()
+
+
+def test_resume_inventory_without_listing_twice(tmp_path, monkeypatch):
+    from ingesta_delta_lake.technical_files import FileQueue
+
+    for name in ("current.json", "one.json", "two.json"):
+        (tmp_path / name).write_bytes(b"{}")
+    queue = FileQueue(tmp_path)
+    ticks = iter([True, False])
+    assert not queue.prepare(lambda: next(ticks))
+    assert queue.progress()["total_files"] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", lambda _: pytest.fail("directory reopened"))
+        assert queue.prepare(lambda: True)
+    assert queue.progress()["total_files"] == 2
+    first = queue.take()
+    assert queue.progress()["percent"] == 50
+    assert {first.name, queue.take().name} == {"one.json", "two.json"}
+    assert queue.progress()["eta_seconds"] == 0
+    assert queue.take() is None
+
+
 def test_unsupported_ntfs_link_never_overwrites_a_winner(tmp_path, monkeypatch):
     import errno
 

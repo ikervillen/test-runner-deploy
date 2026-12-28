@@ -2,10 +2,10 @@
 
 import gzip
 import hashlib
-import itertools
 import json
 import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -102,29 +102,44 @@ def _compact(path):
     return _span(info) - extra
 
 
-def compact_silver(root, plan, *, before, limit, check, visit=None):
+def compact_silver(root, plan, *, before, limit, check, visit=None, report=None):
     """Keep immutable Silver pins readable, replacing only byte-identical copies."""
     directories = (root / "publications", root / "controls")
     if any(path.is_symlink() for path in (root, *directories)):
         raise IntegrityError("Unsafe Silver Exchange path")
-    if "silver_paths" not in plan:
-        plan["silver_paths"] = itertools.chain(*(path.glob("*.json") for path in directories))
+    from .technical_files import FileQueue
+
     released = 0
-    for _ in range(limit):
-        if not check():
+    count = 0
+    while count < limit and check():
+        folder = plan.setdefault("silver_folder", 0)
+        if "silver_paths" not in plan:
+            plan["silver_paths"] = FileQueue(directories[folder])
+        queue = plan["silver_paths"]
+        if report is not None:
+            report(queue)
+        if not queue.prepare(check):
             break
-        path = next(plan["silver_paths"], None)
+        path = queue.take()
         if path is None:
             plan.pop("silver_paths")
-            break
+            if folder + 1 == len(directories):
+                plan.pop("silver_folder")
+                break
+            plan["silver_folder"] += 1
+            continue
+        count += 1
         if len(path.stem) != 64 or any(c not in "0123456789abcdef" for c in path.stem):
             continue
         info = path.lstat()
         if info.st_mtime >= before or info.st_size <= 4096 or info.st_nlink != 1:
             continue
-        if not path.is_symlink() and path.is_file():
+        if stat.S_ISREG(info.st_mode):
             if visit is None:
-                released += _compact(path)
+                reclaimed = _compact(path)
+                released += reclaimed
+                if reclaimed:
+                    queue.deleted += 1
             else:
                 visit(path)
     return released
