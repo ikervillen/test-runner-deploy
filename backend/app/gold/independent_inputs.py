@@ -33,8 +33,6 @@ from .publications import has_publication
 from .series_handover import RELATION, apply_series_handover, recent_relations
 from .silver_coverage import (
     COVERAGE_RULE,
-    EPOCH,
-    OBSERVATION_FAMILIES,
     SLOT_FAMILIES,
     BlankReceipts,
     SlotCoverage,
@@ -209,6 +207,8 @@ def auxiliary_turn(pipelines, lane, *, encoding):
         ([r["hash"] for r in confirmed.document["tables"]], relation_cursor, slot_cursor),
     )
 
+
+_RECOVERY_VERSION = "pending-v2:"
 
 _OLDER_PROGRESS_KEYS = (
     "older_retry_before",
@@ -438,8 +438,13 @@ def export(
         ]
     )
     previous = None
+    same_inputs = False
+    advanced_discovery = False
+    resume_legacy = False
     if (storage.gold / "inputs" / "current.json").exists():
         previous = Evidence.open(storage.gold / "inputs")
+        if lane == "live":
+            _overlay_progress(storage, previous)
         previous_horizon = _source_horizon(previous.manifest["coverage"])
         advanced_discovery = previous_horizon is not None and any(
             (until := ar_discovered.get(row.get("origin"))) is not None
@@ -447,7 +452,7 @@ def export(
             for row in previous.document["coverage"]
             if row["source"] == "LISTA_AR"
         )
-        if (
+        same_inputs = (
             previous.document.get("source_vector") == vector
             and not advanced_discovery
             and previous.document.get("ar_attribution_rule") == ar_attribution_rule
@@ -465,9 +470,6 @@ def export(
                 and (
                     ar_categories is None or previous.document.get("ar_categories") == ar_categories
                 )
-                and not previous.document.get("more_hourly_revisions")
-                and not previous.document.get("older_retry_scan")
-                and not previous.document.get("priority_retry_scan")
                 and (
                     active is not None
                     or live_epoch() is None
@@ -475,6 +477,19 @@ def export(
                     or "priority_recovery" in previous.document
                     or not has_publication(storage.gold / "published")
                 )
+            )
+        )
+        resume_legacy = (
+            lane == "live"
+            and "older_retry_vector" in previous.document
+            and not previous.document["older_retry_vector"].startswith(_RECOVERY_VERSION)
+        )
+        if (
+            same_inputs
+            and not resume_legacy
+            and not any(
+                previous.document.get(key)
+                for key in ("more_hourly_revisions", "older_retry_scan", "priority_retry_scan")
             )
         ):
             release_stale_inputs(storage)
@@ -942,7 +957,8 @@ def export(
                         )
                     except FileNotFoundError:
                         recovery = None
-                _overlay_progress(storage, recovery)
+                if recovery is not previous:
+                    _overlay_progress(storage, recovery)
 
                 @cache
                 def fragment_reader(root):
@@ -965,7 +981,6 @@ def export(
                             continue
                         return {
                             "coverage_rule": prior.get("coverage_rule"),
-                            "silver_coverage_root": prior.get("silver_coverage_root"),
                             "coverage": prior.get("coverage", ()),
                             "ar_pin": prior.get("ar_pin"),
                             "ar_categories": digest(prior.get("ar_categories")),
@@ -1048,65 +1063,13 @@ def export(
                 registry_hash = digest(accepted_registry)
                 composition_hash = digest(composition)
                 categories_hash = digest(ar_categories)
-                ar_coverage = {
-                    row["origin"]: row for row in coverage if row["source"] == "LISTA_AR"
-                }
 
                 def dependency_changed(scope, component):
                     reasons = reason_names(scope.get("reason_code"))
-                    needs_coverage = reasons & {
-                        "SOURCE_COVERAGE_PENDING",
-                        f"{component}_SOURCE_COVERAGE_PENDING",
-                    }
-                    if needs_coverage and coverage_owner is None:
-                        return True
                     identity = scope.get("evidence_reference")
                     before = prior_input(identity) if identity else {}
                     if before and before["coverage_rule"] != COVERAGE_RULE:
                         return True
-                    if needs_coverage and component == "AR":
-                        origin = scope["origin"]
-                        old = next(
-                            (
-                                row
-                                for row in before.get("coverage", ())
-                                if row["source"] == "LISTA_AR" and row["origin"] == origin
-                            ),
-                            {},
-                        )
-                        current = ar_coverage.get(origin, {})
-                        if any(
-                            old.get(key) != current.get(key)
-                            for key in (
-                                "ar_absence_pending",
-                                "ar_discovered_through",
-                                "ar_review_intervals",
-                            )
-                        ) or before.get("ar_pin") != doc.get("ar_pin"):
-                            return True
-                    if (
-                        needs_coverage
-                        and component in OBSERVATION_FAMILIES
-                        and coverage_owner is not None
-                    ):
-                        old_root = before.get("silver_coverage_root")
-                        if old_root != coverage_owner.ref:
-                            from ingesta_delta_lake.pipeline_coverage import Coverage
-
-                            previous_owner = Coverage(storage.exchange / "silver", old_root)
-                            slots = required_slots(
-                                scope["period_start"], scope["period_end"], policy.window_seconds
-                            )
-                            families = OBSERVATION_FAMILIES[component]
-                            for slot in slots:
-                                stamp = EPOCH + timedelta(seconds=slot * policy.window_seconds)
-                                for family in families:
-                                    key = family, scope["origin"], stamp
-                                    old = None
-                                    with suppress(OSError, ValueError, IntegrityError):
-                                        old = previous_owner.lookup(*key)
-                                    if old != coverage_owner.lookup(*key):
-                                        return True
                     prior_vector = before.get("source_vector") or []
                     prior_auxiliary = (
                         prior_vector[2][0]
@@ -1213,18 +1176,23 @@ def export(
                         )
                 waiting = []
                 invalidations = []
-                retries = retry_closures(
-                    visible,
-                    coverage,
-                    horizon,
-                    policy.read_max_rows,
-                    closed=doc["closed_hours"],
-                    ar_changed=changed,
-                    waiting=waiting,
-                    invalidate=invalidations,
-                    prepare=observed.prepare,
-                    ar_observed=ar_observed,
-                    ar_only=coverage_owner is not None and epoch is not None,
+                event_revisions_only = coverage_owner is not None and epoch is not None
+                retries = (
+                    []
+                    if event_revisions_only and changed is None
+                    else retry_closures(
+                        visible,
+                        coverage,
+                        horizon,
+                        policy.read_max_rows,
+                        closed=doc["closed_hours"],
+                        ar_changed=changed,
+                        waiting=waiting,
+                        invalidate=invalidations,
+                        prepare=observed.prepare,
+                        ar_observed=ar_observed,
+                        ar_only=event_revisions_only,
+                    )
                 )
                 priority = []
                 positions: dict = {}
@@ -1275,14 +1243,14 @@ def export(
                         acknowledged.get("source_vector") != vector
                         or acknowledged.get("coverage_rule") != COVERAGE_RULE
                         or advanced_discovery
+                        or resume_legacy
                     )
-                    recent_after = (
-                        acknowledged.get("recent_retry_after")
-                        if not different_pin
-                        and acknowledged.get("recent_retry_cutoff") == horizon.isoformat()
-                        else None
-                    )
+                    # A moving ten-minute pin cannot restart an unfinished page.
+                    # Rows that age out of this band pass to the historical sweep.
+                    recent_after = acknowledged.get("recent_retry_after")
                     recent_start = max(first_hour, window[0] - timedelta(hours=7))
+                    if recent_after and recent_after[0] < recent_start.isoformat():
+                        recent_after = None
                     if (different_pin or recent_after is not None) and recent_start < window[0]:
                         recent = recovery_stats["recent"] = {}
                         candidates = eligible_hours(
@@ -1363,6 +1331,7 @@ def export(
                     cursor = (
                         recovery.document.get("older_retry_before")
                         if recovery
+                        and not resume_legacy
                         # Revisit slices already passed by the old ZC attribution rule.
                         and not (
                             ar_attribution_rule == "ar-reference-scope-v2"
@@ -1379,11 +1348,14 @@ def export(
                         else None
                     )
                     upper = min(fence, datetime.fromisoformat(cursor)) if cursor else fence
-                    vector_hash = digest(
+                    # Retain the vector at the *start* of this pass. Later arrivals
+                    # never rewind it, and cannot be mistaken for an already checked pass.
+                    vector_hash = _RECOVERY_VERSION + digest(
                         [vector, ar_attribution_rule, ar_categories, score_config_id, COVERAGE_RULE]
                     )
+                    pass_vector = acknowledged.get("older_retry_vector") if cursor else None
                     if upper <= first_hour:
-                        if recovery and recovery.document.get("older_retry_vector") == vector_hash:
+                        if recovery and pass_vector == vector_hash:
                             doc.update(
                                 (key, recovery.document[key])
                                 for key in _OLDER_PROGRESS_KEYS
@@ -1391,6 +1363,9 @@ def export(
                             )
                         else:
                             upper = fence
+                            pass_vector = None
+                    if not pass_vector or not pass_vector.startswith(_RECOVERY_VERSION):
+                        pass_vector = vector_hash
                     lower = max(first_hour, upper - timedelta(hours=4))
                     historical = recovery_stats["historical"] = {"cursor": cursor}
                     if lower < upper:
@@ -1410,17 +1385,21 @@ def export(
                             else None
                         )
                         old_invalidations = []
-                        old = retry_closures(
-                            visible,
-                            coverage,
-                            horizon,
-                            policy.read_max_rows,
-                            older=(lower, upper),
-                            ar_changed=older_changed,
-                            prepare=observed.prepare,
-                            invalidate=old_invalidations,
-                            ar_only=True,
-                            ar_observed=ar_observed,
+                        old = (
+                            []
+                            if older_changed is None
+                            else retry_closures(
+                                visible,
+                                coverage,
+                                horizon,
+                                policy.read_max_rows,
+                                older=(lower, upper),
+                                ar_changed=older_changed,
+                                prepare=observed.prepare,
+                                invalidate=old_invalidations,
+                                ar_only=True,
+                                ar_observed=ar_observed,
+                            )
                         )
                         # Old work has its own small allocation after the current hour.
                         after = None
@@ -1466,9 +1445,11 @@ def export(
                                 doc["older_retry_after"] = next_after
                             elif after is not None:
                                 doc["older_retry_after"] = after
-                        doc["older_retry_scan"] = more_old or lower > first_hour
+                        doc["older_retry_scan"] = (
+                            more_old or lower > first_hour or pass_vector != vector_hash
+                        )
                         doc["older_retry_attribution_rule"] = ar_attribution_rule
-                        doc["older_retry_vector"] = vector_hash
+                        doc["older_retry_vector"] = pass_vector
                         if recovery is not None and not (
                             doc["retry_closures"] or doc["ar_invalidations"]
                         ):
@@ -1491,6 +1472,37 @@ def export(
                     doc["ar_invalidations"] = [
                         row for row in doc["ar_invalidations"] if row[0] not in recalculated
                     ]
+                # Empty pages move only the cursor of the committed evidence.
+                # Never advance past work saved before a crash but not published.
+                if (
+                    same_inputs
+                    and recovery is previous
+                    and previous is not None
+                    and visible.manifest["input_publication_id"] == previous.publication_id
+                    and first_hour is not None
+                    and not doc["retry_closures"]
+                    and not doc["ar_invalidations"]
+                    and not doc.get("more_hourly_revisions")
+                    and not doc.get("ar_review_waiting")
+                    and not doc.get("ar_scope_changes")
+                    and not previous.document.get("more_hourly_revisions")
+                ):
+                    progress = {key: doc[key] for key in _PROGRESS_KEYS if key in doc}
+                    if any(
+                        previous.document.get(k) != doc.get(k)
+                        for k in _PROGRESS_KEYS
+                        if k != "silver_read"
+                    ):
+                        progress["silver_read"] = {
+                            **previous.document.get("silver_read", {}),
+                            "hour_recovery": recovery_stats,
+                        }
+                        atomic_json(_progress_file(storage, previous.publication_id), progress)
+                        for key in _PROGRESS_KEYS:
+                            previous.document.pop(key, None)
+                        previous.document.update(progress)
+                    release_stale_inputs(storage)
+                    return previous
             observed.finalize(horizon)
         if incremental:
             scopes = _materialize(

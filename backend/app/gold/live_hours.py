@@ -136,10 +136,18 @@ def recover_closures(
         )
     }
     results = {
-        r["id_resultado"]: (r["corte"], has_official_total(r["formula_version"]))
+        r["id_resultado"]: r
         for r in previous.rows(
             "quality_scores",
-            columns=["id_resultado", "corte", "formula_version"],
+            columns=[
+                "id_resultado",
+                "corte",
+                "formula_version",
+                "estado_interpretacion",
+                "estado",
+                "motivo",
+                "vigente",
+            ],
             expression=(field("tipo_ventana").cast("string") == "HOUR")
             & (field("inicio") >= left)
             & (field("inicio") < right),
@@ -183,25 +191,35 @@ def recover_closures(
                 continue
             window = Window(identity, "HOUR", start, end, chunk.cutoff)
             scope = scopes.get(window.identity)
-            reasons = reason_names((scope or {}).get("reason_code"))
             result = results.get(window.identity)
+            if result and result.get("vigente") is False:
+                continue
+            reasons = reason_names((scope or {}).get("reason_code") or (result or {}).get("motivo"))
             revised = (
                 observed_changes(scope, production, window) if scope and observed_changes else set()
             )
             complete = (
-                result == (chunk.cutoff, True)
+                result is not None
+                and result["corte"] == chunk.cutoff
+                and has_official_total(result["formula_version"])
+                and result.get("estado_interpretacion") != "partial"
+                and result.get("estado") in (None, "READY")
                 and (
                     scope is None
                     or (scope["estado"] == "READY" and scope["period_end"] == chunk.cutoff)
                 )
-                and all(not reason or reason.endswith("_NOT_APPLICABLE") for reason in reasons)
             )
             if complete and not revised:
                 if telemetry is not None:
                     discarded["ALREADY_CLOSED"] += 1
                 continue
             targets = revised or {"MIA", "AR", "ZC"}
-            if scope is not None and scope["period_end"] == chunk.cutoff and reasons:
+            if (
+                scope is not None
+                and scope["period_end"] == chunk.cutoff
+                and reasons
+                and not complete
+            ):
                 targets = set()
                 if reasons & (MIA_DEPENDENCIES | {"MIA_SOURCE_COVERAGE_PENDING"}):
                     targets.add("MIA")
@@ -235,10 +253,14 @@ def recover_closures(
                         if telemetry is not None:
                             discarded["NO_RETRYABLE_DEPENDENCY"] += 1
                         continue
-                # A legacy aggregate veto has no component-specific dependency.
-                # Re-evaluate it from the pinned window even with unchanged Silver.
-                if "SOURCE_COVERAGE_PENDING" not in reasons:
-                    targets = revised | {c for c in targets if dependency_changed(scope, c)}
+                # A historical coverage flag is a request to check today's
+                # evidence, never proof that a dependency is still missing.
+                if "SOURCE_COVERAGE_PENDING" not in reasons and result is not None:
+                    targets = revised | {
+                        c
+                        for c in targets
+                        if f"{c}_SOURCE_COVERAGE_PENDING" in reasons or dependency_changed(scope, c)
+                    }
             if not targets:
                 if telemetry is not None:
                     discarded["DEPENDENCY_UNCHANGED"] += 1
