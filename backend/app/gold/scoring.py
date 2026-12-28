@@ -245,10 +245,10 @@ def calculate(
         parts = {r["componente"]: r for r in previous_components if r["id_resultado"] == identity}
         # A visible contribution can itself be provisional. Recalculate those
         # families even if the late confirmation leaves the numbers unchanged.
-        reasons = set((previous_score.get("motivo") or "").split(";"))
+        previous_reasons = set((previous_score.get("motivo") or "").split(";"))
         for name in tuple(parts):
             family = name if name in {"ZC", "MIA"} else "AR"
-            if f"{family}_SOURCE_COVERAGE_PENDING" in reasons:
+            if f"{family}_SOURCE_COVERAGE_PENDING" in previous_reasons:
                 del parts[name]
 
     def retain(name, table, details):
