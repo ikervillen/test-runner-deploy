@@ -30,6 +30,7 @@ from .lanes import hour_holding
 from .metrics import Window
 from .producer import FAMILIES, _apply_horizon, _apply_live, auxiliary
 from .publications import has_publication
+from .scoring import SCORE_RULE
 from .series_handover import RELATION, apply_series_handover, recent_relations
 from .silver_coverage import (
     COVERAGE_RULE,
@@ -471,6 +472,7 @@ def export(
             and not advanced_discovery
             and previous.document.get("ar_attribution_rule") == ar_attribution_rule
             and previous.document.get("mia_attribution_rule") == mia_attribution_rule
+            and previous.document.get("score_rule") == SCORE_RULE
             and previous.document.get("ar_reference_controls") == ar_controls
             and previous.document.get("ar_semantic_pin") == semantic_ar_pin
         ) and (
@@ -500,6 +502,7 @@ def export(
             and (
                 not previous.document["older_retry_vector"].startswith(_RECOVERY_VERSION)
                 or previous.document.get("mia_attribution_rule") != mia_attribution_rule
+                or previous.document.get("score_rule") != SCORE_RULE
             )
         )
         if (
@@ -813,6 +816,7 @@ def export(
         "coverage": coverage,
         "ar_attribution_rule": ar_attribution_rule,
         "mia_attribution_rule": mia_attribution_rule,
+        "score_rule": SCORE_RULE,
         "ar_reference_controls": ar_controls,
     }
     window = None
@@ -1005,6 +1009,7 @@ def export(
                             "ar_categories": digest(prior.get("ar_categories")),
                             "ar_attribution_rule": prior.get("ar_attribution_rule"),
                             "mia_attribution_rule": prior.get("mia_attribution_rule"),
+                            "score_rule": prior.get("score_rule"),
                             "composition": digest(
                                 prior.get("bundle", {}).get("catalog_composition")
                             ),
@@ -1089,6 +1094,8 @@ def export(
                     identity = scope.get("evidence_reference")
                     before = prior_input(identity) if identity else {}
                     if before and before["coverage_rule"] != COVERAGE_RULE:
+                        return True
+                    if before and before["score_rule"] != SCORE_RULE:
                         return True
                     if (
                         component == "MIA"
@@ -1402,6 +1409,7 @@ def export(
                             vector,
                             ar_attribution_rule,
                             mia_attribution_rule,
+                            SCORE_RULE,
                             ar_categories,
                             score_config_id,
                             COVERAGE_RULE,

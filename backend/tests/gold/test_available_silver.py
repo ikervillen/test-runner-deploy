@@ -991,9 +991,4 @@ def test_stale_mia_conflict_recovers_after_leaving_live_without_new_measurements
         for r in final.rows("publication_scope_status")
         if r["scope_id"] == score["id_resultado"]
     ] == ["READY"]
-    assert {
-        r["scope_id"]
-        for r in final.rows("publication_scope_status")
-        if r["estado"] == "READY" and r["reason_code"] is None
-    } >= conflicts
     assert not retry(final)

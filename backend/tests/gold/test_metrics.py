@@ -692,7 +692,7 @@ def test_day_of_live_cuts_keeps_numeric_subtotals_when_late_evidence_closes_the_
                         for row in result.tables["quality_score_components"]
                     } == expected
                     assert score["total_penalty"] == 5.0
-                    assert has_official_total(score["formula_version"]) is not missing
+                    assert has_official_total(score["formula_version"])
 
 
 def test_local_certificates_override_only_the_global_veto():
@@ -722,5 +722,6 @@ def test_local_certificates_override_only_the_global_veto():
         **args,
     )
     assert len(partial.tables["quality_score_components"]) == 8
-    assert partial.pending == ("ZC_SOURCE_COVERAGE_PENDING",)
-    assert partial.tables["quality_scores"][0]["estado_interpretacion"] == "partial"
+    assert partial.pending == ()
+    assert partial.tables["quality_scores"][0]["estado_interpretacion"] != "partial"
+    assert partial.tables["quality_scores"][0]["formula_version"] == "shared-score-math-v1"

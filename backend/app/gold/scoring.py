@@ -52,6 +52,7 @@ LIVE_PARTIAL_MIA_FORMULA = "live-score-mia-pending-v1"
 PARTIAL_FORMULA_PREFIX = "shared-score-partial-v2:"
 APPLICABLE_FORMULA_PREFIX = "shared-score-math-v1-applicable:"
 SCORE_COMPONENTS = frozenset(("MIA", *SEVERITIES, "DAR", "ZC"))
+SCORE_RULE = "calculated-terms-v1"
 
 
 def has_official_total(formula: str | None) -> bool:
@@ -461,10 +462,23 @@ def calculate(
         return ScoreResult({}, reasons or ("NO_EVALUABLE_WEIGHT",), not_applicable)
     if weight <= 0 and not (independent and reasons):
         return ScoreResult({}, ("NO_EVALUABLE_WEIGHT",))
-    partial = independent and bool(reasons)
+    calculated = {row["componente"] for row in tables["quality_score_components"]}
+    required = set(SCORE_COMPONENTS)
+    if "MIA_NOT_APPLICABLE" in not_applicable:
+        required.discard("MIA")
+    if "ZC_NOT_APPLICABLE" in not_applicable:
+        required.discard("ZC")
+    if "AR_NOT_APPLICABLE" in not_applicable:
+        required.difference_update((*SEVERITIES, "DAR"))
+    unfinished = bool(required - calculated) or any(
+        reason.startswith("MIA_REFERENCE_PENDING") for reason in reasons
+    )
+    partial = independent and unfinished
+    if independent and not partial:
+        reasons = ()
     formula = "shared-score-math-v1" if evaluate_mia else LIVE_PARTIAL_MIA_FORMULA
     if independent:
-        members = ",".join(sorted(r["componente"] for r in tables["quality_score_components"]))
+        members = ",".join(sorted(calculated))
         formula = (
             PARTIAL_FORMULA_PREFIX + members
             if partial

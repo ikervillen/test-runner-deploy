@@ -31,7 +31,7 @@ from . import (
     references,
 )
 from .ar_units import conflicts, record_episode
-from .attribution import ACCEPTED, Attribution
+from .attribution import Attribution
 from .common import (
     IntegrityError,
     PendingBasis,
@@ -1425,45 +1425,21 @@ def _live_mia_samples(snapshot, store, selected, windows, pending):
     )
 
 
-def _previous_coverage(previous, max_rows, decisions, seen):
-    """Reuse the coverage read to reconcile only exact, newly accepted MIA facts."""
-    if previous is None or "publication_scope_status" not in _readable(previous):
-        return {}, []
+def _previous_coverage(previous, max_rows: int) -> dict:
+    if previous is None:
+        return {}
     import pyarrow.dataset as ds
 
-    accepted = {
-        row["source_id"]: row
-        for row in decisions
-        if row["source_family"] in MIA_FAMILIES
-        and row["status"] in ACCEPTED
-        and len(row["productions"]) == 1
-        and row.get("assignment_id")
-    }
-    source = ds.field("source").cast("string")
-    predicate = source == "coverage"
-    if accepted:
-        predicate |= (
-            source.isin(sorted(MIA_FAMILIES))
-            & (ds.field("estado").cast("string") == "WAITING_DEPENDENCY")
-            & (ds.field("reason_code").cast("string") == "EVIDENCE_CONFLICT")
-            & ds.field("evidence_reference").cast("string").isin(list(accepted))
+    available = _readable(previous)
+    if "publication_scope_status" not in available:
+        return {}
+    return coverage.published_until(
+        previous.rows(
+            "publication_scope_status",
+            expression=ds.field("source") == "coverage",
+            max_rows=max_rows,
         )
-    rows = previous.rows("publication_scope_status", expression=predicate, max_rows=max_rows)
-    resolved = []
-    for row in rows:
-        decision = accepted.get(row["evidence_reference"])
-        if (
-            decision
-            and row["source"] == decision["source_family"]
-            and row["origin"] == decision["origin"]
-            and row.get("id_produccion") in (None, decision["productions"][0])
-        ):
-            # This resolves the observation's attribution only. The score still
-            # requires its own independent coverage, bases and references.
-            resolved.append(
-                dict(row, estado="READY", reason_code=None, last_successful_discovery=seen)
-            )
-    return coverage.published_until(rows), resolved
+    )
 
 
 def _stored_rates(previous, production_id: str, max_rows: int) -> list[dict] | None:
@@ -1744,12 +1720,8 @@ def build(
         "score_workers": _score_workers(),
         "lane": lane,
     }
-    previous_coverage, scope_rows = _previous_coverage(
-        previous,
-        max_total_rows,
-        decisions if lane == "live" and current_slot_seconds is not None else (),
-        last_discovery,
-    )
+    previous_coverage = _previous_coverage(previous, max_total_rows)
+    scope_rows = []
     stored_hours = (
         {}
         if lane == "all" or current_slot_seconds is not None
