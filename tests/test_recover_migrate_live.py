@@ -10,8 +10,8 @@ WORKFLOW = (ROOT / ".github" / "workflows" / "recover-migrate-deploy-live.yml").
 def test_preflight_accepts_restored_beabec9_without_dropping_integrity_gates():
     assert "beabec97931250f0b0689920f216ab2ddf58c6bf" in SCRIPT
     assert "3a116f0a9ec888fb66afd44428865d93475c2f13" in SCRIPT
-    assert "5a1f2de5242d08077b1d8f33bebe1b277cccf64b" in SCRIPT
-    assert "5a1f2de5242d08077b1d8f33bebe1b277cccf64b" in WORKFLOW
+    assert "26ff80100d28470d42c83e15599753c4712fc3c5" in SCRIPT
+    assert "26ff80100d28470d42c83e15599753c4712fc3c5" in WORKFLOW
     assert "cdd420b14962c1f865185560262da5a37beae2b1" not in SCRIPT
     assert "5GB" in SCRIPT
     assert "recover-storage" in SCRIPT
