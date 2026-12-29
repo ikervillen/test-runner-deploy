@@ -336,6 +336,7 @@ def recover_history(
     include_live_sources=True,
     turns=0,
     batch_files=None,
+    publish_force_scores=True,
 ):
     """Capture and process historical CSVs into the live stores without resetting checkpoints."""
     if worker.lane != "live":
@@ -427,7 +428,8 @@ def recover_history(
             if exhausted and not report["pending_files"]:
                 window = _mandatory_window(worker)
                 report["derived_pending"] = _process_derived(worker, intake, window)
-                report["force_score_recalc"] = _publish_force_scores(worker, window)
+                if publish_force_scores:
+                    report["force_score_recalc"] = _publish_force_scores(worker, window)
                 report["complete"] = report["sources_complete"] and not report["derived_pending"]
             intake.set(
                 SETTING,
