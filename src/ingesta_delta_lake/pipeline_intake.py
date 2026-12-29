@@ -13,6 +13,7 @@ from itertools import chain
 from pathlib import Path
 
 from .common import CaptureError, IntegrityError, canonical, digest, now
+from .live_epoch import BOOTSTRAP
 from .pipeline_lots import accepted_input
 from .pipeline_policy import LANES
 from .sources import Snapshot, capture, capture_identity, export_kind, parse_name, recover_capture
@@ -477,7 +478,11 @@ class Intake:
                 (paths,),
             )
         )
-        tiers = {"current": [], "current_ar_audit": [], "unseen": [], "audit": []}
+        # Daily reference snapshots (MP9, models, topology) carry productions. They
+        # get the first share of every turn: the observation tiers below re-read
+        # every current file on each poll and could otherwise exhaust the turn on
+        # each poll, so a new daily file would never be captured.
+        tiers = {"reference": [], "current": [], "current_ar_audit": [], "unseen": [], "audit": []}
 
         def current_ar(item):
             return item.family == "LISTA_AR" and (
@@ -502,6 +507,13 @@ class Intake:
                 tier = "unseen"
             else:
                 tier = "current" if window and window.contains(item.clock) else "unseen"
+            daily_reference = item.producer_time is None or "T" not in item.producer_time
+            if (
+                item.family in BOOTSTRAP
+                and daily_reference
+                and (known[str(item.path)] is None or item.audit)
+            ):
+                tier = "reference"
             tiers[tier].append(item)
         counts = {
             "captured": 0,
@@ -511,6 +523,8 @@ class Intake:
             "current_unseen": len(tiers["current"]),
             "audited": 0,
         }
+        # Live discovery and the prospective bootstrap can both name the same daily file.
+        tiers["reference"] = list({str(item.path): item for item in tiers["reference"]}.values())
         cursors = json.loads(self.setting("live_capture_cursors") or "{}")
         ar_pending = {str(item.path): item.origin for item in tiers["current"] if current_ar(item)}
         last, attempts = None, 0
@@ -519,10 +533,17 @@ class Intake:
             audit = tier in {"current_ar_audit", "audit"}
             ordered = (
                 newest_candidates(items)
-                if tier == "unseen"
+                if tier in {"reference", "unseen"}
                 else balanced_candidates(items, cursor, one_per_origin=audit)
             )
+            reference_turn = tier == "reference" and bool(items)
             for item in ordered:
+                if reference_turn and (
+                    attempts >= max(1, policy.live_batch_files // 2)
+                    or clock() - started >= policy.live_turn_seconds / 2
+                ):
+                    # The other half of the turn stays available for current observations.
+                    break
                 if (
                     attempts >= policy.live_batch_files
                     or (
@@ -547,7 +568,7 @@ class Intake:
                         ar_pending.pop(path, None)
                     else:
                         ar_pending[path] = item.origin
-                if audit:
+                if audit or (tier == "reference" and prior is not None):
                     counts["audited"] += 1
                 attempts += 1
                 last = item.order

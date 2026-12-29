@@ -128,6 +128,58 @@ def test_confirmed_snapshot_remains_readable_after_new_source_commit(config, fou
         source_snapshot(config, "LISTA_RECH", expected={**descriptor, "control_id": "another"})
 
 
+def test_new_mia_rule_acknowledged_once_on_identical_silver(config, foundation, monkeypatch):
+    with monkeypatch.context() as old:
+        old.setattr(a, "MIA_ATTRIBUTION_RULE", "old")
+        first = run(config)
+    assert not inspect(config)["fresh"]
+    next_run = run(config)
+    assert next_run["recomputed_source_rows"] > 0
+    assert next_run["batch_id"] != first["batch_id"]
+    assert next_run["delta_version"] == first["delta_version"]
+    assert next_run["artifacts"]["ledger"] == first["artifacts"]["ledger"]
+    assert inspect(config)["fresh"]
+    replay = run(config)
+    assert replay["batch_id"] == next_run["batch_id"]
+    assert replay["recomputed_source_rows"] == 0
+    monkeypatch.setenv("FENIX_FORCE_ASSOCIATION_RECALC", "1")
+    forced = run(config)
+    assert forced["recomputed_source_rows"] > 0
+
+
+def test_only_post_t0_mia_conflicts_can_leave_frozen_ledger(bundle, monkeypatch):
+    from types import SimpleNamespace
+
+    from ingesta_delta_lake import association_service
+
+    prior = [
+        dict(family=family, source_id=a.source_id(family, row), status="EVIDENCE_CONFLICT")
+        for family in ("LISTA_DEFECTOS", "LISTA_RECH", "LISTA_AR", "CONT_ZC")
+        for row in bundle["sources"][family]
+    ]
+    accepted = next(
+        entry
+        for entry in prior
+        if entry["family"] == "LISTA_RECH"
+        and entry["source_id"]
+        == a.source_id(
+            "LISTA_RECH", max(bundle["sources"]["LISTA_RECH"], key=lambda row: row["FECHA"])
+        )
+    )
+    accepted["status"] = "ASSIGNED"
+    control = SimpleNamespace(
+        latest=lambda _: {"payload_json": json.dumps({"artifacts": {"ledger": {}}})}
+    )
+    monkeypatch.setattr(association_service, "read_artifact", lambda *_: prior)
+    monkeypatch.setenv("FENIX_LIVE_T0", "2026-10-14T08:00:00")
+    frozen = association_service._frozen_observations(None, control, bundle, "2026-10-14T10:00:00")
+    assert set(frozen) == {r["source_id"] for r in prior} - {
+        a.source_id("LISTA_DEFECTOS", r)
+        for r in bundle["sources"]["LISTA_DEFECTOS"]
+        if r["FECHA"] > "2026-10-14T08:00:00"
+    }
+
+
 def test_catalog_publication_and_composition_are_pinned(config, foundation):
     from ingesta_delta_lake.association_storage import source_snapshot
 
@@ -632,7 +684,7 @@ def test_confirmed_trapdoor_default_yields_to_explicit_source_zone(bundle, descr
     assert a.zone_for_ar(bundle, row) == expected
 
 
-def test_conflicting_model_evidence_blocks_even_approved_branch(bundle):
+def test_foreign_ar_model_cannot_veto_an_approved_branch(bundle):
     row = bundle["sources"]["LISTA_RECH"][0]
     ar = dict(bundle["sources"]["LISTA_AR"][1])
     ar.update(MOLDE=row["MOLDE"], CAVIDAD=row["CAVIDAD"], FECHA_ON="2026-10-14T07:20:00")
@@ -641,7 +693,72 @@ def test_conflicting_model_evidence_blocks_even_approved_branch(bundle):
         bundle, {"old": decision(end="2026-10-14T08:00:00")}, a.prepare_context(bundle)
     )
     selected = next(r for r in ledger if r["source_id"] == a.source_id("LISTA_RECH", row))
-    assert selected["status"] == "EVIDENCE_CONFLICT" and not selected["productions"]
+    assert selected["status"] == "ASSIGNED" and selected["productions"] == [pid(10)]
+    assert next(r for r in ledger if r["family"] == "LISTA_AR")["status"] == "PENDING_PRODUCTION"
+
+
+def test_av23_mia_follows_physical_branch_even_with_unmatched_or_foreign_ar(bundle):
+    from ingesta_delta_lake import topology as t
+
+    origin = "AV23"
+    sources = bundle["sources"]
+    registered = sources["CATALOGO_PRODUCCIONES"]
+    active = next(p for p in registered if p["id_produccion"] == pid(10))
+    other = next(p for p in registered if p["id_produccion"] == pid(30))
+    active.update(origen_fenix=origin, ID_MAQUINA=7)
+    other.update(origen_fenix=origin, ID_MAQUINA=8)
+    sources["CATALOGO_PRODUCCIONES"] = [active, other]
+    for model in sources["SIP_MODELO"]:
+        if model["id_modelo_fenix"] == active["id_modelo_fenix"]:
+            model["codigo_modelo_botella"] = "2276/411"
+        if model["id_modelo_fenix"] == other["id_modelo_fenix"]:
+            model["codigo_modelo_botella"] = "other"
+    for family in ("LISTA_RECH", "LISTA_DEFECTOS"):
+        sources[family] = [
+            dict(
+                sources[family][0],
+                origen_fenix=origin,
+                LINEA=1,
+                MOLDE=34,
+                CAVIDAD="2F",
+                FECHA="2026-10-14T07:10:00",
+            )
+        ]
+    sources["CONT_ZC"] = []
+    notice = dict(
+        sources["LISTA_AR"][0],
+        origen_fenix=origin,
+        MODELO="2007/242",
+        MOLDE=34,
+        CAVIDAD="2F",
+        FECHA_ON="2026-10-14T07:00:00",
+        FECHA_OFF="2026-10-14T07:10:00",
+    )
+    sources["LISTA_AR"] = [notice]
+    period = dict(vigente_desde="2026-10-01T00:00:00", vigente_hasta=None)
+    sources[t.MACHINES] = [dict(period, id_maquina_fenix=i, codigo_linea_zc=23) for i in (7, 8)]
+    branch = dict(
+        period, origen_fenix=origin, id_linea_zf_fenix=1, codigo_ramal=1, id_maquina_fenix=7
+    )
+    sources[t.BRANCHES] = [branch]
+    bundle["cases"].update({t.MACHINES: [], t.BRANCHES: []})
+    bundle.update(topology_enabled=True, line_codes={origin: 23})
+    registry = {"old": decision(origin=origin)}
+    for model, compatible in [("2007/242", []), ("other", [pid(30)])]:
+        notice["MODELO"] = model
+        index = a.prepare_context(bundle)
+        assert index[origin, 34, "2F"] == [(notice, compatible)]
+        ledger = a.assign(bundle, registry, index)
+        assert [(r["family"], r["status"], r["productions"]) for r in ledger[:2]] == [
+            (family, "ASSIGNED", [pid(10)]) for family in ("LISTA_DEFECTOS", "LISTA_RECH")
+        ]
+        assert ledger[2]["productions"] == compatible
+        assert ledger[2]["status"] == ("ASSIGNED" if compatible else "PENDING_PRODUCTION")
+    branch["id_maquina_fenix"] = 8
+    for row in a.assign(bundle, registry, index)[:2]:
+        assert row["status"] == "EVIDENCE_CONFLICT" and not row["productions"]
+    branch["vigente_desde"] = "2026-10-14T07:05:00"
+    assert all(r["status"] == "PENDING_TOPOLOGY" for r in a.assign(bundle, registry, index)[:2])
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 """Publicar episodios revisados y un ledger reproducible, sin conectar todavía la app."""
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 
@@ -111,6 +112,9 @@ def process(config, control, attempt):
 
 
 def _frozen_observations(config, control, bundle, floor):
+    from .live_epoch import epoch
+
+    t0 = epoch()
     existing = control.latest("full")
     prior = {}
     if existing:
@@ -125,6 +129,15 @@ def _frozen_observations(config, control, bundle, floor):
             if end is None or end > floor:
                 continue
             identity = a.source_id(family, row)
+            # A handover floor can be newer than T0. Recheck only disputed MIA
+            # observations inside Live, never pre-T0 or accepted decisions.
+            if (
+                family in {"LISTA_DEFECTOS", "LISTA_RECH"}
+                and prior.get(identity, {}).get("status") == "EVIDENCE_CONFLICT"
+                and t0 is not None
+                and end > t0.isoformat()
+            ):
+                continue
             frozen[identity] = prior.get(identity) or {
                 "family": family,
                 "source_id": identity,
@@ -177,7 +190,15 @@ def _process(config, control, attempt, *, physical=False):
         if config.pipeline_lane == "live" and not physical and config.processing_window
         else None
     )
-    if observation_window and floor and observation_window[0] < floor:
+    force_recalc = os.environ.get("FENIX_FORCE_ASSOCIATION_RECALC") == "1"
+    if force_recalc and observation_window:
+        from .historical_recovery import FORCE_START
+        from .live_epoch import epoch
+
+        # The prospective handover applies to ordinary Live cuts only.
+        if observation_window[0] < max(FORCE_START, epoch() or FORCE_START).isoformat():
+            raise IntegrityError("Historical association window precedes the recovery boundary")
+    elif observation_window and floor and observation_window[0] < floor:
         if observation_window[1] <= floor:
             raise DependencyPending("El corte seleccionado precede al comienzo prospectivo Live")
         observation_window = (floor, observation_window[1])
@@ -197,7 +218,14 @@ def _process(config, control, attempt, *, physical=False):
         **({"observation_window": list(observation_window)} if observation_window else {}),
         **({"live_handover": "mp9_topology_v1", "live_handover_from": floor} if live else {}),
         "ar_interpretation_rules": a.ar_interpretation_rules(),
-        **({"ar_attribution_rule": a.AR_ATTRIBUTION_RULE} if not physical else {}),
+        **(
+            {
+                "ar_attribution_rule": a.AR_ATTRIBUTION_RULE,
+                "mia_attribution_rule": a.MIA_ATTRIBUTION_RULE,
+            }
+            if not physical
+            else {}
+        ),
         "transformer_version": __version__,
         "timestamp_policy": config.timestamp_policy,
         "manifest": {
@@ -220,7 +248,8 @@ def _process(config, control, attempt, *, physical=False):
         if digest(old_registry) != current_pub["registry_hash"]:
             raise IntegrityError("Registro de decisiones de la publicación alterado")
     if (
-        prior_pub
+        not force_recalc
+        and prior_pub
         and prior_pub.get("input_fingerprint") == fingerprint
         and prior_pub.get("review_hash") == _review_hash(control)
         and prior_pub.get("assignment_hash") == a.content_hash(previous)
@@ -315,6 +344,10 @@ def _process(config, control, attempt, *, physical=False):
         lines=lines,
         proposals=proposals,
     )
+    # A rule change can leave every decision identical. Its full batch still
+    # needs a distinct identity to acknowledge that review exactly once.
+    if not physical:
+        bundle["mia_attribution_rule"] = a.MIA_ATTRIBUTION_RULE
     artifacts = {"bundle": artifact(config, bundle), "ledger": artifact(config, ledger)}
     batch_id = digest([a.CONTRACT, __version__, version, bundle["manifest"], artifacts])
     control.rejected(
@@ -468,6 +501,8 @@ def inspect(config, source_id=None, productions=()):
                 stale.append(family)
         except IntegrityError:
             stale.append(family)
+    if pub.get("scope") == "full" and bundle.get("mia_attribution_rule") != a.MIA_ATTRIBUTION_RULE:
+        stale.append("mia_attribution_rule")
     if digest(decisions(config)) != pub["decision_hash"]:
         stale.append("decisions")
     if dict(config.line_by_origin) != pub["lines"]:

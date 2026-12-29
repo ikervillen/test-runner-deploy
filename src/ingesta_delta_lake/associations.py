@@ -15,6 +15,7 @@ from .common import IntegrityError, digest, parse_int64
 CONTRACT = "asignacion_produccion_ramal_v2"
 RULE = "temporal_assignment_v2"
 AR_ATTRIBUTION_RULE = "ar-reference-scope-v2"
+MIA_ATTRIBUTION_RULE = "mia-physical-branch-v1"
 ACCEPTED_STATUSES = frozenset(
     {
         "ASSIGNED",
@@ -681,7 +682,7 @@ def assign(bundle, registry, ar_index, review_scopes=(), *, frozen=None):
     zc = defaultdict(list)
     for d in registry.values():
         (zf if d["kind"].startswith("ZF") else zc)[decision_scope(d)[::2]].append(d)
-    models, prods = production_context(bundle)
+    prods = {p["id_produccion"]: p for p in bundle["sources"]["CATALOGO_PRODUCCIONES"]}
     ledger = []
     frozen = frozen or {}
     for family in ("LISTA_DEFECTOS", "LISTA_RECH", "LISTA_AR", "CONT_ZC"):
@@ -768,6 +769,8 @@ def assign(bundle, registry, ar_index, review_scopes=(), *, frozen=None):
                     else:
                         status, targets, episode_ids = interval_decision(usable, start, end)
                 else:
+                    # AR matches are proposals only. Mold and cavity are shared
+                    # across productions and cannot override the effective ZF branch.
                     status, targets, episode_ids = interval_decision(usable, start, end)
                     if bundle.get("topology_enabled"):
                         branch = physical_assignments.branch_for_period(
@@ -787,18 +790,6 @@ def assign(bundle, registry, ar_index, review_scopes=(), *, frozen=None):
                                 and prods[targets[0]]["ID_MAQUINA"] != branch["id_maquina_fenix"]
                             ):
                                 status, targets = "EVIDENCE_CONFLICT", []
-                    hints = {
-                        a["MODELO"]
-                        for a, _ in ar_index.get(
-                            (row["origen_fenix"], row["MOLDE"], row["CAVIDAD"]), []
-                        )
-                        if overlaps(start, end, a["FECHA_ON"], a["FECHA_OFF"])
-                    }
-                    if targets and any(
-                        m != models[prods[targets[0]]["id_modelo_fenix"]] for m in hints
-                    ):
-                        status = "EVIDENCE_CONFLICT"
-                        targets = []
                 if status == "PREPARATION" and (
                     row["RUEDA"] > 0
                     if family == "CONT_ZC"

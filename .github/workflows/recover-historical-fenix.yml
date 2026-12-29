@@ -1,0 +1,52 @@
+name: Prepare historical Fenix recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery_root:
+        description: Read-only historical directory equivalent to C:\DataSharing\Fenix\DANTA
+        required: true
+        default: C:\DataSharing\Fenix\DANTA
+      execute_recovery:
+        description: Keep false. This workflow only prepares the procedure and never deploys.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.repository == 'ikervillen/test-runner-deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Refuse execution and deployment from this workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.execute_recovery }}" = "true" ]; then
+            echo "This workflow prepares recovery only. Do not execute it from CI."
+            exit 1
+          fi
+          cat <<EOF
+          Historical recovery procedure (do not deploy from this run):
+          1. Confirm the existing Live bind already exposes the Fenix root read-only.
+             DANTA sits under that root; do not copy the 71k CSV files.
+          2. Stop ingesta-live and gold-live so recovery is the only Silver writer.
+          3. Run, inside the Live image, with the same pipelines and source files:
+             python -m ingesta_delta_lake.pipeline_runtime recover \\
+               --pipelines <pipelines> --source <source> --lane live \\
+               --recovery-root ${{ inputs.recovery_root }}
+          4. Re-run the same command to prove idempotence: captured must be 0.
+          5. Start gold-live, then ingesta-live. Do not reset checkpoints or volumes.
+          6. Recovery recalculates every association from 2026-12-13T00:00:00 through now
+             and writes exchange/force_score_recalc.json. Gold then rescoring every hour
+             of the seven machines in that range, including previously official results,
+             in bounded cycles that keep the current Live slot moving.
+          7. Confirm CATALOGO_PRODUCCIONES, associations and the six Gold tables advanced
+             without duplicate industrial rows.
+          EOF
