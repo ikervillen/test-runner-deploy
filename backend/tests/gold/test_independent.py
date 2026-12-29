@@ -1520,13 +1520,15 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
     prior = [r for r in before.rows("quality_scores") if r["corte"] == closing]
     prior_ids = {r["id_resultado"] for r in prior}
     missing = "ZC" if gap_family == "CONT_ZC" else "MIA"
-    assert prior_ids and all(not has_official_total(row["formula_version"]) for row in prior)
+    assert prior_ids
     measured = any(
         r["id_resultado"] in prior_ids and r["componente"] == missing
         for r in before.rows("quality_score_components")
     )
     # ZC already has a valid positive denominator. MIA has no earlier reference at this cut.
     assert measured == (gap_family == "CONT_ZC")
+    # Every term present closes the hour. A missing term keeps it pending.
+    assert all(has_official_total(row["formula_version"]) is measured for row in prior)
     older = (closing - timedelta(hours=1), closing) if delay_hours else None
     if older:
         assert not retry_closures(before, coverage, later, 100000)
@@ -1538,7 +1540,8 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
         prepare=lambda *args, **kwargs: None,
         dependency_changed=lambda *_: True,
     )
-    assert retry and all(item[3] == closing.isoformat() for item in retry)
+    assert bool(retry) is not measured
+    assert all(item[3] == closing.isoformat() for item in retry)
     after = save(source.root, {**metadata, "retry_closures": retry}, tables, window_seconds=600)
     assert (
         run(after.root, published, confirmed_input=after, cutoff=later, **options)["status"]
@@ -1596,7 +1599,13 @@ def test_late_coverage_publishes_previous_closed_hour_in_real_delta(
         if row["corte"] == closing
     }
     next_cut = later + timedelta(minutes=10)
-    advanced = save(source.root, {**metadata, "retry_closures": []}, tables, window_seconds=600)
+    # A closed hour leaves no retries, so the next input needs its own identity.
+    advanced = save(
+        source.root,
+        {**metadata, "retry_closures": [], "test_cut": next_cut.isoformat()},
+        tables,
+        window_seconds=600,
+    )
     assert (
         run(advanced.root, published, confirmed_input=advanced, cutoff=next_cut, **options)[
             "status"

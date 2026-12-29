@@ -61,6 +61,28 @@ def has_official_total(formula: str | None) -> bool:
     )
 
 
+def terms_complete(components, reasons) -> bool:
+    """Every applicable term is calculated and no defect was omitted for its reference."""
+    reasons = set(reasons)
+    required = set(SCORE_COMPONENTS)
+    if "MIA_NOT_APPLICABLE" in reasons:
+        required.discard("MIA")
+    if "ZC_NOT_APPLICABLE" in reasons:
+        required.discard("ZC")
+    if "AR_NOT_APPLICABLE" in reasons:
+        required.difference_update((*SEVERITIES, "DAR"))
+    return required <= set(components) and not any(
+        reason.startswith("MIA_REFERENCE_PENDING") for reason in reasons
+    )
+
+
+def published_terms_complete(formula: str | None, reasons) -> bool:
+    """A published partial score that already holds every term under the current rule."""
+    if formula is None or not formula.startswith(PARTIAL_FORMULA_PREFIX):
+        return False
+    return terms_complete(formula.removeprefix(PARTIAL_FORMULA_PREFIX).split(","), reasons)
+
+
 def paired_mia(mia, rejections, window):
     """A provisional numerator must have an accepted denominator for each sample."""
     if not mia["rates"] or mia["exposure"]["inspeccionadas"] <= 0:
@@ -463,17 +485,7 @@ def calculate(
     if weight <= 0 and not (independent and reasons):
         return ScoreResult({}, ("NO_EVALUABLE_WEIGHT",))
     calculated = {row["componente"] for row in tables["quality_score_components"]}
-    required = set(SCORE_COMPONENTS)
-    if "MIA_NOT_APPLICABLE" in not_applicable:
-        required.discard("MIA")
-    if "ZC_NOT_APPLICABLE" in not_applicable:
-        required.discard("ZC")
-    if "AR_NOT_APPLICABLE" in not_applicable:
-        required.difference_update((*SEVERITIES, "DAR"))
-    unfinished = bool(required - calculated) or any(
-        reason.startswith("MIA_REFERENCE_PENDING") for reason in reasons
-    )
-    partial = independent and unfinished
+    partial = independent and not terms_complete(calculated, (*reasons, *not_applicable))
     if independent and not partial:
         reasons = ()
     formula = "shared-score-math-v1" if evaluate_mia else LIVE_PARTIAL_MIA_FORMULA

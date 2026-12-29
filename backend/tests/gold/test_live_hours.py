@@ -356,6 +356,46 @@ def test_mia_reference_pending_closures_retry_from_the_industrial_start():
     ) == [["mia", START.isoformat(), END.isoformat(), END.isoformat()]]
 
 
+def test_published_hour_with_every_term_is_recalculated_despite_open_coverage():
+    window = Window("full", "HOUR", START, END, END)
+    every = "Critico,DAR,Grave,Leve,MIA,Mayor,Menor,ZC"
+    closure = [["full", START.isoformat(), END.isoformat(), END.isoformat()]]
+    coverage = [
+        dict(source=family, origin="AV31", estado="WAITING_INPUT")
+        for family in ("LISTA_RECH", "LISTA_DEFECTOS", "CONT_ZC", "LISTA_AR")
+    ]
+
+    def recover(formula, reason, estado="WAITING_DEPENDENCY"):
+        snapshot = FixtureSnapshot(
+            {
+                "productions": [
+                    dict(prod("full"), fecha_inicio_operativo_zc=START - timedelta(hours=1))
+                ],
+                "publication_scope_status": [dict(scope("full", END, reason), estado=estado)],
+                "quality_scores": [
+                    dict(id_resultado=window.identity, **window.key, formula_version=formula)
+                ],
+            }
+        )
+        return recover_closures(
+            snapshot,
+            coverage,
+            (START, END),
+            100,
+            prepare=lambda *args, **kwargs: None,
+            dependency_changed=lambda *_: True,
+        )
+
+    partial = "shared-score-partial-v2:"
+    assert recover(partial + every, "MIA_SOURCE_COVERAGE_PENDING") == closure
+    without_zc = every.removesuffix(",ZC")
+    assert recover(partial + without_zc, "ZC_NOT_APPLICABLE;AR_SOURCE_COVERAGE_PENDING") == closure
+    # A missing term or reference still waits, and an official hour is not repeated.
+    assert not recover(partial + without_zc, "ZC_SOURCE_COVERAGE_PENDING")
+    assert not recover(partial + every, "MIA_REFERENCE_PENDING:9;MIA_SOURCE_COVERAGE_PENDING")
+    assert not recover("shared-score-math-v1", None, estado="READY")
+
+
 def test_only_exact_ar_reviews_with_acknowledged_event_facts_are_resolved():
     scope_rows = [
         dict(

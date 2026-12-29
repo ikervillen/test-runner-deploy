@@ -99,7 +99,7 @@ def recover_closures(
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
-    from .scoring import has_official_total
+    from .scoring import has_official_total, published_terms_complete
 
     left, right = bounds
     discarded: Counter[str] = Counter()
@@ -213,6 +213,18 @@ def recover_closures(
             if complete and not revised:
                 if telemetry is not None:
                     discarded["ALREADY_CLOSED"] += 1
+                continue
+            if (
+                result is not None
+                and result["corte"] == chunk.cutoff
+                and published_terms_complete(result["formula_version"], reasons)
+            ):
+                # Nothing is missing, so open coverage must not keep the hour partial.
+                # Recalculation makes it official, which ends its eligibility.
+                prepare(start, chunk.cutoff, origin=production["origen_fenix"])
+                candidates.append(
+                    [identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()]
+                )
                 continue
             targets = revised or {"MIA", "AR", "ZC"}
             if (
