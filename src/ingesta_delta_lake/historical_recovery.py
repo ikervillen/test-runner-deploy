@@ -73,22 +73,25 @@ def _delivery(origin, family, sha, stamp):
 
 
 def _known_hashes(intake):
-    known, incorporated = {}, set()
+    known, incorporated, captured_paths = {}, set(), {}
     for origin, family, sha, state, descriptor in intake.db.execute(
         "SELECT origin, family, sha256, state, descriptor FROM inputs ORDER BY rowid"
     ):
         snapshot = Snapshot(**json.loads(descriptor))
         known[(origin, sha)] = snapshot
+        captured_paths[snapshot.source_path] = snapshot
         if state in ACTIVE_STATES:
             incorporated.add(_delivery(origin, family, sha, snapshot.producer_time))
-    return known, incorporated
+    return known, incorporated, captured_paths
 
 
 def _source_families():
     return tuple(family for phase in PHASES for family in phase if family in SILVER_EXPORTS)
 
 
-def _capture_missing(worker, intake, candidates, known, incorporated, counts, limit):
+def _capture_missing(
+    worker, intake, candidates, known, incorporated, captured_paths, counts, limit, recovery_root
+):
     captured = 0
     while captured < limit:
         item = next(candidates, None)
@@ -98,10 +101,16 @@ def _capture_missing(worker, intake, candidates, known, incorporated, counts, li
             counts["before_start"] += 1
             continue
         path = str(item.path)
-        latest = intake.db.execute(
-            "SELECT sha256 FROM inputs WHERE source_path=? ORDER BY rowid DESC LIMIT 1",
-            (path,),
-        ).fetchone()
+        prior = captured_paths.get(path)
+        try:
+            stat = item.path.stat()
+        except OSError as exc:
+            intake.failure(item.path, str(exc))
+            counts["failed"] += 1
+            continue
+        if prior is not None and (stat.st_size, stat.st_mtime_ns) == (prior.size, prior.mtime_ns):
+            counts["skipped_path"] += 1
+            continue
         try:
             with item.path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -109,6 +118,10 @@ def _capture_missing(worker, intake, candidates, known, incorporated, counts, li
             intake.failure(item.path, str(exc))
             counts["failed"] += 1
             continue
+        latest = intake.db.execute(
+            "SELECT sha256 FROM inputs WHERE source_path=? ORDER BY rowid DESC LIMIT 1",
+            (path,),
+        ).fetchone()
         if latest and latest[0] == digest:
             counts["skipped_path"] += 1
             continue
@@ -128,6 +141,7 @@ def _capture_missing(worker, intake, candidates, known, incorporated, counts, li
                 item.path,
                 item.producer_time,
                 known=known,
+                settle=not item.path.resolve().is_relative_to(recovery_root),
             )
         except (OSError, CaptureError, IntegrityError) as exc:
             intake.failure(item.path, str(exc))
@@ -138,6 +152,7 @@ def _capture_missing(worker, intake, candidates, known, incorporated, counts, li
         incorporated.add(
             _delivery(snapshot.origin, item.family, snapshot.sha256, snapshot.producer_time)
         )
+        captured_paths[snapshot.source_path] = snapshot
         counts["captured"] += 1
         captured += 1
     return captured
@@ -220,12 +235,19 @@ def _process_sources(worker, intake, batch):
             process(family, remaining[:mid])
             process(family, remaining[mid:])
 
+    budget = batch
     for family in _source_families():
         processed[family] = 0
         for (name, _), group in groups.items():
-            if name == family:
-                for i in range(0, len(group), batch):
-                    process(family, tuple(group[i : i + batch]))
+            if name != family:
+                continue
+            while group and budget > 0:
+                chunk = tuple(group[:budget])
+                del group[: len(chunk)]
+                process(family, chunk)
+                budget -= len(chunk)
+            if budget <= 0:
+                return processed
     return processed
 
 
@@ -347,27 +369,62 @@ def recover_history(
             candidates, errors = discover_recovery(sources)
             report["discovery_errors"] = errors
             report["discovered"] = len(candidates)
-            known, incorporated = _known_hashes(intake)
+            known, incorporated, captured_paths = _known_hashes(intake)
             stream = iter(candidates)
+            report["processed"] = {family: 0 for family in _source_families()}
+            started_turns = done_turns
+            progressed = 0
+            exhausted = False
+            recovery_root = Path(recovery_root).resolve()
             while True:
                 progressed = _capture_missing(
-                    worker, intake, stream, known, incorporated, report, batch
+                    worker,
+                    intake,
+                    stream,
+                    known,
+                    incorporated,
+                    captured_paths,
+                    report,
+                    batch,
+                    recovery_root,
                 )
                 if progressed:
                     intake.publish_captures(worker.storage.exchange, limit=batch)
                     intake.lots.publish(worker.storage)
+                processed = _process_sources(worker, intake, batch)
+                handled = 0
+                for family, count in processed.items():
+                    report["processed"][family] = report["processed"].get(family, 0) + count
+                    handled += count
                 done_turns += 1
                 report["turns"] = done_turns
-                if progressed < batch or (
-                    turns and done_turns - int(state.get("turns") or 0) >= turns
-                ):
+                exhausted = progressed < batch
+                pending_capture = any(row[3] == "CAPTURED" for row in _pending_inputs(intake))
+                intake.set(
+                    SETTING,
+                    canonical(
+                        {
+                            "root": str(recovery_root),
+                            "turns": done_turns,
+                            "captured": report["captured"],
+                            "complete": False,
+                            "pending_files": len(_pending_inputs(intake)),
+                            "capture_failures": report["failed"],
+                            "discovery_errors": len(errors),
+                        }
+                    ),
+                )
+                if turns and done_turns - started_turns >= turns:
                     break
-            report["processed"] = _process_sources(worker, intake, batch)
+                if exhausted and not pending_capture:
+                    break
+                if exhausted and progressed == 0 and handled == 0:
+                    break
             report["pending_files"] = len(_pending_inputs(intake))
             report["sources_complete"] = not (
-                progressed == batch or errors or report["failed"] or report["pending_files"]
+                not exhausted or errors or report["failed"] or report["pending_files"]
             )
-            if progressed < batch:
+            if exhausted and not report["pending_files"]:
                 window = _mandatory_window(worker)
                 report["derived_pending"] = _process_derived(worker, intake, window)
                 report["force_score_recalc"] = _publish_force_scores(worker, window)
@@ -376,7 +433,7 @@ def recover_history(
                 SETTING,
                 canonical(
                     {
-                        "root": str(Path(recovery_root)),
+                        "root": str(recovery_root),
                         "turns": done_turns,
                         "captured": report["captured"],
                         "complete": report["complete"],

@@ -50,6 +50,32 @@ def test_missing_recovery_root_is_rejected(tmp_path):
         recovery_sources(tmp_path / "missing", ("AV21",))
 
 
+def test_historical_capture_does_not_wait_for_live_stability(
+    config, pipeline_config, tmp_path, monkeypatch
+):
+    from ingesta_delta_lake import historical_recovery as recovery
+    from ingesta_delta_lake.sources import capture as live_capture
+
+    live = _live_config(config)
+    source = live.sources[0][1]
+    (source / "SIP_MODELO.csv").write_text("754;3081/360;1;\n", encoding="utf-8")
+    folder = tmp_path / "DANTA" / "AV21"
+    folder.mkdir(parents=True)
+    (folder / "13122026_060800_SIP_MODELO.csv").write_text("801;REC/001;1;\n", encoding="utf-8")
+    worker = PipelineWorker(pipeline_config, "live", live)
+    seen = []
+
+    def wrapped(*args, **kwargs):
+        seen.append((Path(args[2]).name, kwargs.get("settle", True)))
+        return live_capture(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, "capture", wrapped)
+    report = recover_history(worker, tmp_path / "DANTA", include_live_sources=True, batch_files=8)
+    assert report["failed"] == 0
+    assert ("13122026_060800_SIP_MODELO.csv", False) in seen
+    assert ("SIP_MODELO.csv", True) in seen
+
+
 def test_recovery_ingests_historical_mp9_and_is_idempotent(config, pipeline_config, tmp_path):
     live = _live_config(config)
     source = live.sources[0][1]

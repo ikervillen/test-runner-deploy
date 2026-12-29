@@ -360,7 +360,14 @@ def stable_capture(
 
 
 def capture(
-    config: Config, origin: str, path: Path, producer_time: str | None, *, known=None, verified=None
+    config: Config,
+    origin: str,
+    path: Path,
+    producer_time: str | None,
+    *,
+    known=None,
+    verified=None,
+    settle=True,
 ) -> Snapshot:
     for attempt in range(config.capture_attempts):
         try:
@@ -395,8 +402,11 @@ def capture(
                     now(),
                     producer_time,
                 )
-            time.sleep(config.stable_wait_seconds)
-            again = _read_limited(path, config.max_file_bytes)
+            if settle:
+                time.sleep(config.stable_wait_seconds)
+                again = _read_limited(path, config.max_file_bytes)
+            else:
+                again = data
             after = path.stat()
             if (before.st_size, before.st_mtime_ns, data) != (
                 after.st_size,
@@ -429,7 +439,8 @@ def capture(
         except (OSError, CaptureError) as exc:
             if attempt == config.capture_attempts - 1:
                 raise CaptureError(f"No se pudo estabilizar {path}: {exc}") from exc
-            time.sleep(config.stable_wait_seconds * (attempt + 1))
+            if settle:
+                time.sleep(config.stable_wait_seconds * (attempt + 1))
     raise AssertionError("Captura sin resultado")
 
 
