@@ -2,6 +2,7 @@ import json
 from contextlib import closing
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -233,6 +234,60 @@ def test_historical_ar_backlog_and_legacy_failures_do_not_block_the_current_slot
             ).fetchone()[0]
             == "AV32"
         )
+
+
+def test_daily_mp9_is_captured_even_when_observation_audits_exhaust_every_turn(
+    config, policy, tmp_path
+):
+    from dataclasses import replace as replace_candidate
+
+    origins = ("AV21", "AV22", "AV23", "AV31", "AV32")
+    sources = tuple((origin, config.input_root / origin) for origin in origins)
+    cfg = replace(config, sources=sources)
+    for origin, folder in sources:
+        folder.mkdir(exist_ok=True)
+        for day in range(1, 12):
+            (folder / f"{day:02d}122026_100000_LISTA_AR.csv").write_text(
+                f"ar-{day}\n", encoding="utf-8"
+            )
+        (folder / "13122026_100000_LISTA_AR.csv").write_text("ar-now\n", encoding="utf-8")
+        (folder / "20261211_MP9_CAMBIO_MODELO.csv").write_text(f"{origin}-old\n", encoding="utf-8")
+    lanes, _, errors = discover_lanes(sources, policy)
+    assert not errors
+    window = policy.source_window(datetime.fromisoformat("2026-12-13T10:00:00"))
+
+    def live_candidates():
+        lanes, _, _ = discover_lanes(sources, policy)
+        latest = {}
+        for item in (*lanes["live"], *lanes["history"]):
+            if item.family != "MP9_CAMBIO_MODELO":
+                continue
+            previous = latest.get(item.origin)
+            if previous is None or item.path.name > previous.path.name:
+                latest[item.origin] = replace_candidate(item, producer_time=None)
+        operational = [
+            item
+            for item in (*lanes["live"], *lanes["history"])
+            if item.family == "LISTA_AR"
+        ]
+        return [*operational, *latest.values()]
+
+    busy = replace(policy, live_batch_files=5)
+    with closing(Intake(tmp_path / "mp9-live.sqlite", lane="live", identity="live")) as intake:
+        intake.capture_live(cfg, busy, live_candidates(), window=window)
+        for origin, folder in sources:
+            (folder / "20261212_MP9_CAMBIO_MODELO.csv").write_text(
+                f"{origin}-new\n", encoding="utf-8"
+            )
+        for _ in origins:
+            intake.capture_live(cfg, busy, live_candidates(), window=window)
+        captured = {
+            Path(row[0]).name
+            for row in intake.db.execute(
+                "SELECT source_path FROM inputs WHERE family='MP9_CAMBIO_MODELO'"
+            )
+        }
+    assert captured >= {"20261212_MP9_CAMBIO_MODELO.csv"}
 
 
 def test_idle_audit_detects_content_change_with_unchanged_size_and_mtime(config, policy, tmp_path):
