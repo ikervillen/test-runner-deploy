@@ -111,6 +111,9 @@ def process(config, control, attempt):
 
 
 def _frozen_observations(config, control, bundle, floor):
+    from .live_epoch import epoch
+
+    t0 = epoch()
     existing = control.latest("full")
     prior = {}
     if existing:
@@ -125,6 +128,15 @@ def _frozen_observations(config, control, bundle, floor):
             if end is None or end > floor:
                 continue
             identity = a.source_id(family, row)
+            # A handover floor can be newer than T0. Recheck only disputed MIA
+            # observations inside Live, never pre-T0 or accepted decisions.
+            if (
+                family in {"LISTA_DEFECTOS", "LISTA_RECH"}
+                and prior.get(identity, {}).get("status") == "EVIDENCE_CONFLICT"
+                and t0 is not None
+                and end > t0.isoformat()
+            ):
+                continue
             frozen[identity] = prior.get(identity) or {
                 "family": family,
                 "source_id": identity,
@@ -197,7 +209,14 @@ def _process(config, control, attempt, *, physical=False):
         **({"observation_window": list(observation_window)} if observation_window else {}),
         **({"live_handover": "mp9_topology_v1", "live_handover_from": floor} if live else {}),
         "ar_interpretation_rules": a.ar_interpretation_rules(),
-        **({"ar_attribution_rule": a.AR_ATTRIBUTION_RULE} if not physical else {}),
+        **(
+            {
+                "ar_attribution_rule": a.AR_ATTRIBUTION_RULE,
+                "mia_attribution_rule": a.MIA_ATTRIBUTION_RULE,
+            }
+            if not physical
+            else {}
+        ),
         "transformer_version": __version__,
         "timestamp_policy": config.timestamp_policy,
         "manifest": {
@@ -315,6 +334,10 @@ def _process(config, control, attempt, *, physical=False):
         lines=lines,
         proposals=proposals,
     )
+    # A rule change can leave every decision identical. Its full batch still
+    # needs a distinct identity to acknowledge that review exactly once.
+    if not physical:
+        bundle["mia_attribution_rule"] = a.MIA_ATTRIBUTION_RULE
     artifacts = {"bundle": artifact(config, bundle), "ledger": artifact(config, ledger)}
     batch_id = digest([a.CONTRACT, __version__, version, bundle["manifest"], artifacts])
     control.rejected(
@@ -468,6 +491,8 @@ def inspect(config, source_id=None, productions=()):
                 stale.append(family)
         except IntegrityError:
             stale.append(family)
+    if pub.get("scope") == "full" and bundle.get("mia_attribution_rule") != a.MIA_ATTRIBUTION_RULE:
+        stale.append("mia_attribution_rule")
     if digest(decisions(config)) != pub["decision_hash"]:
         stale.append("decisions")
     if dict(config.line_by_origin) != pub["lines"]:
