@@ -974,6 +974,7 @@ def main(argv=None):
     parser.add_argument("--recovery-root", type=Path)
     parser.add_argument("--turns", type=int, default=0)
     parser.add_argument("--skip-live-sources", action="store_true")
+    parser.add_argument("--skip-force-recalc", action="store_true")
     args = parser.parse_args(argv)
     worker = PipelineWorker(
         IndependentPipelines.load(args.pipelines), args.lane, load_config(args.source)
@@ -996,6 +997,7 @@ def main(argv=None):
                     args.recovery_root,
                     include_live_sources=not args.skip_live_sources,
                     turns=args.turns,
+                    publish_force_scores=not args.skip_force_recalc,
                 )
             ),
             flush=True,

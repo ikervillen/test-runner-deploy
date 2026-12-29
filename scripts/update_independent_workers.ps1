@@ -844,7 +844,7 @@ if ($LiveFlowOnly) {
                     $dantaTurn++
                     $raw = Invoke-Docker compose -p $project -f $candidate run --rm -T --no-deps --pull never `
                         --entrypoint python ingesta-live -B -u -m ingesta_delta_lake.pipeline_runtime recover `
-                        @recoveryArgs --recovery-root $dantaRoot --turns 32
+                        @recoveryArgs --recovery-root $dantaRoot --turns 32 --skip-force-recalc
                     $line = @($raw | Where-Object { $_ -match '^\{' }) | Select-Object -Last 1
                     if (-not $line) { throw 'DANTA no devolvio el informe de recuperacion.' }
                     $report = $line | ConvertFrom-Json
@@ -870,13 +870,27 @@ if ($LiveFlowOnly) {
         }
         Assert-WindowsDiskReserve
         Assert-GoldVolumeIdle $goldVolume
-        $rollback.writer_activation_attempted = $true
-        [IO.File]::WriteAllText($rollbackFile, ($rollback | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
-        $writerCutover = $true
-        Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
-            --timeout ([int]$site.drain_seconds) gold-live
+        if ($RecoverDanta) {
+            Invoke-Docker compose -p $project -f $candidate up --no-start --no-deps --no-build --pull never `
+                --force-recreate --timeout ([int]$site.drain_seconds) gold-live
+            Assert-GoldVolumeIdle $goldVolume
+            Write-Output 'Gold Live permanece detenido hasta verificar CATALOGO_PRODUCCIONES.'
+        } else {
+            $rollback.writer_activation_attempted = $true
+            [IO.File]::WriteAllText($rollbackFile, ($rollback | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+            $writerCutover = $true
+            Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
+                --timeout ([int]$site.drain_seconds) gold-live
+        }
         foreach ($service in $services) {
-            $actual = Get-Worker $service
+            $actual = if ($RecoverDanta -and $service -ceq 'gold-live') {
+                Get-Worker $service -AllowStopped
+            } else {
+                Get-Worker $service
+            }
+            if ($RecoverDanta -and $service -ceq 'gold-live' -and $actual.State.Running) {
+                throw 'Gold Live debe permanecer detenido hasta verificar CATALOGO_PRODUCCIONES.'
+            }
             if ($actual.Image -cne $proof.image_id -or $actual.Config.Env -cnotcontains $t0[0]) {
                 throw "La actualización no conserva la imagen aprobada y T0 en $service."
             }
@@ -889,12 +903,12 @@ if ($LiveFlowOnly) {
                 throw "Se modificaron los montajes de $service."
             }
         }
-        if ($IncludeIngestion) {
+        if ($IncludeIngestion -and -not $RecoverDanta) {
             $activeGold = Get-Worker 'gold-live'
             if ($activeGold.HostConfig.PidsLimit -ne 256) { throw 'Gold Live no tiene un límite de 256 PIDS.' }
             Write-Output 'Gold Live: 256 PIDS verificados.'
         }
-        if ($pendingGold) {
+        if ($pendingGold -and -not $RecoverDanta) {
             $activeGold = Get-Worker 'gold-live'
             $journal = "$($goldMount[0].target)/published/operations/$pendingGold.json"
             $deadline = [DateTimeOffset]::UtcNow.AddSeconds(600)
@@ -911,9 +925,11 @@ if ($LiveFlowOnly) {
                 throw "Gold no confirmo la publicacion pendiente $pendingGold (estado $status)."
             }
             Write-Output "Gold confirmo la publicacion recuperada $pendingGold."
+        } elseif ($pendingGold) {
+            Write-Output "Gold reanudara la publicacion pendiente $pendingGold cuando se autorice Gold Live."
         }
         Update-LiveFrontend
-        if ($VerifyLiveAr) { & (Join-Path $PSScriptRoot 'verify_live_ar.ps1') }
+        if ($VerifyLiveAr -and -not $RecoverDanta) { & (Join-Path $PSScriptRoot 'verify_live_ar.ps1') }
     } catch {
         if ($cleanupPending) { throw }
         if ($writerCutover -and $recoveryStopAttempted) {
@@ -935,7 +951,7 @@ if ($LiveFlowOnly) {
         }
         $restore = @('backend')
         if ($ingestionUpdated) { $restore += 'ingesta-live' }
-        if ($writerStopped -and -not $recoveryWriter) { $restore += 'gold-live' }
+        if ($writerStopped -and -not $recoveryWriter -and -not $RecoverDanta) { $restore += 'gold-live' }
         foreach ($service in $restore) {
             if ($service -ceq 'gold-live') { Assert-GoldVolumeIdle $goldVolume }
             Invoke-Docker compose -p $project -f $previousServices[$service].compose up -d `
@@ -1007,7 +1023,14 @@ if ($LiveFlowOnly) {
         --timeout ([int]$site.drain_seconds) @services
 }
 foreach ($service in $services) {
-    $worker = Get-Worker $service
+    $worker = if ($RecoverDanta -and $service -ceq 'gold-live') {
+        Get-Worker $service -AllowStopped
+    } else {
+        Get-Worker $service
+    }
+    if ($RecoverDanta -and $service -ceq 'gold-live' -and $worker.State.Running) {
+        throw 'Gold Live debe permanecer detenido hasta verificar CATALOGO_PRODUCCIONES.'
+    }
     if ($worker.Image -cne $proof.image_id) {
         throw "No se ha reemplazado $service con la imagen aprobada."
     }

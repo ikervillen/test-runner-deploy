@@ -121,6 +121,29 @@ def test_recovery_ingests_historical_mp9_and_is_idempotent(config, pipeline_conf
     assert len([row for row in again.to_pyarrow_table().to_pylist() if row["ID"] == 1557]) == 1
 
 
+def test_recovery_can_rebuild_catalog_without_requesting_gold_rescoring(
+    config, pipeline_config, tmp_path
+):
+    live = _live_config(config)
+    source = live.sources[0][1]
+    (source / "SIP_MODELO.csv").write_text("754;3081/360;1;\n", encoding="utf-8")
+    recovery = tmp_path / "DANTA" / "AV21"
+    recovery.mkdir(parents=True)
+    (recovery / "16122026_060800_MP9_CAMBIO_MODELO.csv").write_text(
+        line(1557, 754, on="16/12/2026 6:08:00", machine=4),
+        encoding="utf-8",
+    )
+    worker = PipelineWorker(pipeline_config, "live", live)
+    report = recover_history(
+        worker, tmp_path / "DANTA", include_live_sources=True, publish_force_scores=False
+    )
+    assert report["sources_complete"] is True, report
+    assert "force_score_recalc" not in report
+    assert not (worker.storage.exchange / "force_score_recalc.json").exists()
+    table = DeltaTable(str(worker.storage.silver / live.plant / "mp9_cambio_modelo"))
+    assert [row for row in table.to_pyarrow_table().to_pylist() if row["ID"] == 1557]
+
+
 def test_recovery_refuses_to_write_while_live_holds_the_worker_lock(
     config, pipeline_config, tmp_path
 ):
