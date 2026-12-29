@@ -190,7 +190,15 @@ def _process(config, control, attempt, *, physical=False):
         if config.pipeline_lane == "live" and not physical and config.processing_window
         else None
     )
-    if observation_window and floor and observation_window[0] < floor:
+    force_recalc = live and os.environ.get("FENIX_FORCE_ASSOCIATION_RECALC") == "1"
+    if force_recalc and observation_window:
+        from .historical_recovery import FORCE_START
+        from .live_epoch import epoch
+
+        # The prospective handover applies to ordinary Live cuts only.
+        if observation_window[0] < max(FORCE_START, epoch() or FORCE_START).isoformat():
+            raise IntegrityError("Historical association window precedes the recovery boundary")
+    elif observation_window and floor and observation_window[0] < floor:
         if observation_window[1] <= floor:
             raise DependencyPending("El corte seleccionado precede al comienzo prospectivo Live")
         observation_window = (floor, observation_window[1])
@@ -239,7 +247,6 @@ def _process(config, control, attempt, *, physical=False):
         old_registry = current_pub["registry"]
         if digest(old_registry) != current_pub["registry_hash"]:
             raise IntegrityError("Registro de decisiones de la publicación alterado")
-    force_recalc = os.environ.get("FENIX_FORCE_ASSOCIATION_RECALC") == "1"
     if (
         not force_recalc
         and prior_pub

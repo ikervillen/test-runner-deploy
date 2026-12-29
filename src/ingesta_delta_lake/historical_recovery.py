@@ -7,7 +7,7 @@ import json
 import os
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -62,6 +62,16 @@ def discover_recovery(sources) -> tuple[list[Candidate], list[dict]]:
     return candidates, errors
 
 
+def _delivery(origin, family, sha, stamp):
+    # Identical empty exports at different cuts are distinct coverage receipts.
+    return (
+        origin,
+        family,
+        sha,
+        stamp if family in {"LISTA_RECH", "CONT_ZC", "LISTA_DEFECTOS", "LISTA_AR"} else None,
+    )
+
+
 def _known_hashes(intake):
     known, incorporated = {}, set()
     for origin, family, sha, state, descriptor in intake.db.execute(
@@ -70,29 +80,8 @@ def _known_hashes(intake):
         snapshot = Snapshot(**json.loads(descriptor))
         known[(origin, sha)] = snapshot
         if state in ACTIVE_STATES:
-            incorporated.add((origin, family, sha))
+            incorporated.add(_delivery(origin, family, sha, snapshot.producer_time))
     return known, incorporated
-
-
-def _oldest_pending(intake, family, limit):
-    return tuple(
-        row[0]
-        for row in intake.db.execute(
-            """
-            SELECT input_id FROM inputs AS selected
-            WHERE state='CAPTURED' AND family=?
-              AND NOT EXISTS (
-                SELECT 1 FROM inputs AS newer
-                WHERE newer.source_path=selected.source_path
-                  AND newer.family=selected.family
-                  AND newer.rowid>selected.rowid
-              )
-            ORDER BY producer_time ASC, rowid ASC
-            LIMIT ?
-            """,
-            (family, limit),
-        )
-    )
 
 
 def _source_families():
@@ -101,16 +90,21 @@ def _source_families():
 
 def _capture_missing(worker, intake, candidates, known, incorporated, counts, limit):
     captured = 0
-    for item in candidates:
-        if captured >= limit:
+    while captured < limit:
+        item = next(candidates, None)
+        if item is None:
             break
+        if item.clock and item.clock < FORCE_START:
+            counts["before_start"] += 1
+            continue
         path = str(item.path)
         latest = intake.db.execute(
             "SELECT sha256 FROM inputs WHERE source_path=? ORDER BY rowid DESC LIMIT 1",
             (path,),
         ).fetchone()
         try:
-            digest = hashlib.sha256(item.path.read_bytes()).hexdigest()
+            with item.path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
         except OSError as exc:
             intake.failure(item.path, str(exc))
             counts["failed"] += 1
@@ -118,7 +112,7 @@ def _capture_missing(worker, intake, candidates, known, incorporated, counts, li
         if latest and latest[0] == digest:
             counts["skipped_path"] += 1
             continue
-        if (item.origin, item.family, digest) in incorporated:
+        if _delivery(item.origin, item.family, digest, item.producer_time) in incorporated:
             counts["skipped_hash"] += 1
             continue
         try:
@@ -141,7 +135,9 @@ def _capture_missing(worker, intake, candidates, known, incorporated, counts, li
             continue
         intake.remember(item.family, snapshot)
         known[(snapshot.origin, snapshot.sha256)] = snapshot
-        incorporated.add((snapshot.origin, item.family, snapshot.sha256))
+        incorporated.add(
+            _delivery(snapshot.origin, item.family, snapshot.sha256, snapshot.producer_time)
+        )
         counts["captured"] += 1
         captured += 1
     return captured
@@ -159,27 +155,77 @@ def _run_family(worker, intake, family, ids, processing_window=None):
     )
     if ids:
         intake.lots.claim(ids, worker.policy, datetime.now(UTC))
-    result, seconds = worker.transform(cfg, run_phase)
+    try:
+        result, seconds = worker.transform(cfg, run_phase)
+    except (OSError, CaptureError, IntegrityError) as exc:
+        result, seconds = (
+            {"status": "FAILED", "error_type": type(exc).__name__, "error": str(exc)},
+            0,
+        )
+    if (
+        ids
+        and result.get("status") in {"APPLIED", "NO_CHANGE"}
+        and result.get("source_files", 0) < len(ids)
+    ):
+        # No blanket receipt if the transformer did not consume the full selection.
+        # Retry individually to get the exact acknowledgements.
+        result = {
+            **result,
+            "status": "FAILED",
+            "error_type": "IncompleteSelection",
+            "error": "Unconfirmed historical captures",
+        }
     worker.record(intake, cfg, result, seconds)
-    if result.get("status") == "FAILED" and result.get("error_type") != "DependencyPending":
-        raise IntegrityError(f"Recuperación detenida en {family}: {result.get('error')}")
     return result
 
 
+def _pending_inputs(intake):
+    return intake.db.execute(
+        """SELECT family,origin,input_id,state FROM inputs
+           WHERE state != 'HANDLED' AND (producer_time IS NULL OR producer_time >= ?)
+           ORDER BY family,origin,producer_time,rowid""",
+        (FORCE_START.date().isoformat(),),
+    ).fetchall()
+
+
 def _process_sources(worker, intake, batch):
+    groups = {}
+    for family, origin, identity, state in _pending_inputs(intake):
+        if state == "CAPTURED":
+            groups.setdefault((family, origin), []).append(identity)
     processed = {}
+
+    def process(family, ids):
+        result = _run_family(worker, intake, family, ids)
+        remaining = tuple(
+            row[0]
+            for row in intake.db.execute(
+                "SELECT input_id FROM inputs WHERE state='CAPTURED' "
+                "AND input_id IN (SELECT value FROM json_each(?))",
+                (canonical(ids),),
+            )
+        )
+        processed[family] += intake.db.execute(
+            "SELECT COUNT(*) FROM inputs WHERE state='HANDLED' "
+            "AND input_id IN (SELECT value FROM json_each(?))",
+            (canonical(ids),),
+        ).fetchone()[0]
+        # Split failed data batches only. Deferred lots stay with their existing retry owner.
+        if (
+            len(remaining) > 1
+            and (result.get("status") == "FAILED" or result.get("remaining_versions"))
+            and result.get("error_type") != "DependencyPending"
+        ):
+            mid = len(remaining) // 2
+            process(family, remaining[:mid])
+            process(family, remaining[mid:])
+
     for family in _source_families():
-        count = 0
-        while True:
-            ids = _oldest_pending(intake, family, batch)
-            if not ids:
-                break
-            _run_family(worker, intake, family, ids)
-            remaining = _oldest_pending(intake, family, batch)
-            if remaining == ids:
-                break
-            count += len(ids)
-        processed[family] = count
+        processed[family] = 0
+        for (name, _), group in groups.items():
+            if name == family:
+                for i in range(0, len(group), batch):
+                    process(family, tuple(group[i : i + batch]))
     return processed
 
 
@@ -208,13 +254,51 @@ def _process_derived(worker, intake, processing_window):
     previous = os.environ.get(FORCE_ASSOCIATIONS)
     os.environ[FORCE_ASSOCIATIONS] = "1"
     try:
-        for phase in PHASES:
-            for family in phase:
-                if family not in SILVER_EXPORTS:
-                    window = processing_window if family == "ASIGNACION_PRODUCCION_RAMAL" else None
-                    result = _run_family(worker, intake, family, (), window)
-                    if result.get("error_type") == "DependencyPending":
-                        pending[family] = result.get("error")
+
+        def derive(family, window=None):
+            result = _run_family(worker, intake, family, (), window)
+            if (
+                result.get("status") in {"APPLIED", "NO_CHANGE"}
+                and result.get("complete", True)
+                and not result.get("publication_error")
+                and not result.get("remaining_versions")
+            ):
+                return
+            if (
+                window
+                and result.get("status") == "FAILED"
+                and result.get("error_type") != "DependencyPending"
+            ):
+                left, right = map(datetime.fromisoformat, window)
+                if right - left > timedelta(hours=1):
+                    mid = left + timedelta(hours=max(1, (right - left) // timedelta(hours=2)))
+                    derive(family, (mid.isoformat(), window[1]))
+                    derive(family, (window[0], mid.isoformat()))
+                    return
+            key = family if not window else f"{family}:{window[0]}..{window[1]}"
+            pending[key] = (
+                result.get("publication_error")
+                or result.get("error")
+                or result.get("status")
+                or "UNCONFIRMED"
+            )
+
+        derive("CATALOGO_PRODUCCIONES")
+        left, right = map(datetime.fromisoformat, processing_window)
+        # No observation contract has been published yet. Run the physical phase
+        # once and retain the whole range for the missing assignment inputs.
+        from .association_storage import OBSERVATION_SOURCES
+
+        if not any(
+            replace(worker.source, family=f).control_path.exists() for f in OBSERVATION_SOURCES
+        ):
+            derive("ASIGNACION_PRODUCCION_RAMAL", processing_window)
+            pending.setdefault("ASIGNACION_PRODUCCION_RAMAL", "NO_OBSERVATION_SOURCES")
+            return pending
+        while left < right:
+            start = max(left, right - timedelta(hours=24))
+            derive("ASIGNACION_PRODUCCION_RAMAL", (start.isoformat(), right.isoformat()))
+            right = start
     finally:
         if previous is None:
             os.environ.pop(FORCE_ASSOCIATIONS, None)
@@ -243,6 +327,7 @@ def recover_history(
     report = {
         "recovery_root": str(Path(recovery_root)),
         "captured": 0,
+        "before_start": 0,
         "skipped_path": 0,
         "skipped_hash": 0,
         "failed": 0,
@@ -263,46 +348,30 @@ def recover_history(
             report["discovery_errors"] = errors
             report["discovered"] = len(candidates)
             known, incorporated = _known_hashes(intake)
-            remaining_turns = turns
+            stream = iter(candidates)
             while True:
-                if turns and remaining_turns <= 0:
-                    break
-                counts = {"captured": 0, "skipped_path": 0, "skipped_hash": 0, "failed": 0}
                 progressed = _capture_missing(
-                    worker, intake, candidates, known, incorporated, counts, batch
+                    worker, intake, stream, known, incorporated, report, batch
                 )
                 if progressed:
                     intake.publish_captures(worker.storage.exchange, limit=batch)
                     intake.lots.publish(worker.storage)
-                report["captured"] += counts["captured"]
-                report["failed"] += counts["failed"]
-                processed = _process_sources(worker, intake, batch)
-                for family, count in processed.items():
-                    report["processed"][family] = report["processed"].get(family, 0) + count
-                pending = any(_oldest_pending(intake, family, 1) for family in _source_families())
                 done_turns += 1
                 report["turns"] = done_turns
-                if turns:
-                    remaining_turns -= 1
-                if not progressed and not pending:
-                    window = _mandatory_window(worker)
-                    report["derived_pending"] = _process_derived(worker, intake, window)
-                    report["force_score_recalc"] = _publish_force_scores(worker, window)
-                    report["complete"] = True
+                if progressed < batch or (
+                    turns and done_turns - int(state.get("turns") or 0) >= turns
+                ):
                     break
-                if not progressed and pending:
-                    raise IntegrityError("La recuperación no avanzó sobre entradas pendientes")
-                intake.set(
-                    SETTING,
-                    canonical(
-                        {
-                            "root": str(Path(recovery_root)),
-                            "turns": done_turns,
-                            "captured": report["captured"],
-                            "complete": False,
-                        }
-                    ),
-                )
+            report["processed"] = _process_sources(worker, intake, batch)
+            report["pending_files"] = len(_pending_inputs(intake))
+            report["sources_complete"] = not (
+                progressed == batch or errors or report["failed"] or report["pending_files"]
+            )
+            if progressed < batch:
+                window = _mandatory_window(worker)
+                report["derived_pending"] = _process_derived(worker, intake, window)
+                report["force_score_recalc"] = _publish_force_scores(worker, window)
+                report["complete"] = report["sources_complete"] and not report["derived_pending"]
             intake.set(
                 SETTING,
                 canonical(
@@ -311,6 +380,10 @@ def recover_history(
                         "turns": done_turns,
                         "captured": report["captured"],
                         "complete": report["complete"],
+                        "pending_files": report["pending_files"],
+                        "capture_failures": report["failed"],
+                        "discovery_errors": len(errors),
+                        "derived_pending": report["derived_pending"],
                     }
                 ),
             )
