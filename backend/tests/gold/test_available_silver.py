@@ -884,3 +884,116 @@ def test_seven_positions_score_only_rejects_with_their_own_denominator(tmp_path,
             assert "LISTA_RECH_BASE_MISSING" not in (row["reason"] or "")
             if "MIA" not in row["contributions"]:
                 assert row["component_states"]["MIA"] == "WAITING_DEPENDENCY"
+
+
+def test_stale_mia_conflict_recovers_after_leaving_live_without_new_measurements(
+    tmp_path, monkeypatch
+):
+    from ingesta_delta_lake import associations
+
+    from app.gold.common import read_json
+    from app.gold.evidence import attribution
+    from app.gold.live_hours import recover_closures
+
+    close = CUTOFF - timedelta(hours=1)
+    start = close - timedelta(hours=1)
+    later = close + timedelta(hours=9, minutes=10)
+    monkeypatch.setenv("FENIX_LIVE_T0", start.isoformat())
+    base = industrial_evidence(
+        tmp_path / "inputs",
+        "live",
+        recent=True,
+        native=associations,
+        horizon=later,
+        window_seconds=600,
+    )
+    tables = {r["name"]: base.table(r["name"], max_rows=100000) for r in base.document["tables"]}
+    events = tables["LISTA_AR"].to_pylist()
+    events.append(
+        dict(events[-1], MODELO="2007/242", FECHA_ON=close - timedelta(minutes=10), FECHA_OFF=close)
+    )
+    tables["LISTA_AR"] = pa.Table.from_pylist(events, schema=tables["LISTA_AR"].schema)
+    doc = {k: v for k, v in base.document.items() if k not in {"tables", "schema_id"}}
+    tables.update(attribution(doc, tables))
+    decisions = tables["observation_assignments"]
+    fixed = decisions.to_pylist()
+    affected = [
+        r
+        for r in fixed
+        if r["source_family"] in ("LISTA_DEFECTOS", "LISTA_RECH")
+        and r["productions"] == ["production-3"]
+    ]
+    assert len(affected) == 2 and all(r["status"] == "ASSIGNED" for r in affected)
+    assert any(
+        r["source_family"] == "LISTA_AR" and r["status"] == "PENDING_PRODUCTION" for r in fixed
+    )
+    # Pin the legacy decisions only. Silver rows are identical in both publications.
+    tables["observation_assignments"] = pa.Table.from_pylist(
+        [
+            dict(r, status="EVIDENCE_CONFLICT", productions=[], assignment_id=None)
+            if r in affected
+            else r
+            for r in fixed
+        ],
+        schema=decisions.schema,
+    )
+    old = save(base.root, doc, tables, window_seconds=600)
+    output = tmp_path / "published"
+    options = dict(
+        bundle=bundle(),
+        config=read_json(Path(__file__).parents[3] / "config/customer_score.json"),
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    run(old.root, output, confirmed_input=old, cutoff=close, **options)
+    before = Snapshot.open(output)
+    partial = next(r for r in before.rows("quality_scores") if r["corte"] == close)
+    assert not has_official_total(partial["formula_version"])
+    conflicts = {
+        r["scope_id"]
+        for r in before.rows("publication_scope_status")
+        if r["reason_code"] == "EVIDENCE_CONFLICT"
+    }
+    assert len(conflicts) == 2
+
+    def retry(snapshot):
+        return recover_closures(
+            snapshot,
+            doc["coverage"],
+            (start, close),
+            100000,
+            prepare=lambda *args, **kw: None,
+            dependency_changed=lambda *_: False,
+            newest_first=True,
+        )
+
+    retries = retry(before)
+    assert retries == [["production-3", start.isoformat(), close.isoformat(), close.isoformat()]]
+    tables.update(attribution(doc, tables))
+    corrected = save(
+        base.root,
+        dict(doc, retry_closures=retries, mia_attribution_rule=associations.MIA_ATTRIBUTION_RULE),
+        tables,
+        window_seconds=600,
+        reuse=old,
+    )
+    run(corrected.root, output, confirmed_input=corrected, cutoff=later, **options)
+    final = Snapshot.open(output)
+    score = next(
+        r for r in final.rows("quality_scores") if r["id_resultado"] == partial["id_resultado"]
+    )
+    assert has_official_total(score["formula_version"]) and score["total_penalty"] == 130.0
+    assert [
+        r["estado"]
+        for r in final.rows("publication_scope_status")
+        if r["scope_id"] == score["id_resultado"]
+    ] == ["READY"]
+    assert {
+        r["scope_id"]
+        for r in final.rows("publication_scope_status")
+        if r["estado"] == "READY" and r["reason_code"] is None
+    } >= conflicts
+    assert not retry(final)

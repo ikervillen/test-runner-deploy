@@ -102,19 +102,20 @@ def test_recovery_page_gives_each_position_work_before_filling_remaining_places(
     assert len(_recovery_page(candidates, 12, positions)[0]) == 12
 
 
-def test_ar_rule_changes_evidence_with_same_silver_pin(independent, monkeypatch):
+@pytest.mark.parametrize("rule", ["ar_attribution_rule", "mia_attribution_rule"])
+def test_assignment_rule_changes_evidence_with_same_silver_pin(independent, monkeypatch, rule):
     from ingesta_delta_lake import associations
 
     from app.gold.independent_inputs import export
 
     plan, cfg = independent
-    monkeypatch.setattr(associations, "AR_ATTRIBUTION_RULE", "old-test", raising=False)
+    monkeypatch.setattr(associations, rule.upper(), "old-test", raising=False)
     before = export(plan, "live", cfg)
-    monkeypatch.setattr(associations, "AR_ATTRIBUTION_RULE", "new-test")
+    monkeypatch.setattr(associations, rule.upper(), "new-test")
     after = export(plan, "live", cfg)
     assert after.document["source_vector"] == before.document["source_vector"]
     assert after.publication_id != before.publication_id
-    assert after.document["ar_attribution_rule"] == "new-test"
+    assert after.document[rule] == "new-test"
     assert export(plan, "live", cfg).publication_id == after.publication_id
 
 

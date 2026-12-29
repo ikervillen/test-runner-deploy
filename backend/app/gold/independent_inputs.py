@@ -367,6 +367,7 @@ def export(
     storage, policy = getattr(pipelines, lane), pipelines.policy
     own = SilverSnapshot.open(storage)
     ar_attribution_rule = getattr(native, "AR_ATTRIBUTION_RULE", None)
+    mia_attribution_rule = getattr(native, "MIA_ATTRIBUTION_RULE", None)
     from ingesta_delta_lake.ar_storage import ar_silver_pin
     from ingesta_delta_lake.common import IntegrityError as NativeIntegrityError
 
@@ -469,6 +470,7 @@ def export(
             previous.document.get("source_vector") == vector
             and not advanced_discovery
             and previous.document.get("ar_attribution_rule") == ar_attribution_rule
+            and previous.document.get("mia_attribution_rule") == mia_attribution_rule
             and previous.document.get("ar_reference_controls") == ar_controls
             and previous.document.get("ar_semantic_pin") == semantic_ar_pin
         ) and (
@@ -495,7 +497,10 @@ def export(
         resume_legacy = (
             lane == "live"
             and "older_retry_vector" in previous.document
-            and not previous.document["older_retry_vector"].startswith(_RECOVERY_VERSION)
+            and (
+                not previous.document["older_retry_vector"].startswith(_RECOVERY_VERSION)
+                or previous.document.get("mia_attribution_rule") != mia_attribution_rule
+            )
         )
         if (
             same_inputs
@@ -807,6 +812,7 @@ def export(
         },
         "coverage": coverage,
         "ar_attribution_rule": ar_attribution_rule,
+        "mia_attribution_rule": mia_attribution_rule,
         "ar_reference_controls": ar_controls,
     }
     window = None
@@ -998,6 +1004,7 @@ def export(
                             "ar_pin": prior.get("ar_pin"),
                             "ar_categories": digest(prior.get("ar_categories")),
                             "ar_attribution_rule": prior.get("ar_attribution_rule"),
+                            "mia_attribution_rule": prior.get("mia_attribution_rule"),
                             "composition": digest(
                                 prior.get("bundle", {}).get("catalog_composition")
                             ),
@@ -1082,6 +1089,12 @@ def export(
                     identity = scope.get("evidence_reference")
                     before = prior_input(identity) if identity else {}
                     if before and before["coverage_rule"] != COVERAGE_RULE:
+                        return True
+                    if (
+                        component == "MIA"
+                        and before
+                        and before["mia_attribution_rule"] != mia_attribution_rule
+                    ):
                         return True
                     prior_vector = before.get("source_vector") or []
                     prior_auxiliary = (
@@ -1388,6 +1401,7 @@ def export(
                         [
                             vector,
                             ar_attribution_rule,
+                            mia_attribution_rule,
                             ar_categories,
                             score_config_id,
                             COVERAGE_RULE,

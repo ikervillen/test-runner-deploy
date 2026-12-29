@@ -809,7 +809,8 @@ def attribution(document, tables, *, window=None):
     scopes = {native.review_scope(c["payload"]) for c in document.get("association_cases", [])} - {
         None
     }
-    ledger = native.assign(bundle, decisions, native.prepare_context(bundle), scopes)
+    # Gold consumes approved assignments, never the exploratory AR/MIA proposal index.
+    ledger = native.assign(bundle, decisions, {}, scopes)
     result = assignment_tables(
         document["plant"],
         ledger,
