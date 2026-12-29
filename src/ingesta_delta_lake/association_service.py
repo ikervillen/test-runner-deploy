@@ -190,7 +190,7 @@ def _process(config, control, attempt, *, physical=False):
         if config.pipeline_lane == "live" and not physical and config.processing_window
         else None
     )
-    force_recalc = live and os.environ.get("FENIX_FORCE_ASSOCIATION_RECALC") == "1"
+    force_recalc = os.environ.get("FENIX_FORCE_ASSOCIATION_RECALC") == "1"
     if force_recalc and observation_window:
         from .historical_recovery import FORCE_START
         from .live_epoch import epoch
