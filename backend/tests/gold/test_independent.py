@@ -1716,6 +1716,100 @@ def test_ar_category_revision_recovers_pinned_hour_in_real_delta(tmp_path, nativ
     )
 
 
+def test_force_official_score_recomputes_all_components_from_silver(tmp_path, native, monkeypatch):
+    from datetime import timedelta
+
+    from app.gold import pipeline
+    from app.gold.common import read_json
+    from app.gold.publications import Snapshot
+
+    from .test_pipeline import CUTOFF, bundle
+
+    closing = CUTOFF - timedelta(hours=1)
+    source = industrial_evidence(
+        tmp_path / "inputs", "live", recent=True, native=native, horizon=closing, window_seconds=600
+    )
+    metadata = {k: v for k, v in source.document.items() if k not in {"tables", "schema_id"}}
+    metadata["coverage"] = [
+        dict(source="LISTA_AR", origin=r["origin"], estado="READY", ar_event_source=True)
+        if r["source"] == "LISTA_AR"
+        else r
+        for r in metadata["coverage"]
+    ]
+    tables = {
+        r["name"]: source.table(r["name"], max_rows=100000) for r in source.document["tables"]
+    }
+    first = save(source.root, metadata, tables, window_seconds=600)
+    published = tmp_path / "published"
+    options = dict(
+        config=read_json(Path(__file__).parents[3] / "config/customer_score.json"),
+        bundle=bundle(),
+        environment="test",
+        plant="AV",
+        lane="live",
+        current_slot_seconds=600,
+        mia_reference_mode="live",
+    )
+    monkeypatch.setenv("GOLD_SCORE_WORKERS", "1")
+    pipeline.run(first.root, published, confirmed_input=first, cutoff=closing, **options)
+    before = Snapshot.open(published)
+    score = next(row for row in before.rows("quality_scores") if row["corte"] == closing)
+    assert score["estado_interpretacion"] != "partial"
+    target = [
+        score["id_produccion"],
+        score["inicio"].isoformat(),
+        score["fin"].isoformat(),
+        closing.isoformat(),
+    ]
+    metadata.update(
+        recovery_scan=True,
+        retry_closures=[target],
+        force_score_recalc={"targets": [target], "hours": [target[1]]},
+    )
+    forced = save(source.root, metadata, tables, window_seconds=600)
+    original = pipeline.calculate
+    checked = []
+
+    def calculate(w, **kwargs):
+        if w.identity == score["id_resultado"]:
+            assert kwargs["previous_score"] is None
+            assert not kwargs["previous_components"] and kwargs["retry_inputs"] is None
+            checked.append(w.identity)
+        return original(w, **kwargs)
+
+    monkeypatch.setattr(pipeline, "calculate", calculate)
+    result = pipeline.run(forced.root, published, confirmed_input=forced, cutoff=closing, **options)
+    assert checked == [score["id_resultado"]]
+    assert result["incremental"]["forced_ready"] == [target]
+    assert result["incremental"]["mia_windows_reused"] == 0
+    after = Snapshot.open(published)
+    actual = next(
+        row for row in after.rows("quality_scores") if row["id_resultado"] == score["id_resultado"]
+    )
+    assert actual["total_penalty"] == score["total_penalty"]
+    assert after.rows("quality_score_components") == before.rows("quality_score_components")
+
+    def invalid_capacity(*args, **kwargs):
+        raise IntegrityError("Accepted capacity intervals overlap in the requested window")
+
+    monkeypatch.setattr(pipeline, "ar_bases", invalid_capacity)
+    metadata["force_score_recalc"] = dict(metadata["force_score_recalc"], request_id="retry")
+    retry = save(source.root, metadata, tables, window_seconds=600)
+    outcome = pipeline.run(retry.root, published, confirmed_input=retry, cutoff=closing, **options)
+    assert outcome["incremental"]["forced_ready"] == []
+    incomplete = Snapshot.open(published)
+    components = {
+        r["componente"]
+        for r in incomplete.rows("quality_score_components")
+        if r["id_resultado"] == score["id_resultado"]
+    }
+    assert components == {"MIA", "ZC"}
+    assert any(
+        r["id_resultado"] == score["id_resultado"] and r["estado_interpretacion"] == "partial"
+        for r in incomplete.rows("quality_scores")
+    )
+
+
 def test_empty_historical_page_resumes_on_the_existing_pin_after_restart(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

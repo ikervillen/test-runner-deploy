@@ -1239,7 +1239,15 @@ def export(
                     )
                 )
                 positions: dict = {}
+                from .force_recalc import band_hours, load_progress, read_request, select_hours
+
+                force_request = read_request(storage.exchange)
+                force_progress = (
+                    load_progress(storage.gold, force_request) if force_request else None
+                )
                 budget = recovery_budget(last_cycle_seconds)
+                if force_progress and not force_progress["complete"]:
+                    budget = max(2, budget - RECOVERY_MIN * band_hours(last_cycle_seconds))
                 priority = []
                 recovery_stats["budget"] = budget
                 first_hour = None
@@ -1364,42 +1372,6 @@ def export(
                 else:
                     priority = _newest_closures(retries)[:budget]
                 doc["retry_closures"] = priority
-                from .force_recalc import load_progress, read_request, select_hours
-
-                force_request = read_request(storage.exchange)
-                if force_request is not None:
-                    force_progress = load_progress(storage.gold, force_request)
-                    if not force_progress.get("complete"):
-                        forced, next_force = select_hours(
-                            visible,
-                            coverage,
-                            force_request,
-                            force_progress,
-                            prepare=observed.prepare,
-                            dependency_changed=dependency_changed,
-                            observed_changes=observed_changes,
-                            has_observations=observed.observable_components,
-                            first_hour=first_hour,
-                            last_cycle_seconds=last_cycle_seconds,
-                            budget_rows=policy.read_max_rows,
-                        )
-                        scheduled = {(row[0], row[1]) for row in forced}
-                        merged = list(forced)
-                        for row in priority:
-                            if (row[0], row[1]) not in scheduled:
-                                merged.append(row)
-                                scheduled.add((row[0], row[1]))
-                        priority = merged[: max(budget, len(forced))]
-                        doc["retry_closures"] = priority
-                        doc["force_score_recalc"] = {**next_force, "selected": len(forced)}
-                        doc["recovery_scan"] = True
-                        if not next_force.get("complete"):
-                            doc["more_hourly_revisions"] = True
-                        recovery_stats["force_score_recalc"] = {
-                            "selected": len(forced),
-                            "complete": bool(next_force.get("complete")),
-                            "slice_start": next_force.get("slice_start"),
-                        }
                 deferred_retries = _newest_closures(retries, scheduled=priority)
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
@@ -1548,6 +1520,29 @@ def export(
                             doc["more_hourly_revisions"] = True
                     if revision_warnings:
                         recovery_stats["unavailable_revision_evidence"] = revision_warnings
+                if force_request and force_progress and not force_progress["complete"]:
+                    forced, page = select_hours(
+                        visible,
+                        coverage,
+                        force_request,
+                        force_progress,
+                        prepare=observed.prepare,
+                        dependency_changed=dependency_changed,
+                        first_hour=first_hour,
+                        horizon=horizon,
+                        last_cycle_seconds=last_cycle_seconds,
+                        budget_rows=policy.read_max_rows,
+                    )
+                    # Append to the ordinary plan after paging it, never truncate a page
+                    # whose resume cursor has already moved.
+                    doc["retry_closures"] = _newest_closures([*doc["retry_closures"], *forced])
+                    doc["force_score_recalc"] = page
+                    doc["recovery_scan"] = True
+                    recovery_stats["force_score_recalc"] = {
+                        "selected": len(forced),
+                        "deferred": len(page["blocked"]),
+                        "slice_start": page.get("slice_start"),
+                    }
                 if doc["retry_closures"]:
                     recalculated = {
                         Window(
@@ -1570,6 +1565,7 @@ def export(
                     and previous is not None
                     and visible.manifest["input_publication_id"] == previous.publication_id
                     and first_hour is not None
+                    and not doc.get("force_score_recalc")
                     and not doc["retry_closures"]
                     and not doc["ar_invalidations"]
                     and not doc.get("more_hourly_revisions")

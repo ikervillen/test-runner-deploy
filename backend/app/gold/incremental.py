@@ -82,9 +82,9 @@ class Prepared:
             ),
         }
 
-    def mia(self, window):
+    def mia(self, window, *, fresh=False):
         old = self.old_exposures.get(window_key(window.key))
-        if window.production_id in self.unchanged and old is not None:
+        if not fresh and window.production_id in self.unchanged and old is not None:
             self.stats["mia_windows_reused"] += 1
             amounts = self.old_amounts.get(old["inspected_basis_id"], [])
             inspections = [

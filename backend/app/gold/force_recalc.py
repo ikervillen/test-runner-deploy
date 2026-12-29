@@ -6,11 +6,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .common import IntegrityError, read_json
-from .live_hours import RECOVERY_BATCH, RECOVERY_MIN, recover_closures, recovery_budget
+from .evidence import EvidenceBytesMismatch, EvidenceFragmentMissing
+from .lanes import canonical_hour, hour_holding
+from .live_hours import RECOVERY_MIN, recover_closures, recovery_budget
 
 REQUEST_NAME = "force_score_recalc.json"
 SCHEMA = "force-score-recalc-v1"
-SLICE_HOURS = 4
 
 
 def request_path(exchange: Path) -> Path:
@@ -48,12 +49,12 @@ def load_progress(gold: Path, request: dict) -> dict:
     path = progress_path(gold)
     if path.exists():
         progress = read_json(path)
-        if progress.get("request_id") == request["request_id"]:
+        if progress.get("request_id") == request["request_id"] and "before" in progress:
             return progress
     return {
         "request_id": request["request_id"],
-        "slice_start": request["start"],
-        "after": None,
+        "before": hour_holding(datetime.fromisoformat(request["end"]))[1].isoformat(),
+        "retry": {},
         "complete": False,
     }
 
@@ -65,6 +66,10 @@ def pending(exchange: Path, gold: Path) -> bool:
     return not load_progress(gold, request).get("complete")
 
 
+def band_hours(seconds: float) -> int:
+    return max(1, (recovery_budget(seconds) - RECOVERY_MIN) // RECOVERY_MIN)
+
+
 def select_hours(
     visible,
     coverage,
@@ -73,74 +78,123 @@ def select_hours(
     *,
     prepare,
     dependency_changed,
-    observed_changes=None,
-    has_observations=None,
     first_hour=None,
     last_cycle_seconds=0.0,
     budget_rows=1_000_000,
+    horizon=None,
 ) -> tuple[list, dict]:
-    """Return the next forced closures and the cursor to persist after publication."""
+    """Visit a bounded band, then rotate unresolved hours without replaying ready peers."""
     start = datetime.fromisoformat(request["start"])
-    end = datetime.fromisoformat(request["end"])
     if first_hour is not None:
         start = max(start, first_hour)
-    slice_start = datetime.fromisoformat(progress.get("slice_start") or request["start"])
-    if slice_start < start:
-        slice_start = start
-    after = progress.get("after")
-    origins = set(request.get("origins") or ())
-    selected: list = []
-    complete = slice_start >= end
-    next_progress = {
+    upper = datetime.fromisoformat(progress["before"])
+    retry = progress.get("retry", {})
+    page = {
         "request_id": request["request_id"],
-        "slice_start": slice_start.isoformat(),
-        "after": after,
-        "complete": complete,
+        "before": upper.isoformat(),
+        "start": start.isoformat(),
+        "targets": [],
+        "previous": progress["before"],
+        "done": {},
+        "origins": request.get("origins", []),
+        "blocked": [],
+        "hours": [],
     }
-    if complete:
-        return selected, next_progress
-    budget = max(RECOVERY_MIN, min(RECOVERY_BATCH, recovery_budget(last_cycle_seconds)))
-    while slice_start < end and len(selected) < budget:
-        slice_end = min(end, slice_start + timedelta(hours=SLICE_HOURS))
-        positions: dict = {}
-        candidates = recover_closures(
-            visible,
-            coverage,
-            (slice_start, slice_end),
-            budget_rows,
-            prepare=prepare,
-            dependency_changed=dependency_changed,
-            observed_changes=observed_changes,
-            has_observations=has_observations,
-            after=after,
-            positions=positions,
-            newest_first=False,
-            force=True,
-        )
-        if origins:
-            candidates = [
-                row for row in candidates if positions.get(row[0], (None, None))[0] in origins
-            ]
-        room = budget - len(selected)
-        page = candidates[:room]
-        selected.extend(page)
-        if len(candidates) > len(page):
-            if not page:
-                return selected, next_progress
-            last = page[-1]
-            next_progress = {
-                "request_id": request["request_id"],
-                "slice_start": slice_start.isoformat(),
-                "after": [last[1], last[0]],
-                "complete": False,
-            }
-            return selected, next_progress
-        slice_start = slice_end
-        after = None
-        next_progress = {
-            "request_id": request["request_id"],
-            "slice_start": slice_start.isoformat(),
-            "after": None,
-            "complete": slice_start >= end,
+    if upper > start:
+        # Keep capacity for normal recent and historical recovery.
+        hours = band_hours(last_cycle_seconds)
+        left = max(start, upper - timedelta(hours=hours))
+        page["before"] = left.isoformat()
+    elif retry:
+        stamp = progress.get("next_retry")
+        key = stamp if isinstance(stamp, str) and stamp in retry else max(retry)
+        left = datetime.fromisoformat(key)
+        upper = left + timedelta(hours=1)
+    else:
+        return [], page
+    page["slice_start"] = left.isoformat()
+    origins = set(request.get("origins") or ())
+    selected = []
+    while left < upper:
+        stamp = left.isoformat()
+        end = left + timedelta(hours=1)
+        page["hours"].append(stamp)
+        telemetry: dict = {}
+        done = set(retry.get(stamp, ()))
+        if done:
+            page["done"][stamp] = sorted(done)
+        if horizon is not None and end > horizon:
+            # Never score an incomplete final hour at an invented future cutoff.
+            page["blocked"].append(stamp)
+            left = end
+            continue
+        try:
+            candidates = recover_closures(
+                visible,
+                coverage,
+                (left, end),
+                budget_rows,
+                prepare=prepare,
+                dependency_changed=dependency_changed,
+                telemetry=telemetry,
+                force=True,
+                completed=done,
+                origins=origins,
+            )
+        except (EvidenceBytesMismatch, EvidenceFragmentMissing, FileNotFoundError):
+            page["blocked"].append(stamp)
+            left = end
+            continue
+        if any(telemetry["discarded"].values()):
+            page["blocked"].append(stamp)
+        selected.extend(candidates)
+        left = end
+    page["targets"] = selected
+    return selected, page
+
+
+def missing_owners(page: dict, productions) -> list[str]:
+    """Gold's prior publication may not yet include a newly imported DANTA owner."""
+    missing = []
+    origins = set(page.get("origins", ()))
+    for stamp in page["hours"]:
+        start = datetime.fromisoformat(stamp)
+        owners, ambiguous = canonical_hour(productions, start, start + timedelta(hours=1))
+        expected = {
+            key for key, row in owners.items() if not origins or row["origen_fenix"] in origins
         }
-    return selected, next_progress
+        planned = {r[0] for r in page["targets"] if r[1] == stamp}
+        if ambiguous or expected - planned - set(page.get("done", {}).get(stamp, ())):
+            missing.append(stamp)
+    return missing
+
+
+def acknowledge(progress: dict, page: dict, ready: list, missing=()) -> dict:
+    """Only newly computed and published scores can clear a target."""
+    if (
+        progress["complete"]
+        or page["previous"] != progress["before"]
+        or progress["request_id"] != page["request_id"]
+    ):
+        return progress
+    retry = dict(progress.get("retry", {}))
+    accepted = {tuple(row) for row in ready}
+    for stamp in page["hours"]:
+        targets = [row for row in page["targets"] if row[1] == stamp]
+        done = set(retry.pop(stamp, ()))
+        done.update(row[0] for row in targets if tuple(row) in accepted)
+        if (
+            stamp in missing
+            or stamp in page["blocked"]
+            or any(row[0] not in done for row in targets)
+        ):
+            retry[stamp] = sorted(done)
+    last = page["hours"][-1] if page["hours"] else ""
+    following = max((key for key in retry if key < last), default=None)
+    return {
+        "request_id": page["request_id"],
+        "before": page["before"],
+        "retry": retry,
+        "next_retry": following or max(retry, default=None),
+        "complete": page["before"] <= page["start"] and not retry,
+    }

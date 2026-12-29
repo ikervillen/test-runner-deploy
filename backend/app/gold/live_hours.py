@@ -97,6 +97,8 @@ def recover_closures(
     positions=None,
     newest_first=False,
     force=False,
+    completed=(),
+    origins=(),
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
@@ -126,17 +128,21 @@ def recover_closures(
             discarded["NO_PRODUCTION_IN_SLICE"] = (right - left) // timedelta(hours=1)
         return []
     floor = [("period_start", ">=", left), ("period_start", "<", right)]
-    scopes = {
-        r["scope_id"]: r
-        for r in previous.rows(
-            "publication_scope_status",
-            expression=(field("source").cast("string") == "quality_scores")
-            & (field("period_start") >= left)
-            & (field("period_start") < right),
-            file_pruning_predicate=[*floor, ("source", "=", "quality_scores")],
-            max_rows=budget,
-        )
-    }
+    scopes = (
+        {}
+        if force
+        else {
+            r["scope_id"]: r
+            for r in previous.rows(
+                "publication_scope_status",
+                expression=(field("source").cast("string") == "quality_scores")
+                & (field("period_start") >= left)
+                & (field("period_start") < right),
+                file_pruning_predicate=[*floor, ("source", "=", "quality_scores")],
+                max_rows=budget,
+            )
+        }
+    )
     results = {
         r["id_resultado"]: r
         for r in previous.rows(
@@ -174,6 +180,10 @@ def recover_closures(
             elif not owners:
                 discarded["NO_CANONICAL_OWNER"] += 1
         for identity, production in sorted(owners.items()):
+            if force and (
+                identity in completed or (origins and production["origen_fenix"] not in origins)
+            ):
+                continue
             if positions is not None:
                 positions[identity] = (
                     production.get("origen_fenix") or production.get("linea") or identity,
@@ -190,11 +200,23 @@ def recover_closures(
                 telemetry["examined"] += 1
             chunk = _clip(production, start, end, end)
             if chunk is None:
+                if force:
+                    discarded["INVALID_CUT"] += 1
                 continue
             window = Window(identity, "HOUR", start, end, chunk.cutoff)
             scope = scopes.get(window.identity)
             result = results.get(window.identity)
             if result and result.get("vigente") is False:
+                continue
+            if force:
+                try:
+                    prepare(start, chunk.cutoff, origin=production["origen_fenix"])
+                except (EvidenceBytesMismatch, EvidenceFragmentMissing, FileNotFoundError):
+                    discarded["MISSING_HISTORY"] += 1
+                    continue
+                candidates.append(
+                    [identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()]
+                )
                 continue
             reasons = reason_names((scope or {}).get("reason_code") or (result or {}).get("motivo"))
             revised = (
@@ -211,15 +233,9 @@ def recover_closures(
                     or (scope["estado"] == "READY" and scope["period_end"] == chunk.cutoff)
                 )
             )
-            if complete and not revised and not force:
+            if complete and not revised:
                 if telemetry is not None:
                     discarded["ALREADY_CLOSED"] += 1
-                continue
-            if force:
-                prepare(start, chunk.cutoff, origin=production["origen_fenix"])
-                candidates.append(
-                    [identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()]
-                )
                 continue
             if (
                 result is not None

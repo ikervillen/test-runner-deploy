@@ -744,6 +744,7 @@ def _score_job(payload: dict) -> dict:
                 pending=pending,
                 preserve_closed=preserve_closed,
                 previous_scores=payload["previous_scores"],
+                forced_ids=payload.get("forced_ids", ()),
                 old_tables=payload["old_tables"],
                 last_discovery=payload["last_discovery"],
                 windows=payload.get("windows"),
@@ -852,6 +853,7 @@ def _score_production(
     score_policy=None,
     score_root=None,
     policy_cutoff=None,
+    forced_ids=(),
     production_clock,
     windows_timing,
 ):
@@ -864,11 +866,20 @@ def _score_production(
     config_cache = {}
     for w in windows:
         clock = _Stopwatch()
-        with clock.stage("mia_bases"):
-            m = prepared.mia(w)
-        tables.setdefault("inspection_bases", []).extend(m["inspection_bases"])
-        tables.setdefault("mia_window_exposures", []).append(m["exposure"])
-        tables.setdefault("mia_window_bases", []).extend(m["amounts"])
+        fresh = w.identity in forced_ids
+        unavailable = {}
+        try:
+            with clock.stage("mia_bases"):
+                m = prepared.mia(w, fresh=True) if fresh else prepared.mia(w)
+        except IntegrityError as exc:
+            if not fresh:
+                raise
+            unavailable["MIA"] = exc.code if isinstance(exc, PendingBasis) else "MIA_BASIS_INVALID"
+            m = mia_bases([], [], w)
+        else:
+            tables.setdefault("inspection_bases", []).extend(m["inspection_bases"])
+            tables.setdefault("mia_window_exposures", []).append(m["exposure"])
+            tables.setdefault("mia_window_bases", []).extend(m["amounts"])
         ar_pending_reason = "ASSIGNED_CAPACITY_PENDING"
         try:
             with clock.stage("ar_bases"):
@@ -883,14 +894,26 @@ def _score_production(
         except PendingBasis as exc:
             a = None
             ar_pending_reason = exc.code
+        except IntegrityError:
+            if not fresh:
+                raise
+            # Conflicting accepted capacity invalidates AR only. Never credit a zero.
+            a = None
+            ar_pending_reason = "AR_BASIS_INVALID"
         if a:
             tables.setdefault("ar_window_exposures", []).append(a["exposure"])
             tables.setdefault("ar_window_bases", []).extend(a["amounts"])
-        with clock.stage("zc_bases"):
-            z = zc_bases(tables["zc_observations"], w, by_zc[p["id_produccion"]])
+        try:
+            with clock.stage("zc_bases"):
+                z = zc_bases(tables["zc_observations"], w, by_zc[p["id_produccion"]])
+        except IntegrityError as exc:
+            if not fresh:
+                raise
+            unavailable["ZC"] = exc.code if isinstance(exc, PendingBasis) else "ZC_BASIS_INVALID"
+            z = []
         tables.setdefault("zc_window_bases", []).extend(z)
         with clock.stage("coverage"):
-            previous_score = previous_scores.get(w.identity)
+            previous_score = None if fresh else previous_scores.get(w.identity)
             accepted_ar = bool(
                 previous_score
                 and previous_score["corte"] == w.cutoff
@@ -903,6 +926,8 @@ def _score_production(
                 if live_mia
                 else None
             )
+            if component_coverage is not None:
+                component_coverage.update(unavailable)
             if component_coverage is not None and w.cutoff < w.end:
                 assigned_zc = by_zc[p["id_produccion"]]
                 zc_facts = [
@@ -961,9 +986,13 @@ def _score_production(
                     ar_pending_reason=ar_pending_reason,
                     live_mia=live_mia,
                     component_coverage=component_coverage,
-                    retry_inputs=old_tables.get("retry_inputs", {}).get(w.identity),
+                    retry_inputs=None
+                    if fresh
+                    else old_tables.get("retry_inputs", {}).get(w.identity),
                     previous_score=previous_score,
-                    previous_components=old_tables.get("quality_score_components", ()),
+                    previous_components=()
+                    if fresh
+                    else old_tables.get("quality_score_components", ()),
                     provisional_mia=bool(
                         component_coverage
                         and component_coverage.get("MIA") == "MIA_SOURCE_COVERAGE_PENDING"
@@ -1164,7 +1193,9 @@ def _retry_bases(previous, old, scores, remaining, decoded):
         tables.setdefault("retry_inputs", {})[identity] = rows
 
 
-def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_before=None):
+def _shared_history(
+    previous, windows, max_rows, *, clock, decoded, recovered_before=None, forced_ids=()
+):
     """Load only selected windows from the current publication."""
     import pyarrow as pa
     import pyarrow.dataset as ds
@@ -1209,7 +1240,7 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_be
             window.identity: window
             for group in windows.values()
             for window in group
-            if window.start < recovered_before
+            if window.start < recovered_before or window.identity in forced_ids
         }
         if recovering:
             starts = [window.start for window in recovering.values()]
@@ -1219,7 +1250,12 @@ def _shared_history(previous, windows, max_rows, *, clock, decoded, recovered_be
                 {key: window.production_id for key, window in recovering.items()},
                 pruning=(("inicio", ">=", min(starts)), ("inicio", "<=", max(starts))),
             )
-    wanted = {window_key(w.key): w for group in windows.values() for w in group}
+    wanted = {
+        window_key(w.key): w
+        for group in windows.values()
+        for w in group
+        if w.identity not in forced_ids
+    }
     if wanted:
         cutoffs = sorted({w.cutoff for w in wanted.values()})
         load(
@@ -1748,6 +1784,23 @@ def build(
             copied_until=copied_until,
         )
     )
+    page = getattr(snapshot, "document", {}).get("force_score_recalc", {})
+    forced = {
+        Window(
+            owner,
+            "HOUR",
+            datetime.fromisoformat(start),
+            datetime.fromisoformat(end),
+            datetime.fromisoformat(cut),
+        ).identity: row
+        for row in page.get("targets", ())
+        for owner, start, end, cut in (row,)
+    }
+    if page and "hours" in page:
+        from .force_recalc import missing_owners
+
+        score_stats["forced_ready"] = []
+        score_stats["forced_missing"] = missing_owners(page, prods)
     if current_slot_seconds is not None:
         hour_plan = lanes.current_slot(prods, cutoff, current_slot_seconds)
         if lane == "live" and mia_reference_mode == "live" and isinstance(snapshot, Evidence):
@@ -2132,6 +2185,9 @@ def build(
                 payload.update(score_policy=score_policy, score_root=score_root)
             if hour_plan is not None:
                 payload["windows"] = score_windows[production["id_produccion"]]
+                payload["forced_ids"] = {
+                    w.identity for w in payload["windows"] if w.identity in forced
+                }
                 changes = snapshot.manifest.get("ar_scope_changes", {})
                 payload["ar_scope_changes"] = {
                     window.identity for window in payload["windows"] if window.identity in changes
@@ -2190,6 +2246,18 @@ def build(
                 for row in result["reference"][key]:
                     _store_row(store, name, identity, row)
             scope_rows.extend(result["scope_rows"])
+            # Only rows emitted by this build count, never an old official score or
+            # a scheduled hour dropped during fragment materialization.
+            if forced:
+                for score in result["tables"].get("quality_scores", ()):
+                    target = forced.get(score["id_resultado"])
+                    if (
+                        target
+                        and score["corte"].isoformat() == target[3]
+                        and has_official_total(score["formula_version"])
+                        and score["estado_interpretacion"] != "partial"
+                    ):
+                        score_stats["forced_ready"].append(target)
             for name, rows in result["tables"].items():
                 for row in rows:
                     _store_row(store, name, row.get("id_produccion") or identity, row)
@@ -2212,6 +2280,7 @@ def build(
                             clock=history_clock,
                             decoded=history_decoded,
                             recovered_before=lanes.hour_holding(cutoff)[0],
+                            forced_ids=forced,
                         )
                     except _SharedHistoryBudget:
                         shared_history_fallback = True

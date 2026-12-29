@@ -312,12 +312,24 @@ class Worker:
             and result.get("status") in {"PUBLISHED", "UNCHANGED"}
             and result.get("publication_id")
         ):
-            from .force_recalc import progress_path
+            from .force_recalc import acknowledge, load_progress, progress_path, read_request
 
-            atomic_json(
-                progress_path(self.root),
-                {key: force_progress[key] for key in force_progress if key != "selected"},
-            )
+            request = read_request(self.storage.exchange)
+            if (
+                request
+                and request["request_id"] == force_progress["request_id"]
+                and "previous" in force_progress
+            ):
+                progress = load_progress(self.root, request)
+                incremental = result.get("incremental", {})
+                advanced = acknowledge(
+                    progress,
+                    force_progress,
+                    incremental.get("forced_ready", []),
+                    incremental.get("forced_missing", []),
+                )
+                if advanced != progress:
+                    atomic_json(progress_path(self.root), advanced)
         sources = evidence.document.get("sources") or []
         result.update(
             silver_publication_id=sources[0] if sources else None,
