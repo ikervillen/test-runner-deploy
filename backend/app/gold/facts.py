@@ -17,6 +17,7 @@ def mia(family: str, rows: list[dict], attribution: Attribution) -> tuple[list[d
                 {
                     **decision,
                     "origin": row["origen_fenix"],
+                    "ramal": row.get("LINEA"),
                     "period_start": start,
                     "period_end": end,
                 }
@@ -89,6 +90,7 @@ def ar(
                 {
                     **decision,
                     "origin": row["origen_fenix"],
+                    "codigo_modelo_botella": row.get("MODELO"),
                     "period_start": stamp(row["FECHA_ON"]),
                     "period_end": stamp(row["FECHA_OFF"]),
                 }

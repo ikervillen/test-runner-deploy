@@ -781,3 +781,74 @@ def test_open_hour_keeps_latest_credited_ten_minute_cut(monkeypatch):
     assert _accredited_open_cut(snapshot, position, chunk, [], 600).cutoff == latest
     unaligned = HourChunk("p", START, chunk.end, latest + timedelta(minutes=5))
     assert _accredited_open_cut(snapshot, position, unaligned, [], 600).cutoff == latest
+
+
+def test_local_coverage_scopes_auxiliary_blocks_to_model_branch_and_interval(monkeypatch):
+    from app.gold.facts import ar, mia
+    from app.gold.independent_inputs import ar_review_intervals
+    from app.gold.pipeline import _component_coverage, _pending_scope_rows, _scope_mia_issues
+
+    monkeypatch.delenv("FENIX_LIVE_T0", raising=False)
+    prod = dict(origen_fenix="origin", id_produccion="p", codigo_modelo_botella=" 001/A ")
+    end = START + STEP
+    win = Window("p", "HOUR", START, end, end)
+    event = dict(origen_fenix="origin", MODELO="001/B", FECHA_ON=START.isoformat(), FECHA_OFF=None)
+    ar_row = dict(
+        source="LISTA_AR",
+        origin="origin",
+        estado="READY",
+        ar_event_source=True,
+        ar_review_intervals=ar_review_intervals([{"payload": event}], "origin"),
+    )
+    rows = [
+        dict(
+            source=f,
+            origin="origin",
+            estado="READY",
+            slot_seconds=600,
+            confirmed_slots=[slot_number(end, 600)],
+        )
+        for f in (FAMILY, "LISTA_RECH", "CONT_ZC")
+    ]
+    evidence = SimpleNamespace(manifest={"coverage": [ar_row, *rows]}, publication_id="pin")
+    admin = [
+        dict(source=f, origin="origin", estado="WAITING_DEPENDENCY", reason_code="SOURCE_REVIEW")
+        for f in (FAMILY, "LISTA_AR")
+    ]
+    attribution = SimpleNamespace(
+        targets=lambda family, row: (
+            [],
+            dict(
+                source=family,
+                estado="WAITING_DEPENDENCY",
+                reason_code="SOURCE_REVIEW",
+                source_id="fact",
+            ),
+        )
+    )
+    _, ar_issues = ar([event], attribution, [], [], [], [], [])
+    _, issues = mia(
+        FAMILY, [dict(origen_fenix="origin", LINEA=3, FECHA=end.isoformat())], attribution
+    )
+    branch = dict(id_produccion="other", vigente_desde=START, vigente_hasta=end)
+    _scope_mia_issues(issues, {("origin", 3): [dict(branch, vigente_hasta=START)]})
+    assert "id_produccion" not in issues[0]
+    _scope_mia_issues(issues, {("origin", 3): [branch]})
+    assert issues[0]["id_produccion"] == "other"
+    saved = _pending_scope_rows(issues, evidence, end)[0]
+    assert (saved["period_start"], saved["period_end"]) == (START, end)
+    assert not _component_coverage(evidence, prod, win, admin + ar_issues + issues)
+    assert _component_coverage(evidence, prod, win, [dict(issues[0], id_produccion="p")]) == {
+        "MIA": "MIA_SOURCE_COVERAGE_PENDING"
+    }
+    for model in ("001/B", None):
+        matching = dict(prod, codigo_modelo_botella=model)
+        assert _component_coverage(evidence, matching, win, []) == {
+            "AR": "AR_SOURCE_COVERAGE_PENDING"
+        }
+    ar_row["ar_review_intervals"] = []
+    assert _component_coverage(
+        evidence, prod, win, [dict(ar_issues[0], codigo_modelo_botella="001/A")]
+    ) == {"AR": "AR_SOURCE_COVERAGE_PENDING"}
+    rows[0]["confirmed_slots"] = []
+    assert _component_coverage(evidence, prod, win, admin) == {"MIA": "MIA_SOURCE_COVERAGE_PENDING"}

@@ -78,6 +78,13 @@ def _unique(name, rows):
     return [r for _, r in sorted(result.items(), key=lambda kv: repr(kv[0]))]
 
 
+def _same_model(production, model):
+    # Same key as Silver ar_productions. Missing model information cannot
+    # rule out an event, including reviews pinned before models were recorded.
+    code = production.get("codigo_modelo_botella")
+    return not model or not code or code.strip() == model.strip()
+
+
 def _coverage_ready(
     snapshot, p, window, pending, required=None, *, diagnostics=None, accepted_ar=False
 ):
@@ -150,7 +157,8 @@ def _coverage_ready(
                 and not any(
                     (left is None or context.stamp(left) < coverage_window.cutoff)
                     and (right is None or context.stamp(right) > coverage_window.start)
-                    for left, right in r.get("ar_review_intervals", ())
+                    for left, right, *model in r.get("ar_review_intervals", ())
+                    if not model or _same_model(p, model[0])
                 )
                 for r in matching
             ):
@@ -199,15 +207,15 @@ def _coverage_ready(
             continue
         if r.get("estado") == "READY":
             continue
+        if r["source"] == "LISTA_AR" and not _same_model(p, r.get("codigo_modelo_botella")):
+            continue
         left, right = r.get("period_start"), r.get("period_end")
         if (
             left is None
             and right is None
             and not r.get("source_id")
-            and not r.get("id_produccion")
-            and r.get("source") in local_proofs
-            and r.get("estado") == "WAITING_INPUT"
-            and not r.get("reason_code")
+            and r["source"] in local_proofs
+            and (not r.get("id_produccion") or r.get("estado") == "WAITING_INPUT")
         ):
             continue
         if left and context.stamp(left) >= coverage_window.cutoff:
@@ -462,6 +470,21 @@ def _fact_window(spans):
     )
 
 
+def _scope_mia_issues(issues, assignments):
+    """Narrow a blocker only when one confirmed ZF assignment covers the entire sample."""
+    for issue in issues:
+        if issue.get("ramal") is None:
+            continue
+        owners = {
+            row["id_produccion"]
+            for row in assignments.get((issue["origin"], issue["ramal"]), ())
+            if row["vigente_desde"] <= issue["period_start"]
+            and (row["vigente_hasta"] is None or row["vigente_hasta"] >= issue["period_end"])
+        }
+        if len(owners) == 1:
+            issue["id_produccion"] = owners.pop()
+
+
 def _spill_facts(
     reader,
     tables,
@@ -482,6 +505,10 @@ def _spill_facts(
     def wanted(production_id: str) -> bool:
         return only_ids is None or production_id in only_ids
 
+    branches = defaultdict(list)
+    for assignment in tables["production_assignments"]:
+        if assignment["zona"] == "ZF" and assignment["estado_asignacion"] == "CONFIRMED":
+            branches[assignment["origen_fenix"], assignment["ramal"]].append(assignment)
     window = current_window or _fact_window(spans)
     for target, family in (("mia_rejections", "LISTA_DEFECTOS"), ("mia_inspections", "LISTA_RECH")):
         for batch in reader.batches(family, window=window):
@@ -499,6 +526,7 @@ def _spill_facts(
                     row,
                     key=tuple(row[k] for k in KEYS[target]),
                 )
+            _scope_mia_issues(issues, branches)
             pending.extend(issues)
     for batch in reader.batches("LISTA_AR", window=window):
         rows, issues = facts.ar(
@@ -983,8 +1011,8 @@ def _pending_scope_rows(pending, snapshot, last_discovery):
             p.get("id_produccion"),
             p["source"],
             p.get("origin"),
-            None,
-            None,
+            p.get("period_start"),
+            p.get("period_end"),
             p["estado"],
             p.get("reason_code"),
             p.get("source_id", snapshot.publication_id),

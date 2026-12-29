@@ -90,8 +90,8 @@ def ar_review_intervals(cases, origin):
             if source is None and origins and None not in origins and origin not in origins:
                 continue
             if row.get("FECHA_ON"):
-                spans.add((row["FECHA_ON"], row.get("FECHA_OFF")))
-    return sorted(spans, key=lambda span: (span[0] or "", span[1] or ""))
+                spans.add((row["FECHA_ON"], row.get("FECHA_OFF"), row.get("MODELO")))
+    return sorted(spans, key=lambda span: tuple(value or "" for value in span))
 
 
 def ar_reference_controls(manifest):
