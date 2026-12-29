@@ -96,6 +96,7 @@ def recover_closures(
     telemetry=None,
     positions=None,
     newest_first=False,
+    force=False,
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
@@ -210,9 +211,15 @@ def recover_closures(
                     or (scope["estado"] == "READY" and scope["period_end"] == chunk.cutoff)
                 )
             )
-            if complete and not revised:
+            if complete and not revised and not force:
                 if telemetry is not None:
                     discarded["ALREADY_CLOSED"] += 1
+                continue
+            if force:
+                prepare(start, chunk.cutoff, origin=production["origen_fenix"])
+                candidates.append(
+                    [identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()]
+                )
                 continue
             if (
                 result is not None

@@ -305,6 +305,19 @@ class Worker:
         if recovered is not None:
             result["recovered_publication_id"] = recovered
             result["recovery_seconds"] = round(began_export - started, 3)
+        force_progress = evidence.document.get("force_score_recalc")
+        if (
+            self.lane == "live"
+            and force_progress
+            and result.get("status") in {"PUBLISHED", "UNCHANGED"}
+            and result.get("publication_id")
+        ):
+            from .force_recalc import progress_path
+
+            atomic_json(
+                progress_path(self.root),
+                {key: force_progress[key] for key in force_progress if key != "selected"},
+            )
         sources = evidence.document.get("sources") or []
         result.update(
             silver_publication_id=sources[0] if sources else None,

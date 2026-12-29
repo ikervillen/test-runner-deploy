@@ -505,9 +505,12 @@ def export(
                 or previous.document.get("score_rule") != SCORE_RULE
             )
         )
+        from .force_recalc import pending as force_score_pending
+
         if (
             same_inputs
             and not resume_legacy
+            and not force_score_pending(storage.exchange, storage.gold)
             and not any(
                 previous.document.get(key)
                 for key in ("more_hourly_revisions", "older_retry_scan", "priority_retry_scan")
@@ -1361,6 +1364,42 @@ def export(
                 else:
                     priority = _newest_closures(retries)[:budget]
                 doc["retry_closures"] = priority
+                from .force_recalc import load_progress, read_request, select_hours
+
+                force_request = read_request(storage.exchange)
+                if force_request is not None:
+                    force_progress = load_progress(storage.gold, force_request)
+                    if not force_progress.get("complete"):
+                        forced, next_force = select_hours(
+                            visible,
+                            coverage,
+                            force_request,
+                            force_progress,
+                            prepare=observed.prepare,
+                            dependency_changed=dependency_changed,
+                            observed_changes=observed_changes,
+                            has_observations=observed.observable_components,
+                            first_hour=first_hour,
+                            last_cycle_seconds=last_cycle_seconds,
+                            budget_rows=policy.read_max_rows,
+                        )
+                        scheduled = {(row[0], row[1]) for row in forced}
+                        merged = list(forced)
+                        for row in priority:
+                            if (row[0], row[1]) not in scheduled:
+                                merged.append(row)
+                                scheduled.add((row[0], row[1]))
+                        priority = merged[: max(budget, len(forced))]
+                        doc["retry_closures"] = priority
+                        doc["force_score_recalc"] = {**next_force, "selected": len(forced)}
+                        doc["recovery_scan"] = True
+                        if not next_force.get("complete"):
+                            doc["more_hourly_revisions"] = True
+                        recovery_stats["force_score_recalc"] = {
+                            "selected": len(forced),
+                            "complete": bool(next_force.get("complete")),
+                            "slice_start": next_force.get("slice_start"),
+                        }
                 deferred_retries = _newest_closures(retries, scheduled=priority)
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(

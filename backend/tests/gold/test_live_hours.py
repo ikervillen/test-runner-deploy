@@ -302,6 +302,8 @@ def test_recovery_finds_missing_and_partial_canonical_hours_with_ar_still_blocke
     closed = {}
     assert not recover_closures(snapshot, coverage, (start, end), 100, telemetry=closed, **options)
     assert closed["silver"] == {}
+    forced = recover_closures(snapshot, coverage, (start, end), 100, force=True, **options)
+    assert forced == [["incoming", start.isoformat(), end.isoformat(), end.isoformat()]]
     assert (
         recover_closures(
             snapshot, coverage, (START, end), 100, after=[START.isoformat(), "outgoing"], **options
