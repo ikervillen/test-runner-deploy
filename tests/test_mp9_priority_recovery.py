@@ -207,9 +207,17 @@ def test_gold_productions_follow_the_reconciled_catalog(config, pipeline_config,
         publish_force_scores=False,
     )
     assert len(_captured_names(worker, "LISTA_RECH")) < 12
-    catalog = list(_catalog_by_root(worker).values())
+    catalog_by_root = _catalog_by_root(worker)
+    catalog = list(catalog_by_root.values())
     mp9 = _table(worker, "mp9_cambio_modelo")
     models = _table(worker, "sip_modelo")
+    # Gold marks a production CLOSED from catalog fecha_fin_zf; CI has no Gold checkout.
+    assert catalog_by_root[1561]["fecha_fin_zf"] == datetime(2026, 12, 23, 14, 7)
+    assert catalog_by_root[1562]["fecha_fin_zf"] == datetime(2026, 12, 23, 15, 7)
+    assert catalog_by_root[1563]["fecha_fin_zf"] is None
+    gold_context = GOLD_BACKEND / "app" / "gold" / "context.py"
+    if not gold_context.is_file():
+        return
     sys.path.insert(0, str(GOLD_BACKEND))
     from app.gold.context import productions
 
