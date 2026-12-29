@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import portalocker
 
 from .common import CaptureError, ConfigurationError, IntegrityError, canonical, digest
+from .live_epoch import BOOTSTRAP
 from .pipeline_intake import Candidate, Intake, classify_name
 from .runtime import atomic_json
 from .sources import SILVER_EXPORTS, Snapshot, capture
@@ -24,6 +25,8 @@ ACTIVE_STATES = ("CAPTURED", "HANDLED", "WAITING_REVIEW", "WAITING_RETRY", "LOT_
 FORCE_START = datetime(2026, 12, 13, 0, 0, 0)
 FORCE_ASSOCIATIONS = "FENIX_FORCE_ASSOCIATION_RECALC"
 FORCE_REQUEST = "force_score_recalc.json"
+# MP9 is the source of truth; SIP snapshots are its required context.
+_PROJECTION_INPUTS = frozenset({"SIP_MODELO", "SIP_LINEA_ZF", "MP9_CAMBIO_MODELO"})
 
 
 def recovery_sources(root: Path, origins: tuple[str, ...]) -> tuple[tuple[str, Path], ...]:
@@ -58,7 +61,15 @@ def discover_recovery(sources) -> tuple[list[Candidate], list[dict]]:
                 candidates.append(candidate)
             if error:
                 errors.append(error)
-    candidates.sort(key=lambda item: (item.producer_time or "", item.origin, item.path.name))
+    # Daily/timed MP9 and SIP references must not wait behind earlier observation files.
+    candidates.sort(
+        key=lambda item: (
+            0 if item.family in BOOTSTRAP else 1,
+            item.producer_time or "",
+            item.origin,
+            item.path.name,
+        )
+    )
     return candidates, errors
 
 
@@ -201,6 +212,13 @@ def _pending_inputs(intake):
            ORDER BY family,origin,producer_time,rowid""",
         (FORCE_START.date().isoformat(),),
     ).fetchall()
+
+
+def _projection_blocked(intake):
+    return any(
+        family in _PROJECTION_INPUTS and state == "CAPTURED"
+        for family, _, _, state in _pending_inputs(intake)
+    )
 
 
 def _process_sources(worker, intake, batch):
@@ -376,6 +394,8 @@ def recover_history(
             started_turns = done_turns
             progressed = 0
             exhausted = False
+            derived_this_call = False
+            catalog_path = worker.storage.silver / worker.source.plant / "catalogo_producciones"
             recovery_root = Path(recovery_root).resolve()
             while True:
                 progressed = _capture_missing(
@@ -401,6 +421,16 @@ def recover_history(
                 report["turns"] = done_turns
                 exhausted = progressed < batch
                 pending_capture = any(row[3] == "CAPTURED" for row in _pending_inputs(intake))
+                projection_changed = any(processed.get(family, 0) for family in _PROJECTION_INPUTS)
+                if not _projection_blocked(intake) and (
+                    projection_changed or not catalog_path.exists()
+                ):
+                    # Catalog and ramal assignments follow MP9 immediately; observation
+                    # backlog must not delay that projection.
+                    report["derived_pending"] = _process_derived(
+                        worker, intake, _mandatory_window(worker)
+                    )
+                    derived_this_call = True
                 intake.set(
                     SETTING,
                     canonical(
@@ -425,12 +455,14 @@ def recover_history(
             report["sources_complete"] = not (
                 not exhausted or errors or report["failed"] or report["pending_files"]
             )
-            if exhausted and not report["pending_files"]:
+            if not _projection_blocked(intake):
                 window = _mandatory_window(worker)
-                report["derived_pending"] = _process_derived(worker, intake, window)
-                if publish_force_scores:
+                if not derived_this_call or report["sources_complete"]:
+                    report["derived_pending"] = _process_derived(worker, intake, window)
+                if exhausted and not report["pending_files"] and publish_force_scores:
                     report["force_score_recalc"] = _publish_force_scores(worker, window)
-                report["complete"] = report["sources_complete"] and not report["derived_pending"]
+                if report["sources_complete"]:
+                    report["complete"] = not report["derived_pending"]
             intake.set(
                 SETTING,
                 canonical(

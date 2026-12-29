@@ -38,6 +38,12 @@ from .sources import SILVER_EXPORTS
 from .workers import PHASES, run_phase
 
 _LIVE_FIRST = (*LIVE_SLOT_FAMILIES, "LISTA_AR")
+_PRODUCTION_FIRST = (
+    "SIP_MODELO",
+    "MP9_CAMBIO_MODELO",
+    "CATALOGO_PRODUCCIONES",
+    "ASIGNACION_PRODUCCION_RAMAL",
+)
 
 # Exact contract registry of fea4e490, before the additive MIA catalog change.
 _PRE_MIA_CONTRACTS = "c11c125685a7c2f6e21701d458461d19050dfe96562f15568002fa87b67992e2"
@@ -888,9 +894,11 @@ class PipelineWorker:
                             and cfg.processing_window
                             == (window.start.isoformat(), window.end.isoformat())
                         )
+                        production_reference = self.lane == "live" and family in _PRODUCTION_FIRST
                         ready.append(
                             (
                                 not (self.lane == "history" and cfg.scheduled_lot_attempt),
+                                not bool(production_reference),
                                 not bool(current_operational),
                                 not (overdue >= self.policy.latency_seconds),
                                 not bool(cfg.intake_ids),

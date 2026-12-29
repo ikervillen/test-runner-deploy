@@ -508,9 +508,10 @@ class Intake:
             else:
                 tier = "current" if window and window.contains(item.clock) else "unseen"
             daily_reference = item.producer_time is None or "T" not in item.producer_time
+            production_reference = item.family == "MP9_CAMBIO_MODELO"
             if (
                 item.family in BOOTSTRAP
-                and daily_reference
+                and (daily_reference or production_reference)
                 and (known[str(item.path)] is None or item.audit)
             ):
                 tier = "reference"
