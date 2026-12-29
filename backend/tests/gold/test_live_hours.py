@@ -31,6 +31,71 @@ def prod(identity, finish=None):
     )
 
 
+def test_recovery_merges_ar_and_pending_newest_first_and_pages_through_shift_boundary():
+    from app.gold.independent_inputs import _newest_closures, _recovery_page
+
+    def closure(identity, hours):
+        left = START - timedelta(hours=hours)
+        right = left + timedelta(hours=1)
+        return [identity, left.isoformat(), right.isoformat(), right.isoformat()]
+
+    pending = [closure("b", 9), closure("a", 9), closure("c", 17)]
+    revised = [closure("b", 9), closure("a", 8)]
+    rows = _newest_closures([*pending, *revised])
+    assert rows == [revised[1], pending[1], pending[0], pending[2]]
+    page, after = _recovery_page(rows, 2)
+    assert _newest_closures([*pending, *revised], after=after) == rows[2:]
+    assert _newest_closures(pending, scheduled=page) == rows[2:]
+    # The hour just outside the dashboard must not wait for the T0 sweep.
+    old = START - timedelta(days=2)
+    exhausted = dict(
+        start=old.isoformat(), before=old.isoformat(), end=(START - timedelta(hours=1)).isoformat()
+    )
+    state, bounds = priority_band(
+        exhausted,
+        first_hour=old,
+        current_hour=START,
+        previous_cut=START,
+        cutoff=START + timedelta(minutes=10),
+        slot_seconds=600,
+        changed=True,
+    )
+    assert state["end"] == START.isoformat()
+    assert bounds[1] == START and "after" not in state
+
+
+def test_recovery_only_page_skips_the_final_live_close_but_keeps_real_revisions():
+    snapshot = FixtureSnapshot(
+        {
+            "productions": [prod("complete"), prod("waiting")],
+            "publication_scope_status": [
+                scope("complete", END),
+                scope("waiting", END, "AR_SOURCE_COVERAGE_PENDING"),
+            ],
+        }
+    )
+    coverage = [dict(source="LISTA_AR", origin="AV31", estado="READY")]
+    closed = []
+    assert (
+        retry_closures(snapshot, coverage, END, 100, closed=closed, ar_only=True, same_cut=True)
+        == []
+    )
+    assert closed == [scope("complete", END)["scope_id"]]
+    closed.clear()
+    rows = retry_closures(
+        snapshot,
+        coverage,
+        END,
+        100,
+        closed=closed,
+        ar_only=True,
+        same_cut=True,
+        ar_changed=lambda row, _: row["id_produccion"] == "complete",
+    )
+    assert [r[0] for r in rows] == ["complete"]
+    assert not closed
+
+
 def scope(identity, cutoff, reason=None):
     return dict(
         scope_id=Window(identity, "HOUR", START, END, cutoff).identity,

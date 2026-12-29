@@ -64,8 +64,9 @@ def priority_band(state, *, first_hour, current_hour, previous_cut, cutoff, slot
         outage_start = max(first_hour, hour_holding(previous_cut)[0])
         if outage_start < current_hour:
             state = {"start": outage_start.isoformat(), "end": current_hour.isoformat()}
-    if not state:
-        # On upgrade, the jump may already have been acknowledged by the old worker.
+    # The hour leaving the dashboard becomes the head of the previous shifts.
+    # The independent T0 cursor is never moved by this rolling band.
+    if not state or datetime.fromisoformat(state["end"]) < current_hour:
         state = {
             "start": max(first_hour, current_hour - timedelta(hours=48)).isoformat(),
             "end": current_hour.isoformat(),
@@ -357,6 +358,7 @@ def retry_closures(
     older=None,
     ar_only=False,
     ar_observed=None,
+    same_cut=False,
 ):
     from .pipeline import LIVE_FAMILIES, MIA_FAMILIES, _component_coverage
 
@@ -442,12 +444,19 @@ def retry_closures(
         ):
             continue
         revised = ar_changed(row, window) if ar_changed else False
-        if ar_only and not revised:
-            continue
-        if not revised and row["period_end"] == chunk.cutoff and not coverage_reasons:
-            if closed is not None and row["estado"] == "READY":
-                closed.append(window.identity)
-            continue
+        if not revised:
+            # Recovery-only pages need not score the final Live boundary
+            # again. A new pin can still contain a real MIA/ZC correction.
+            if row["period_end"] == chunk.cutoff and not coverage_reasons:
+                if (
+                    closed is not None
+                    and row["estado"] == "READY"
+                    and (not ar_only or (same_cut and left == start))
+                ):
+                    closed.append(window.identity)
+                continue
+            if ar_only:
+                continue
         if prepare is not None:
             prepare(window.start, window.cutoff, origin=production["origen_fenix"])
         required = LIVE_FAMILIES
