@@ -997,7 +997,8 @@ def main(argv=None):
                     include_live_sources=not args.skip_live_sources,
                     turns=args.turns,
                 )
-            )
+            ),
+            flush=True,
         )
     else:
         print(canonical(worker.health()))

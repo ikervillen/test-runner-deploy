@@ -838,10 +838,32 @@ if ($LiveFlowOnly) {
             if ($RecoverDanta) {
                 Invoke-Docker stop --time ([int]$site.drain_seconds) $workers['ingesta-live'].Id
                 Assert-GoldVolumeIdle $goldVolume
-                Write-Output 'DANTA: importando CSV y solicitando el recalculo desde el 13/12/2026.'
-                Invoke-Docker compose -p $project -f $candidate run --rm -T --no-deps --pull never `
-                    --entrypoint python ingesta-live -B -m ingesta_delta_lake.pipeline_runtime recover `
-                    @recoveryArgs --recovery-root $dantaRoot
+                Write-Output 'DANTA: importando CSV historicos por lotes, sin esperas de estabilidad.'
+                $dantaTurn = 0
+                while ($true) {
+                    $dantaTurn++
+                    $raw = Invoke-Docker compose -p $project -f $candidate run --rm -T --no-deps --pull never `
+                        --entrypoint python ingesta-live -B -u -m ingesta_delta_lake.pipeline_runtime recover `
+                        @recoveryArgs --recovery-root $dantaRoot --turns 32
+                    $line = @($raw | Where-Object { $_ -match '^\{' }) | Select-Object -Last 1
+                    if (-not $line) { throw 'DANTA no devolvio el informe de recuperacion.' }
+                    $report = $line | ConvertFrom-Json
+                    Write-Output ("DANTA lote {0}: captured={1} pending={2} sources_complete={3}" -f `
+                        $dantaTurn, $report.captured, $report.pending_files, $report.sources_complete)
+                    if ($report.sources_complete) { break }
+                    $processed = 0
+                    if ($report.processed) {
+                        $processed = @($report.processed.PSObject.Properties | ForEach-Object { [int]$_.Value } |
+                            Measure-Object -Sum).Sum
+                    }
+                    if (-not $report.captured -and -not $processed) {
+                        throw 'DANTA no avanzo en este lote y no se puede reanudar sin perder el corte.'
+                    }
+                    Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
+                        --wait --wait-timeout 360 --timeout ([int]$site.drain_seconds) ingesta-live
+                    Invoke-Docker compose -p $project -f $candidate stop --timeout ([int]$site.drain_seconds) ingesta-live
+                    $workers['ingesta-live'] = Get-Worker 'ingesta-live' -AllowStopped
+                }
             }
             Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
                 --wait --wait-timeout 360 --timeout ([int]$site.drain_seconds) ingesta-live
