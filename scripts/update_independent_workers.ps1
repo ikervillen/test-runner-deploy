@@ -8,6 +8,7 @@ param(
     [switch]$ApplicationLive,
     [switch]$IncludeIngestion,
     [switch]$CleanupBeforeLive,
+    [switch]$RecoverDanta,
     [switch]$CorporateLan,
     [switch]$FrontendOnly,
     [switch]$ApplicationOnly,
@@ -34,6 +35,9 @@ if (-not $context) { throw 'No se ha configurado el contexto Docker.' }
 $project = $profile.project
 if ($FreshLive -and -not $LiveFlowOnly) { throw 'FreshLive requiere LiveFlowOnly.' }
 if ($IncludeIngestion -and -not $ApplicationLive) { throw 'IncludeIngestion requiere ApplicationLive.' }
+if ($RecoverDanta -and (!$ApplicationLive -or !$IncludeIngestion -or $CleanupBeforeLive)) {
+    throw 'DANTA requiere Live completo sin limpieza.'
+}
 if ($CleanupBeforeLive -and -not ($ApplicationLive -and $IncludeIngestion)) {
     throw 'CleanupBeforeLive requiere el despliegue Live completo.'
 }
@@ -578,6 +582,20 @@ if ($ApplicationLive) {
         throw 'Ingesta no pertenece a la misma generación Live.'
     }
     if ($IncludeIngestion) {
+        if ($RecoverDanta) {
+            $ingestion = $compose.services.'ingesta-live'
+            $inputMount = @($ingestion.volumes | Where-Object {
+                $_.type -eq 'bind' -and $_.target -ceq $profile.input_target -and $_.read_only
+            })
+            $liveArgs = @($ingestion.command)
+            if ($inputMount.Count -ne 1 -or $liveArgs[0] -cne 'worker' -or
+                $liveArgs -cnotcontains '--source' -or $liveArgs -cnotcontains '--pipelines' -or
+                $liveArgs -cnotcontains '--lane' -or $liveArgs -cnotcontains 'live') {
+                throw 'No se ha acreditado el montaje de entrada o el comando de Ingesta Live.'
+            }
+            $dantaRoot = "$($profile.input_target)/DANTA"
+            $recoveryArgs = @($liveArgs | Select-Object -Skip 1)
+        }
         $ingestionEnv = $compose.services.'ingesta-live'.environment
         $ingestionEnv | Add-Member -NotePropertyName FENIX_RELEASE -NotePropertyValue 'off' -Force
         $ingestionEnv | Add-Member -NotePropertyName FENIX_HISTORY_ENABLED -NotePropertyValue '0' -Force
@@ -777,6 +795,12 @@ if ($LiveFlowOnly) {
     $writerCutover = $false
     $writerStopped = $false
     $ingestionUpdated = $false
+    if ($RecoverDanta) {
+        # Validate the actual read-only bind before draining either writer.
+        Invoke-Docker compose -p $project -f $candidate run --rm -T --no-deps --pull never `
+            --entrypoint python ingesta-live -B -c `
+            'import os,sys;sys.exit(0 if os.path.isdir(sys.argv[1]) else 1)' $dantaRoot
+    }
     $cleanupPending = [bool]$CleanupBeforeLive
     try {
         if ($recoveryWriter) {
@@ -811,6 +835,14 @@ if ($LiveFlowOnly) {
         if ($pendingGold) { Write-Output "Gold reanudara la publicacion pendiente $pendingGold." }
         if ($IncludeIngestion) {
             $ingestionUpdated = $true
+            if ($RecoverDanta) {
+                Invoke-Docker stop --time ([int]$site.drain_seconds) $workers['ingesta-live'].Id
+                Assert-GoldVolumeIdle $goldVolume
+                Write-Output 'DANTA: importando CSV y solicitando el recalculo desde el 13/12/2026.'
+                Invoke-Docker compose -p $project -f $candidate run --rm -T --no-deps --pull never `
+                    --entrypoint python ingesta-live -B -m ingesta_delta_lake.pipeline_runtime recover `
+                    @recoveryArgs --recovery-root $dantaRoot
+            }
             Invoke-Docker compose -p $project -f $candidate up -d --no-deps --no-build --pull never `
                 --wait --wait-timeout 360 --timeout ([int]$site.drain_seconds) ingesta-live
         }
