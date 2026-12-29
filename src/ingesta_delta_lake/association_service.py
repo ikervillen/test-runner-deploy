@@ -1,6 +1,7 @@
 """Publicar episodios revisados y un ledger reproducible, sin conectar todavía la app."""
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 
@@ -238,8 +239,10 @@ def _process(config, control, attempt, *, physical=False):
         old_registry = current_pub["registry"]
         if digest(old_registry) != current_pub["registry_hash"]:
             raise IntegrityError("Registro de decisiones de la publicación alterado")
+    force_recalc = os.environ.get("FENIX_FORCE_ASSOCIATION_RECALC") == "1"
     if (
-        prior_pub
+        not force_recalc
+        and prior_pub
         and prior_pub.get("input_fingerprint") == fingerprint
         and prior_pub.get("review_hash") == _review_hash(control)
         and prior_pub.get("assignment_hash") == a.content_hash(previous)

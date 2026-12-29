@@ -142,6 +142,9 @@ def test_new_mia_rule_acknowledged_once_on_identical_silver(config, foundation, 
     replay = run(config)
     assert replay["batch_id"] == next_run["batch_id"]
     assert replay["recomputed_source_rows"] == 0
+    monkeypatch.setenv("FENIX_FORCE_ASSOCIATION_RECALC", "1")
+    forced = run(config)
+    assert forced["recomputed_source_rows"] > 0
 
 
 def test_only_post_t0_mia_conflicts_can_leave_frozen_ledger(bundle, monkeypatch):

@@ -74,9 +74,18 @@ def test_recovery_ingests_historical_mp9_and_is_idempotent(config, pipeline_conf
     productions = [row for row in rows if row["ID"] == 1557]
     assert len(productions) == 1
     assert productions[0]["FECHA_OFF"] is not None
+    request = json.loads((worker.storage.exchange / "force_score_recalc.json").read_text())
+    assert request["start"] == "2026-12-13T00:00:00"
+    assert request["reuse_prior_results"] is False
+    assert request["origins"] == ["AV21"]
     second = recover_history(worker, tmp_path / "DANTA", include_live_sources=True)
     assert second["complete"] is True
     assert second["captured"] == 0
+    again_request = json.loads((worker.storage.exchange / "force_score_recalc.json").read_text())
+    assert again_request["start"] == request["start"]
+    assert again_request["reuse_prior_results"] is False
+    if again_request["end"] == request["end"]:
+        assert again_request["request_id"] == request["request_id"]
     again = DeltaTable(str(worker.storage.silver / live.plant / "mp9_cambio_modelo"))
     assert again.version() == table.version()
     assert len([row for row in again.to_pyarrow_table().to_pylist() if row["ID"] == 1557]) == 1

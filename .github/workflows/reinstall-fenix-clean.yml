@@ -7,7 +7,7 @@ permissions:
   contents: read
 
 env:
-  GOLD_CONTEXT_COMMIT: 0af4b9b9eb6905edd8a48efe3a9cdfad59683b7d
+  GOLD_CONTEXT_COMMIT: 43a212d328db14ca1824bbc86ffbd8fa40b2d9a6
   GOLD_SOURCE_COMMIT: ad88dc3d0bdedfbc4da3de06da74e3801b9b64f7
   FRONTEND_CONTEXT_COMMIT: 6dba0c1eec962606226578a5d2554fce51910cf5
 

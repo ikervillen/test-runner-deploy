@@ -9,16 +9,21 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import portalocker
 
-from .common import CaptureError, ConfigurationError, IntegrityError, canonical
+from .common import CaptureError, ConfigurationError, IntegrityError, canonical, digest
 from .pipeline_intake import Candidate, Intake, classify_name
+from .runtime import atomic_json
 from .sources import SILVER_EXPORTS, Snapshot, capture
 from .workers import PHASES, run_phase
 
 SETTING = "historical_recovery"
 ACTIVE_STATES = ("CAPTURED", "HANDLED", "WAITING_REVIEW", "WAITING_RETRY", "LOT_WAIT")
+FORCE_START = datetime(2026, 12, 13, 0, 0, 0)
+FORCE_ASSOCIATIONS = "FENIX_FORCE_ASSOCIATION_RECALC"
+FORCE_REQUEST = "force_score_recalc.json"
 
 
 def recovery_sources(root: Path, origins: tuple[str, ...]) -> tuple[tuple[str, Path], ...]:
@@ -178,24 +183,43 @@ def _process_sources(worker, intake, batch):
     return processed
 
 
-def _recovery_window(worker, candidates):
-    clocks = [item.clock for item in candidates if item.clock is not None]
-    if not clocks:
-        return None
-    start = worker.policy.source_window(min(clocks)).start.isoformat()
-    end = worker.policy.source_window(max(clocks)).end.isoformat()
-    return start, end
+def _mandatory_window(worker):
+    now = datetime.now(ZoneInfo(worker.policy.timezone)).replace(tzinfo=None)
+    end = worker.policy.source_window(now).end
+    return FORCE_START.isoformat(), end.isoformat()
+
+
+def _publish_force_scores(worker, window):
+    origins = [origin for origin, _ in worker.source.sources]
+    request = {
+        "schema": "force-score-recalc-v1",
+        "request_id": digest(["force-score-recalc-v1", window[0], window[1], origins]),
+        "start": window[0],
+        "end": window[1],
+        "origins": origins,
+        "reuse_prior_results": False,
+    }
+    atomic_json(worker.storage.exchange / FORCE_REQUEST, request)
+    return request
 
 
 def _process_derived(worker, intake, processing_window):
     pending = {}
-    for phase in PHASES:
-        for family in phase:
-            if family not in SILVER_EXPORTS:
-                window = processing_window if family == "ASIGNACION_PRODUCCION_RAMAL" else None
-                result = _run_family(worker, intake, family, (), window)
-                if result.get("error_type") == "DependencyPending":
-                    pending[family] = result.get("error")
+    previous = os.environ.get(FORCE_ASSOCIATIONS)
+    os.environ[FORCE_ASSOCIATIONS] = "1"
+    try:
+        for phase in PHASES:
+            for family in phase:
+                if family not in SILVER_EXPORTS:
+                    window = processing_window if family == "ASIGNACION_PRODUCCION_RAMAL" else None
+                    result = _run_family(worker, intake, family, (), window)
+                    if result.get("error_type") == "DependencyPending":
+                        pending[family] = result.get("error")
+    finally:
+        if previous is None:
+            os.environ.pop(FORCE_ASSOCIATIONS, None)
+        else:
+            os.environ[FORCE_ASSOCIATIONS] = previous
     return pending
 
 
@@ -261,9 +285,9 @@ def recover_history(
                 if turns:
                     remaining_turns -= 1
                 if not progressed and not pending:
-                    report["derived_pending"] = _process_derived(
-                        worker, intake, _recovery_window(worker, candidates)
-                    )
+                    window = _mandatory_window(worker)
+                    report["derived_pending"] = _process_derived(worker, intake, window)
+                    report["force_score_recalc"] = _publish_force_scores(worker, window)
                     report["complete"] = True
                     break
                 if not progressed and pending:

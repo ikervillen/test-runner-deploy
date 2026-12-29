@@ -43,5 +43,10 @@ jobs:
                --recovery-root ${{ inputs.recovery_root }}
           4. Re-run the same command to prove idempotence: captured must be 0.
           5. Start gold-live, then ingesta-live. Do not reset checkpoints or volumes.
-          6. Confirm CATALOGO_PRODUCCIONES, associations and the six Gold tables advanced.
+          6. Recovery recalculates every association from 2026-12-13T00:00:00 through now
+             and writes exchange/force_score_recalc.json. Gold then rescoring every hour
+             of the seven machines in that range, including previously official results,
+             in bounded cycles that keep the current Live slot moving.
+          7. Confirm CATALOGO_PRODUCCIONES, associations and the six Gold tables advanced
+             without duplicate industrial rows.
           EOF
