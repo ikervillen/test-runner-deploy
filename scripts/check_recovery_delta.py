@@ -67,7 +67,11 @@ def smoke():
         for value in (1, 2):
             deltalake.write_deltalake(uri, pa.table({"probe": [value]}), mode="append")
         table = deltalake.DeltaTable(uri)
-        rows = table.to_pyarrow_dataset().to_table(use_threads=False)
+        # Drain the native Delta stream before removing the temporary store.
+        # An Arrow dataset scan can still have filesystem callbacks at interpreter exit.
+        query = deltalake.QueryBuilder()
+        query.register("probe_table", table)
+        rows = pa.table(query.execute("SELECT probe FROM probe_table"))
         if table.version() != 1 or sorted(rows["probe"].to_pylist()) != [1, 2]:
             raise RuntimeError("Delta round trip failed")
 
