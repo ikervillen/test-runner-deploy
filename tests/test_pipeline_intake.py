@@ -266,9 +266,7 @@ def test_daily_mp9_is_captured_even_when_observation_audits_exhaust_every_turn(
             if previous is None or item.path.name > previous.path.name:
                 latest[item.origin] = replace_candidate(item, producer_time=None)
         operational = [
-            item
-            for item in (*lanes["live"], *lanes["history"])
-            if item.family == "LISTA_AR"
+            item for item in (*lanes["live"], *lanes["history"]) if item.family == "LISTA_AR"
         ]
         return [*operational, *latest.values()]
 

@@ -966,11 +966,14 @@ class PipelineWorker:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("worker", "health", "prepare"))
+    parser.add_argument("command", choices=("worker", "health", "prepare", "recover"))
     parser.add_argument("--pipelines", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--lane", choices=LANES, required=True)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--recovery-root", type=Path)
+    parser.add_argument("--turns", type=int, default=0)
+    parser.add_argument("--skip-live-sources", action="store_true")
     args = parser.parse_args(argv)
     worker = PipelineWorker(
         IndependentPipelines.load(args.pipelines), args.lane, load_config(args.source)
@@ -981,6 +984,21 @@ def main(argv=None):
         worker.run(once=args.once)
     elif args.command == "prepare":
         worker.prepare()
+    elif args.command == "recover":
+        from .historical_recovery import recover_history
+
+        if args.recovery_root is None:
+            raise SystemExit("recover requires --recovery-root")
+        print(
+            canonical(
+                recover_history(
+                    worker,
+                    args.recovery_root,
+                    include_live_sources=not args.skip_live_sources,
+                    turns=args.turns,
+                )
+            )
+        )
     else:
         print(canonical(worker.health()))
 
