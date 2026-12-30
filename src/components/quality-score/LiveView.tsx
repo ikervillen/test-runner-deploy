@@ -422,12 +422,19 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
     if (historyOnly) return;
     const controller = new AbortController();
     let running = false;
-    let changed = false;
-    async function refresh() {
+    let pending: Event | undefined;
+    let loaded: string | undefined;
+    async function refresh(event: Event) {
       if (running) {
-        changed = true;
+        pending = event;
         return;
       }
+      if (
+        event instanceof CustomEvent &&
+        event.detail &&
+        event.detail === loaded
+      )
+        return;
       running = true;
       const authorization = details.authorization;
       try {
@@ -437,6 +444,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
           authorization === details.authorization
         ) {
           const stamp = Date.now();
+          loaded = data.publication_id;
           details.observe(data);
           saveView("live", data, stamp);
           setView(data);
@@ -454,9 +462,10 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
         }
       } finally {
         running = false;
-        if (!controller.signal.aborted && changed) {
-          changed = false;
-          void refresh();
+        if (!controller.signal.aborted && pending) {
+          const next = pending;
+          pending = undefined;
+          void refresh(next);
         }
       }
     }

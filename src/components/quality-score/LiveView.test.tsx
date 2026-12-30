@@ -16,6 +16,7 @@ afterEach(() => {
   sessionStorage.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 it("restores the last Live view after a reload and replaces it on withdrawal", async () => {
@@ -770,4 +771,50 @@ it("fetches a Live detail on demand and hides it on denied access", async () => 
   expect(screen.getByRole("alert")).toHaveTextContent(
     "Gold Live no disponible",
   );
+});
+
+it("renders confirmed scores before SSE and reconciles the first publication once", async () => {
+  vi.useFakeTimers();
+  class Stream extends EventTarget {
+    static current: Stream;
+    onmessage?: (message: MessageEvent) => void;
+    close = vi.fn();
+    constructor() {
+      super();
+      Stream.current = this;
+    }
+    send(id: string) {
+      this.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({ live: id, publication_id: id }),
+        }),
+      );
+    }
+  }
+  vi.stubGlobal("EventSource", Stream);
+  vi.spyOn(api, "getLiveArchive").mockRejectedValue(new Error("offline"));
+  const read = vi.spyOn(api, "getLiveScores").mockResolvedValue({
+    publication_id: "current",
+    published_at: "2026-11-24T15:00:00Z",
+    stale: false,
+    mia_provisional: false,
+    hours: [
+      {
+        start: "2026-11-24T14:00:00",
+        end: "2026-11-24T15:00:00",
+        state: "closed",
+        results: [],
+      },
+    ],
+  });
+  const start = Date.now();
+  await act(async () => {
+    render(<LiveView />);
+  });
+  expect(read).toHaveBeenCalledOnce();
+  expect(Date.now() - start).toBe(0);
+  await act(async () => Stream.current.send("current"));
+  expect(read).toHaveBeenCalledOnce();
+  await act(async () => Stream.current.send("new"));
+  expect(read).toHaveBeenCalledTimes(2);
 });

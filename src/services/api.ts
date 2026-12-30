@@ -88,6 +88,7 @@ async function readLive<T>(
 }
 
 export type LiveRevision = {
+  publication_id?: string;
   live: string;
   archive: string;
   configuration?: string;

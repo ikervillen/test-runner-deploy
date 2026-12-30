@@ -4,7 +4,11 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
   let revision: LiveRevision | null | undefined;
   const update = (current: LiveRevision | null) => {
     if (revision === undefined || current?.live !== revision?.live)
-      events.dispatchEvent(new Event("live"));
+      events.dispatchEvent(
+        new CustomEvent("live", {
+          detail: revision === undefined ? current?.publication_id : undefined,
+        }),
+      );
     if (revision === undefined || current?.archive !== revision?.archive)
       events.dispatchEvent(
         new CustomEvent("archive", { detail: current?.archive }),
@@ -83,8 +87,11 @@ export function subscribeLive(events: EventTarget, denied: () => void) {
     connected = false;
     timer ??= setTimeout(fallback, 5_000);
   };
-  // Start reads with the first revision. A slow stream falls back to one version
-  // request, so the first SSE event does not also trigger a second copy.
+  // The panel reads the confirmed pointer independently of the SSE handshake.
+  queueMicrotask(() => {
+    if (!controller.signal.aborted && revision === undefined)
+      events.dispatchEvent(new Event("live"));
+  });
   timer = setTimeout(fallback, 750);
   return stop;
 }
