@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import pyarrow as pa
@@ -306,6 +307,74 @@ def test_gold_bridge_accepts_multiple_confirmed_families(independent, native):
     result = export(plan, "live", cfg)
     assert len(result.rows("LISTA_DEFECTOS", max_rows=10)) == 1
     assert len(result.rows("SIP_MODELO", max_rows=10)) == 1
+
+
+def test_param_priority_incorporates_every_revision_ahead_of_the_general_cursor(
+    independent, native
+):
+    from dataclasses import replace
+
+    from ingesta_delta_lake.pipeline_intake import Intake
+    from ingesta_delta_lake.pipeline_runtime import PipelineWorker
+    from ingesta_delta_lake.sources import capture
+
+    from app.gold.evidence import Evidence
+    from app.gold.independent_inputs import auxiliary_turn
+
+    plan, cfg = independent
+    plan = replace(plan, policy=replace(plan.policy, live_batch_files=1))
+    worker = PipelineWorker(plan, "live", cfg)
+    worker.prepare()
+    folder = cfg.sources[0][1]
+    auxiliary_turn(plan, "live", encoding=cfg.encoding)
+    before = Evidence.open(plan.live.gold / "checkpoint" / "auxiliary")
+    general = before.document["cursor"]
+
+    def publish(name, family, content):
+        path = folder / name
+        path.write_bytes(content)
+        snapshot = capture(
+            replace(worker.source, family=family, stable_wait_seconds=0.001),
+            "AV21",
+            path,
+            None,
+            settle=False,
+        )
+        with closing(
+            Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+        ) as intake:
+            intake.remember(family, snapshot)
+            intake.publish_captures(plan.live.exchange, limit=8)
+
+    publish("backlog_a.csv", "CONT_GEN", b"1;01/11/2026 06:00:00;1;0;0;0;\n")
+    publish("backlog_b.csv", "CONT_GEN", b"1;01/11/2026 06:10:00;1;0;0;0;\n")
+    publish(
+        "01_MP9_PARAM_MODELO.csv",
+        "MP9_PARAM_MODELO",
+        b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n",
+    )
+    publish(
+        "02_MP9_PARAM_MODELO.csv",
+        "MP9_PARAM_MODELO",
+        b"1;9;01/11/2026 06:00;01/11/2026 14:00;8;0;0;0;0;\n"
+        b"2;10;01/11/2026 14:00;NULL;12;0;0;0;0;\n",
+    )
+    tables, cursor, _ = auxiliary_turn(plan, "live", encoding=cfg.encoding)
+    rows = {
+        (row["id"], row["id_cambio_modelo"], row["fecha_off"], row["num_secciones"])
+        for row in tables["production_parameters"].to_pylist()
+    }
+    after = Evidence.open(plan.live.gold / "checkpoint" / "auxiliary")
+    assert cursor == general + 1
+    assert after.document["cursor"] == general + 1
+    assert after.document["param_cursor"] > after.document["cursor"]
+    assert rows == {
+        (1, 9, datetime(2026, 11, 1, 14), 8),
+        (2, 10, None, 12),
+    }
+    again, again_cursor, _ = auxiliary_turn(plan, "live", encoding=cfg.encoding)
+    assert again_cursor == general + 2
+    assert again["production_parameters"].to_pylist() == tables["production_parameters"].to_pylist()
 
 
 def test_auxiliary_cursor_without_scoring_changes_does_not_export(independent, monkeypatch):

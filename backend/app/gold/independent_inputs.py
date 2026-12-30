@@ -46,6 +46,7 @@ from .silver_incremental import FullReadRequired, references
 AUXILIARY = frozenset(
     {"MP9_PARAM_MODELO", "SIP_NUMERO_GOTAS_SIMULTANEAS", "SIP_MAQUINA_MOLDEO", "MP9_LISTA_RECH_ZC"}
 )
+PARAM_FAMILY = "MP9_PARAM_MODELO"
 
 
 def _newest_closures(rows, *, after=None, scheduled=()):
@@ -158,6 +159,10 @@ def auxiliary_turn(pipelines, lane, *, encoding):
     previous = Evidence.open(root) if (root / "current.json").exists() else None
     cursor = previous.document["cursor"] if previous else 0
     initial_cursor = cursor
+    # Parameter files can sit behind a long Bronze backlog. Keep their own cursor
+    # so Gold can incorporate every pending revision without moving the general one.
+    param_cursor = previous.document.get("param_cursor", cursor) if previous else 0
+    initial_param_cursor = param_cursor
     relation_cursor = previous.document.get("relation_cursor", 0) if previous else 0
     # A new operational capture can invalidate a blank even before Silver moves.
     # Other Bronze traffic must not change the identity of the Gold evidence.
@@ -183,30 +188,44 @@ def auxiliary_turn(pipelines, lane, *, encoding):
     if previous and previous.document["feed_identity"] != feed.identity:
         raise IntegrityError("Gold auxiliary checkpoint belongs to another Bronze owner")
     captures = []
+
+    def take(capture):
+        captures.append(
+            (
+                capture.snapshot.origin,
+                capture.family,
+                feed.read(capture, max_file_bytes=policy.max_file_bytes),
+            )
+        )
+
     limit = getattr(policy, f"{lane}_batch_files")
     for capture in feed.captures(after=cursor, limit=limit):
-        if capture.family in AUXILIARY:
-            captures.append(
-                (
-                    capture.snapshot.origin,
-                    capture.family,
-                    feed.read(capture, max_file_bytes=policy.max_file_bytes),
-                )
-            )
+        if capture.family in AUXILIARY and not (
+            capture.family == PARAM_FAMILY and capture.sequence <= param_cursor
+        ):
+            take(capture)
+            if capture.family == PARAM_FAMILY:
+                param_cursor = capture.sequence
         if capture.family == RELATION:
             relation_cursor = capture.sequence
         if capture.family in SLOT_FAMILIES and "T" in (capture.snapshot.producer_time or ""):
             slot_cursor = capture.sequence
         cursor = capture.sequence
+    if param_cursor < feed.sequence:
+        for capture in feed.captures(after=param_cursor, limit=feed.sequence - param_cursor):
+            if capture.family == PARAM_FAMILY:
+                take(capture)
+            param_cursor = capture.sequence
     tables = auxiliary(root, (), captures=captures, initial=initial, encoding=encoding)
     if sum(t.num_rows for t in tables.values()) > policy.read_max_rows:
         raise IntegrityError("Gold auxiliary state exceeds its explicit row budget")
     confirmed = previous
-    if previous is None or cursor != initial_cursor:
+    if previous is None or cursor != initial_cursor or param_cursor != initial_param_cursor:
         confirmed = save(
             root,
             {
                 "cursor": cursor,
+                "param_cursor": param_cursor,
                 "feed_identity": feed.identity,
                 "relation_cursor": relation_cursor,
                 "slot_cursor": slot_cursor,
