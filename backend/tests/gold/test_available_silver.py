@@ -620,9 +620,13 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
         assert len(delivered) == 7
         assert {row["production"] for row in delivered} == {row["id_produccion"] for row in scores}
         for row in delivered:
-            assert row["partial_subtotal"] is None
+            assert row["partial_subtotal"] == next(
+                score["total_penalty"]
+                for score in scores
+                if score["id_resultado"] == row["result_id"]
+            )
             assert row["total_penalty"] is None
-            assert row["state"] == "pending"
+            assert row["state"] == "partial"
             assert set(row["contributions"]) == {"MIA", "Grave", "DAR", "ZC"}
             assert row["contributions"]["Grave"] == 50.0
             assert row["contributions"]["DAR"] == 80.0
@@ -678,7 +682,10 @@ def test_blocked_ar_publishes_known_notices_and_seven_positions_across_three_slo
     for row in delivered:
         if row["line"] in uncertain:
             assert set(row["contributions"]) == {"MIA", "ZC"}
-            assert row["total_penalty"] is None and row["partial_subtotal"] is None
+            assert row["total_penalty"] is None and row["state"] == "partial"
+            assert row["partial_subtotal"] == pytest.approx(
+                sum(row["contributions"].values()), abs=0.0001
+            )
         else:
             assert len(row["contributions"]) == 8
             assert row["contributions"]["DAR"] == row["contributions"]["Grave"] == 0

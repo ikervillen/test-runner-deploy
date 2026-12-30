@@ -41,17 +41,6 @@ RECOVERY_BATCH = 24
 RECOVERY_MIN = 7
 
 
-def recovery_budget(last_seconds: float) -> int:
-    """Keep enough work for a plant-wide hour, with headroom before the next cut."""
-    if last_seconds >= 480:
-        return RECOVERY_MIN
-    if last_seconds >= 360:
-        return RECOVERY_BATCH // 2
-    if 0 < last_seconds < 180:
-        return RECOVERY_BATCH + 2 * RECOVERY_MIN
-    return RECOVERY_BATCH
-
-
 def reason_names(reason_code) -> set[str]:
     """Drop defect suffixes so `MIA_REFERENCE_PENDING:9` is the same dependency."""
     return {part.split(":", 1)[0] for part in (reason_code or "").split(";") if part}
@@ -82,6 +71,21 @@ def priority_band(state, *, first_hour, current_hour, previous_cut, cutoff, slot
     return state, (max(start, upper - timedelta(hours=4)), upper)
 
 
+def mp9_interval(composition, hour):
+    """Compare only MP9 ownership intersecting this cut, not later closures."""
+    from .context import stamp
+
+    relevant = []
+    for row in (composition.get("root"), *composition.get("zf", ())):
+        if not row or not row.get("FECHA_ON"):
+            continue
+        left = max(hour.start, stamp(row["FECHA_ON"]))
+        right = min(hour.cutoff, stamp(row.get("FECHA_OFF")) or hour.cutoff)
+        if left < right:
+            relevant.append((row["ID"], row["ID_MODELO"], row.get("ID_MAQUINA"), left, right))
+    return sorted(relevant)
+
+
 def recover_closures(
     previous,
     coverage,
@@ -99,6 +103,7 @@ def recover_closures(
     force=False,
     completed=(),
     origins=(),
+    productions=None,
 ):
     """Find absent and incomplete canonical closures in one bounded time slice."""
     from .pipeline import _component_coverage
@@ -112,17 +117,20 @@ def recover_closures(
     if left >= right:
         return []
     field = ds.field
-    operational = field("fecha_inicio_operativo_zc")
-    started = (operational < right) | (operational.is_null() & (field("fecha_inicio_zc") < right))
-    productions = previous.rows(
-        "productions",
-        expression=started & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > left)),
-        file_pruning_predicate=[
-            [("fecha_inicio_operativo_zc", "<", right)],
-            [("fecha_inicio_zc", "<", right)],
-        ],
-        max_rows=budget,
-    )
+    if productions is None:
+        operational = field("fecha_inicio_operativo_zc")
+        started = (operational < right) | (
+            operational.is_null() & (field("fecha_inicio_zc") < right)
+        )
+        productions = previous.rows(
+            "productions",
+            expression=started & (field("fecha_fin_zf").is_null() | (field("fecha_fin_zf") > left)),
+            file_pruning_predicate=[
+                [("fecha_inicio_operativo_zc", "<", right)],
+                [("fecha_inicio_zc", "<", right)],
+            ],
+            max_rows=budget,
+        )
     if not productions:
         if telemetry is not None:
             discarded["NO_PRODUCTION_IN_SLICE"] = (right - left) // timedelta(hours=1)
@@ -312,7 +320,8 @@ def recover_closures(
                 )
             observable = (
                 has_observations(production["origen_fenix"], window)
-                if has_observations and (scope is None or scope["period_end"] != chunk.cutoff)
+                if has_observations
+                and (result is None or scope is None or scope["period_end"] != chunk.cutoff)
                 else set()
             )
             resolved = {

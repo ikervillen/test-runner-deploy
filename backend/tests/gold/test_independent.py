@@ -91,11 +91,9 @@ def test_recovery_page_resumes_after_the_last_processed_close(count):
 
 def test_recovery_page_gives_each_position_work_before_filling_remaining_places():
     from app.gold.independent_inputs import _recovery_page
-    from app.gold.live_hours import recovery_budget
 
     candidates = [(f"production-{i}", f"{i:02}", "end", "cutoff") for i in range(24)]
     positions = {row[0]: max(0, i - 17) for i, row in enumerate(candidates)}
-    assert recovery_budget(500) == 7
     page, cursor = _recovery_page(candidates, 7, positions)
     assert {positions[row[0]] for row in page} == set(range(7))
     assert cursor == ["00", "production-0"]

@@ -285,7 +285,6 @@ class Worker:
                 score_config_id=digest([self.score, self.catalogs])
                 if self.lane == "live"
                 else None,
-                last_cycle_seconds=self.last_cycle_seconds,
             )
         began_publish = monotonic()
         confirmed_cut = cutoff(evidence)

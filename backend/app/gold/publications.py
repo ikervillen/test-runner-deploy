@@ -1156,6 +1156,10 @@ class Publisher:
                 )
             atomic_json(journal, state)
         self.failpoint("prepared")
+        evidence = {}
+        dependencies = independent_dependencies(
+            self.root, snapshot, telemetry=evidence, head=previous
+        )
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
         withdrawn_scores = getattr(rows, "withdrawn_scores", ())
@@ -1404,6 +1408,8 @@ class Publisher:
             operation,
             coverage,
             expected_contract,
+            dependencies,
+            evidence,
             writes,
             began,
             validation_ms,
@@ -1584,6 +1590,10 @@ class Publisher:
             }
             atomic_json(journal, state)
         self.failpoint("prepared")
+        evidence = {}
+        dependencies = independent_dependencies(
+            self.root, snapshot, telemetry=evidence, head=previous
+        )
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
         withdrawn_scores = getattr(rows, "withdrawn_scores", ())
@@ -1819,6 +1829,8 @@ class Publisher:
             operation,
             coverage,
             expected_contract,
+            dependencies,
+            evidence,
             writes,
             began,
             validation_ms,
@@ -1833,6 +1845,8 @@ class Publisher:
         operation,
         coverage,
         expected_contract,
+        dependencies,
+        evidence,
         writes,
         began,
         validation_ms,
@@ -1841,7 +1855,6 @@ class Publisher:
         # until the atomic pointer swap, without a second intermediate journal.
         self._verify_receipts(prior_refs.values())
         self.failpoint("verified")
-        evidence = {}
         manifest = promote_cas(
             self.root,
             list(prior_refs.values()),
@@ -1850,7 +1863,7 @@ class Publisher:
             input_id=snapshot.publication_id,
             operation_id=operation,
             coverage=coverage,
-            dependencies=independent_dependencies(self.root, snapshot, telemetry=evidence),
+            dependencies=dependencies,
             contract=expected_contract,
         )
         self.failpoint("promoted")
@@ -1940,7 +1953,7 @@ def _validate_scopes(rows, scopes):
             raise IntegrityError("Output row falls outside its declared replacement scope")
 
 
-def independent_dependencies(root, snapshot, *, telemetry=None):
+def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
     """A Gold pointer can refer only to evidence already copied and verified locally."""
     if (
         not hasattr(snapshot, "document")
@@ -2017,11 +2030,15 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
 
     prior_tables = {}
     verified_trees: set[str] = set()
-    has_head = (root / "current.json").is_file()
-    if has_head:
+    if head is None and (root / "current.json").is_file():
         _, head = envelope(root)
+    has_head = head is not None
+    if head:
         for dependency in head.get("dependencies", []):
             if dependency.get("kind") == "independent-input":
+                if dependency["evidence_id"] == snapshot.publication_id:
+                    Evidence.read_manifest(target, snapshot.publication_id)
+                    return [dependency]
                 _, prior = Evidence.read_manifest(target, dependency["evidence_id"])
                 prior_tables = {ref["name"]: ref for ref in prior["tables"]}
                 break

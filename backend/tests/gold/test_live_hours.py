@@ -738,3 +738,16 @@ def test_newest_pending_first_with_same_pin_and_no_duplicate_on_resume():
         recover_closures(snapshot, coverage, bounds, 100, after=[found[0][1], "line"], **options)
         == found[1:]
     )
+
+
+def test_mp9_correction_only_revises_the_intersecting_owner():
+    from app.gold.live_hours import mp9_interval
+
+    hour = Window("owner", "HOUR", START, END, END)
+    row = dict(ID=1, ID_MODELO=2, ID_MAQUINA=3, FECHA_ON=START, FECHA_OFF=None)
+    original = mp9_interval({"root": row}, hour)
+    assert original == mp9_interval({"root": dict(row, FECHA_OFF=END)}, hour)
+    assert original != mp9_interval({"root": dict(row, ID_MAQUINA=4)}, hour)
+    assert original != mp9_interval(
+        {"root": dict(row, FECHA_OFF=START + timedelta(minutes=10))}, hour
+    )

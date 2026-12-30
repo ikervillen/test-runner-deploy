@@ -872,7 +872,7 @@ def _score_production(
             with clock.stage("mia_bases"):
                 m = prepared.mia(w, fresh=True) if fresh else prepared.mia(w)
         except IntegrityError as exc:
-            if not fresh:
+            if not fresh and not (live_mia and isinstance(exc, PendingBasis)):
                 raise
             unavailable["MIA"] = exc.code if isinstance(exc, PendingBasis) else "MIA_BASIS_INVALID"
             m = mia_bases([], [], w)
@@ -907,7 +907,7 @@ def _score_production(
             with clock.stage("zc_bases"):
                 z = zc_bases(tables["zc_observations"], w, by_zc[p["id_produccion"]])
         except IntegrityError as exc:
-            if not fresh:
+            if not fresh and not (live_mia and isinstance(exc, PendingBasis)):
                 raise
             unavailable["ZC"] = exc.code if isinstance(exc, PendingBasis) else "ZC_BASIS_INVALID"
             z = []

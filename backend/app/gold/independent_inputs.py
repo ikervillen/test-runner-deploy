@@ -237,8 +237,6 @@ _PROGRESS_KEYS = (
     "priority_recovery",
     "priority_retry_scan",
     *_OLDER_PROGRESS_KEYS,
-    "recent_retry_after",
-    "recent_retry_cutoff",
     "silver_read",
 )
 
@@ -355,9 +353,7 @@ def _materialize(previous, incremental, policy, window, doc, stats, tables, avai
     return scopes
 
 
-def export(
-    pipelines, lane, config, *, ar_categories=None, score_config_id=None, last_cycle_seconds=0.0
-):
+def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None):
     """Never reads foreign SQLite, changes a foreign pointer, or acquires its locks."""
     from ingesta_delta_lake import associations as native
     from ingesta_delta_lake.contracts import CONTRACTS
@@ -958,10 +954,10 @@ def export(
                     RECOVERY_BATCH,
                     RECOVERY_MIN,
                     ar_revisions,
+                    mp9_interval,
                     priority_band,
                     reason_names,
                     recover_closures,
-                    recovery_budget,
                     retry_closures,
                 )
                 from .publications import Snapshot
@@ -1013,6 +1009,7 @@ def export(
                             "ar_attribution_rule": prior.get("ar_attribution_rule"),
                             "mia_attribution_rule": prior.get("mia_attribution_rule"),
                             "score_rule": prior.get("score_rule"),
+                            "owners": prior.get("bundle", {}).get("catalog_composition", {}),
                             "composition": digest(
                                 prior.get("bundle", {}).get("catalog_composition")
                             ),
@@ -1071,6 +1068,11 @@ def export(
                         observed.prepare(
                             hour.start, hour.cutoff, origin=origin, inherited=inherited
                         )
+                    owner = production["id_produccion"]
+                    if before and mp9_interval(
+                        before["owners"].get(owner, {}), hour
+                    ) != mp9_interval(composition.get(owner, {}), hour):
+                        return {"MIA", "AR", "ZC"}
                     if not before.get("roots"):
                         return set()
                     return revised_components(
@@ -1239,16 +1241,17 @@ def export(
                     )
                 )
                 positions: dict = {}
-                from .force_recalc import band_hours, load_progress, read_request, select_hours
+                from .force_recalc import load_progress, read_request, select_hours
 
                 force_request = read_request(storage.exchange)
                 force_progress = (
                     load_progress(storage.gold, force_request) if force_request else None
                 )
-                budget = recovery_budget(last_cycle_seconds)
-                if force_progress and not force_progress["complete"]:
-                    budget = max(2, budget - RECOVERY_MIN * band_hours(last_cycle_seconds))
-                priority = []
+                budget = (
+                    RECOVERY_MIN
+                    if force_progress and not force_progress["complete"]
+                    else RECOVERY_BATCH
+                )
                 recovery_stats["budget"] = budget
                 first_hour = None
                 if epoch is not None:
@@ -1273,6 +1276,25 @@ def export(
 
                     # The priority band and the T0 sweep can meet. Probe a shared
                     # slice once, then page the merged candidates with each cursor.
+                    from . import boundaries
+                    from . import context as production_context
+
+                    catalog = tables["CATALOGO_PRODUCCIONES"].to_pylist()
+                    hot = auxiliary_tables.get("hot_rejection_evidence")
+                    starts, _ = boundaries.derive(
+                        catalog,
+                        hot.to_pylist() if hot is not None else [],
+                        doc["bundle"].get("physical_links", []),
+                    )
+                    owners, _ = production_context.productions(
+                        catalog,
+                        production_context.catalog_mp9(
+                            tables["MP9_CAMBIO_MODELO"].to_pylist(), doc["bundle"]
+                        ),
+                        tables["SIP_MODELO"].to_pylist(),
+                        tables["SIP_MAQUINA_MOLDEO"].to_pylist(),
+                        starts,
+                    )
                     probes = {}
 
                     def eligible_hours(interval, after, stats):
@@ -1287,6 +1309,7 @@ def export(
                                 prepare=observed.prepare,
                                 dependency_changed=dependency_changed,
                                 observed_changes=observed_changes,
+                                productions=owners,
                                 has_observations=observed.observable_components,
                                 after=after,
                                 telemetry=counts,
@@ -1299,38 +1322,25 @@ def export(
                         return rows
 
                     recent_start = max(first_hour, window[0] - timedelta(hours=7))
-                    # Reserve progress back to T0 even at the smallest budget,
-                    # without adding a second batch on top of the cycle limit.
-                    reserved = (
-                        min(RECOVERY_MIN, max(1, budget - RECOVERY_MIN))
-                        if first_hour < recent_start
-                        else 0
-                    )
-                    recent_after = acknowledged.get("recent_retry_after")
-                    last_cut = acknowledged.get("recent_retry_cutoff")
-                    if recent_after and (
-                        recent_after[0] < recent_start.isoformat()
-                        or (
-                            last_cut
-                            and hour_holding(datetime.fromisoformat(last_cut))[0] != window[0]
-                        )
-                    ):
-                        recent_after = None
+                    # Live covers a bounded window. Only older work is paginated.
                     recent = recovery_stats["recent"] = {}
-                    candidates = []
-                    if (
-                        not same_inputs or resume_legacy or recent_after or recovery is not previous
-                    ) and recent_start < window[0]:
-                        candidates = eligible_hours((recent_start, window[0]), recent_after, recent)
-                    # Actual AR revisions and normal pending closures compete by
-                    # time, not by which subsystem first discovered the window.
-                    candidates = _newest_closures([*candidates, *retries])
-                    priority, next_after = _recovery_page(candidates, budget - reserved)
+                    candidates = (
+                        eligible_hours((recent_start, window[0]), None, recent)
+                        if recent_start < window[0]
+                        and (
+                            not same_inputs
+                            or resume_legacy
+                            or recovery is not previous
+                            or acknowledged.get("recent_retry_after")
+                        )
+                        else []
+                    )
+                    priority = _newest_closures([*candidates, *retries])
                     recent["selected"] = len(priority)
-                    recent["deferred"] = len(candidates) - len(priority)
-                    if next_after is not None:
-                        doc["recent_retry_after"] = next_after
-                        doc["recent_retry_cutoff"] = horizon.isoformat()
+                    recent["deferred"] = 0
+                    budget += len(priority)
+                    recovery_stats["budget"] = budget
+                    reserved = RECOVERY_MIN if first_hour < recent_start else 0
                     if bounds and bounds[1] > recent_start:
                         state.pop("after", None)
                         start = datetime.fromisoformat(state["start"])
@@ -1363,34 +1373,21 @@ def export(
                             state["before"] = bounds[0].isoformat()
                             state.pop("after", None)
                     doc["priority_retry_scan"] = bool(
-                        doc.get("recent_retry_after")
-                        or state.get("before", state["end"]) > state["start"]
+                        state.get("before", state["end"]) > state["start"]
                     )
                     diagnostic["next_cursor"] = state.get("before", state["end"])
                     doc["priority_recovery"] = state
                     doc["recovery_scan"] = True
                 else:
-                    priority = _newest_closures(retries)[:budget]
+                    priority = _newest_closures(retries)
                 doc["retry_closures"] = priority
-                deferred_retries = _newest_closures(retries, scheduled=priority)
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
                     waiting
                     or (changed is None and previous and previous.document.get("ar_review_waiting"))
                 )
-                # Exclude revised but deferred hours from current-slot calculation as well.
-                if deferred_retries or len(invalidations) > 12:
+                if len(invalidations) > 12:
                     doc["more_hourly_revisions"] = True
-                    for identity, start, end, target in deferred_retries:
-                        doc["closed_hours"].append(
-                            Window(
-                                identity,
-                                "HOUR",
-                                datetime.fromisoformat(start),
-                                datetime.fromisoformat(end),
-                                datetime.fromisoformat(target),
-                            ).identity
-                        )
                 if first_hour is not None:
                     fence = window[0] - timedelta(hours=7)
                     cursor = (
@@ -1530,7 +1527,6 @@ def export(
                         dependency_changed=dependency_changed,
                         first_hour=first_hour,
                         horizon=horizon,
-                        last_cycle_seconds=last_cycle_seconds,
                         budget_rows=policy.read_max_rows,
                     )
                     # Append to the ordinary plan after paging it, never truncate a page
@@ -1554,6 +1550,9 @@ def export(
                         ).identity
                         for identity, start, end, target in doc["retry_closures"]
                     }
+                    doc["closed_hours"] = [
+                        key for key in doc["closed_hours"] if key not in recalculated
+                    ]
                     doc["ar_invalidations"] = [
                         row for row in doc["ar_invalidations"] if row[0] not in recalculated
                     ]

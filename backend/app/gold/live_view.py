@@ -21,7 +21,7 @@ from .live_hours import AR_COVERAGE_PENDING
 from .metrics import Window
 from .publications import POINTER_SCHEMA, Snapshot
 from .query import Query
-from .scoring import SCORE_COMPONENTS, has_official_total
+from .scoring import PARTIAL_FORMULA_PREFIX, SCORE_COMPONENTS, has_official_total
 
 
 class Result(BaseModel):
@@ -99,6 +99,19 @@ def presented_result(
         and not provisional
         and has_official_total(matched.get("formula_version"))
     )
+    formula = (matched or {}).get("formula_version") or ""
+    subtotal = (
+        matched["total_penalty"]
+        if matched
+        and (
+            provisional
+            or (
+                formula.startswith(PARTIAL_FORMULA_PREFIX)
+                and formula.removeprefix(PARTIAL_FORMULA_PREFIX)
+            )
+        )
+        else None
+    )
     revision = _revision(matched, scope or {}, manifest) if matched else None
     if revision and not archive:
         revision = digest([revision, _detail_operations(manifest)])
@@ -111,6 +124,8 @@ def presented_result(
         state=(
             "complete"
             if official
+            else "partial"
+            if subtotal is not None
             else "pending"
             if matched or reason
             else "unavailable"
@@ -123,7 +138,7 @@ def presented_result(
         detail_revision=revision,
         total_penalty=matched["total_penalty"] if matched and official else None,
         normalized_score=matched["normalized_score"] if matched and official else None,
-        partial_subtotal=None,
+        partial_subtotal=subtotal,
         evaluated_weight=matched.get("evaluated_weight") if matched else None,
         classification=matched["estado_interpretacion"] if matched and official else None,
     )
@@ -677,13 +692,16 @@ def _project(
                 zf_ambiguous=len(zf) > 1,
             )
         )
-    lookup = {r["id_resultado"]: r for r in scores}
+    lookup = {r["id_resultado"]: r for r in scores if r.get("vigente") is not False}
     states = {r["scope_id"]: r for r in scopes}
     withdrawn_ids = {row["scope_id"] for row in (withdrawals or ()) if row["scope_id"] in lookup}
     if withdrawals:
         states.update((r["scope_id"], r) for r in withdrawals)
         for row in withdrawals:
             lookup.pop(row["scope_id"], None)
+    by_window = defaultdict(list)
+    for score in lookup.values():
+        by_window[score["id_produccion"], score["inicio"]].append(score)
     floor = live_epoch()
     hours = []
     for i in range((end - start) // timedelta(hours=1)):
@@ -703,7 +721,7 @@ def _project(
             key = Window(identity, "HOUR", left, right, cutoff).identity
             # A withdrawn score leaves lookup. A slot that was not invalidated stays visible.
             limit = min(cutoff, local_now) if is_open else cutoff
-            chosen = _latest_cut(lookup.values(), identity, left, right, limit)
+            chosen = _latest_cut(by_window.get((identity, left), ()), identity, left, right, limit)
             if is_open and chosen is None:
                 continue
             projected = presented_result(

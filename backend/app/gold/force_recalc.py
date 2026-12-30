@@ -8,7 +8,7 @@ from pathlib import Path
 from .common import IntegrityError, read_json
 from .evidence import EvidenceBytesMismatch, EvidenceFragmentMissing
 from .lanes import canonical_hour, hour_holding
-from .live_hours import RECOVERY_MIN, recover_closures, recovery_budget
+from .live_hours import RECOVERY_BATCH, RECOVERY_MIN, recover_closures
 
 REQUEST_NAME = "force_score_recalc.json"
 SCHEMA = "force-score-recalc-v1"
@@ -66,10 +66,6 @@ def pending(exchange: Path, gold: Path) -> bool:
     return not load_progress(gold, request).get("complete")
 
 
-def band_hours(seconds: float) -> int:
-    return max(1, (recovery_budget(seconds) - RECOVERY_MIN) // RECOVERY_MIN)
-
-
 def select_hours(
     visible,
     coverage,
@@ -79,7 +75,6 @@ def select_hours(
     prepare,
     dependency_changed,
     first_hour=None,
-    last_cycle_seconds=0.0,
     budget_rows=1_000_000,
     horizon=None,
 ) -> tuple[list, dict]:
@@ -102,7 +97,7 @@ def select_hours(
     }
     if upper > start:
         # Keep capacity for normal recent and historical recovery.
-        hours = band_hours(last_cycle_seconds)
+        hours = max(1, (RECOVERY_BATCH - RECOVERY_MIN) // RECOVERY_MIN)
         left = max(start, upper - timedelta(hours=hours))
         page["before"] = left.isoformat()
     elif retry:
