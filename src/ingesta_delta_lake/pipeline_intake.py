@@ -215,6 +215,9 @@ class Intake:
                 {k: value[k] for k in ("schema_id", "identity", "lane", "sequence", "capture_id")},
             )
             self.set("published_capture_sequence", str(row["rowid"]))
+        from .pipeline_bronze import PARAM_FAMILY, sync_family_index
+
+        sync_family_index(root, self, PARAM_FAMILY)
         return len(rows)
 
     def failure(self, path, reason):

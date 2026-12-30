@@ -195,3 +195,41 @@ def test_invalid_capture_intention_cannot_escape_its_origin(config, pipeline_con
     ) as intake:
         assert intake.recover_captures(worker.source, limit=1) == 0
         assert not Path(forged.bronze_path).exists()
+
+
+def test_bronze_family_index_returns_only_parameter_revisions(config, pipeline_config):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        for name, family, content in (
+            ("backlog.csv", "CONT_GEN", b"1;01/11/2026 06:00:00;1;0;0;0;\n"),
+            (
+                "01_MP9_PARAM_MODELO.csv",
+                "MP9_PARAM_MODELO",
+                b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n",
+            ),
+            (
+                "02_MP9_PARAM_MODELO.csv",
+                "MP9_PARAM_MODELO",
+                b"1;9;01/11/2026 06:00;01/11/2026 14:00;8;0;0;0;0;\n",
+            ),
+        ):
+            path = folder / name
+            path.write_bytes(content)
+            snapshot = capture(
+                replace(worker.source, family=family, stable_wait_seconds=0.001),
+                "AV21",
+                path,
+                None,
+                settle=False,
+            )
+            intake.remember(family, snapshot)
+            intake.publish_captures(worker.storage.exchange, limit=8)
+    feed = BronzeFeed(worker.storage)
+    captures = list(feed.family_captures("MP9_PARAM_MODELO", after=0))
+    assert feed.family_through("MP9_PARAM_MODELO") == feed.sequence
+    assert [capture.family for capture in captures] == ["MP9_PARAM_MODELO", "MP9_PARAM_MODELO"]
+    assert captures[0].sequence < captures[1].sequence <= feed.sequence
