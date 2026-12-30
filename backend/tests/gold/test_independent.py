@@ -377,6 +377,86 @@ def test_param_priority_incorporates_every_revision_ahead_of_the_general_cursor(
     assert again["production_parameters"].to_pylist() == tables["production_parameters"].to_pylist()
 
 
+def test_param_recovery_reads_the_family_index_without_walking_the_bronze_backlog(
+    independent, native, monkeypatch
+):
+    from dataclasses import replace
+
+    from ingesta_delta_lake.pipeline_bronze import BronzeFeed
+    from ingesta_delta_lake.pipeline_intake import Intake
+    from ingesta_delta_lake.pipeline_runtime import PipelineWorker
+    from ingesta_delta_lake.sources import capture
+
+    from app.gold.evidence import Evidence
+    from app.gold.independent_inputs import auxiliary_turn
+
+    plan, cfg = independent
+    plan = replace(plan, policy=replace(plan.policy, live_batch_files=1))
+    worker = PipelineWorker(plan, "live", cfg)
+    worker.prepare()
+    folder = cfg.sources[0][1]
+    auxiliary_turn(plan, "live", encoding=cfg.encoding)
+    before = Evidence.open(plan.live.gold / "checkpoint" / "auxiliary")
+    general = before.document["cursor"]
+
+    def publish(name, family, content):
+        path = folder / name
+        path.write_bytes(content)
+        snapshot = capture(
+            replace(worker.source, family=family, stable_wait_seconds=0.001),
+            "AV21",
+            path,
+            None,
+            settle=False,
+        )
+        with closing(
+            Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+        ) as intake:
+            intake.remember(family, snapshot)
+            intake.publish_captures(plan.live.exchange, limit=8)
+
+    for index in range(40):
+        publish(
+            f"backlog_{index:02d}.csv",
+            "CONT_GEN",
+            f"1;01/11/2026 06:{index:02d}:00;1;0;0;0;\n".encode(),
+        )
+    publish(
+        "01_MP9_PARAM_MODELO.csv",
+        "MP9_PARAM_MODELO",
+        b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n",
+    )
+    publish(
+        "02_MP9_PARAM_MODELO.csv",
+        "MP9_PARAM_MODELO",
+        b"1;9;01/11/2026 06:00;01/11/2026 14:00;8;0;0;0;0;\n"
+        b"2;10;01/11/2026 14:00;NULL;12;0;0;0;0;\n",
+    )
+    seen = []
+    original = BronzeFeed.captures
+
+    def bounded(self, *, after, limit):
+        seen.append(limit)
+        if limit > plan.policy.live_batch_files:
+            raise AssertionError("Gold walked the pending Bronze backlog")
+        yield from original(self, after=after, limit=limit)
+
+    monkeypatch.setattr(BronzeFeed, "captures", bounded)
+    tables, cursor, _ = auxiliary_turn(plan, "live", encoding=cfg.encoding)
+    rows = {
+        (row["id"], row["id_cambio_modelo"], row["fecha_off"], row["num_secciones"])
+        for row in tables["production_parameters"].to_pylist()
+    }
+    after = Evidence.open(plan.live.gold / "checkpoint" / "auxiliary")
+    assert seen and max(seen) <= plan.policy.live_batch_files
+    assert cursor == general + 1
+    assert after.document["param_cursor"] > after.document["cursor"]
+    assert rows == {
+        (1, 9, datetime(2026, 11, 1, 14), 8),
+        (2, 10, None, 12),
+    }
+
+
 def test_auxiliary_cursor_without_scoring_changes_does_not_export(independent, monkeypatch):
     from app.gold import independent_inputs
 

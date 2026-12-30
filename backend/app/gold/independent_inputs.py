@@ -211,11 +211,11 @@ def auxiliary_turn(pipelines, lane, *, encoding):
         if capture.family in SLOT_FAMILIES and "T" in (capture.snapshot.producer_time or ""):
             slot_cursor = capture.sequence
         cursor = capture.sequence
-    if param_cursor < feed.sequence:
-        for capture in feed.captures(after=param_cursor, limit=feed.sequence - param_cursor):
-            if capture.family == PARAM_FAMILY:
-                take(capture)
-            param_cursor = capture.sequence
+    indexed = feed.family_through(PARAM_FAMILY)
+    if indexed is not None and param_cursor < indexed:
+        for capture in feed.family_captures(PARAM_FAMILY, after=param_cursor, through=indexed):
+            take(capture)
+        param_cursor = indexed
     tables = auxiliary(root, (), captures=captures, initial=initial, encoding=encoding)
     if sum(t.num_rows for t in tables.values()) > policy.read_max_rows:
         raise IntegrityError("Gold auxiliary state exceeds its explicit row budget")
