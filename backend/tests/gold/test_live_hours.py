@@ -6,6 +6,7 @@ import pyarrow as pa
 import pyarrow.dataset as ds
 
 from app.gold.live_hours import (
+    mp9_ownership_changes,
     priority_band,
     reason_names,
     recover_closures,
@@ -751,3 +752,42 @@ def test_mp9_correction_only_revises_the_intersecting_owner():
     assert original != mp9_interval(
         {"root": dict(row, FECHA_OFF=START + timedelta(minutes=10))}, hour
     )
+
+
+def test_mp9_owner_change_withdraws_the_previous_score_without_old_evidence():
+    previous = dict(
+        prod("previous"),
+        fecha_inicio_operativo_zc=START - timedelta(hours=1),
+        fecha_inicio_zf=START - timedelta(hours=1),
+        fecha_fin_zf=START,
+    )
+    current = dict(
+        prod("current"),
+        fecha_inicio_operativo_zc=START,
+        fecha_inicio_zf=START,
+    )
+    window = Window("previous", "HOUR", START, END, END)
+    snapshot = FixtureSnapshot(
+        {
+            "quality_scores": [
+                dict(
+                    id_resultado=window.identity,
+                    id_produccion="previous",
+                    tipo_ventana="HOUR",
+                    inicio=START,
+                    fin=END,
+                    corte=END,
+                    vigente=True,
+                )
+            ]
+        }
+    )
+    withdrawn, retries = mp9_ownership_changes(
+        snapshot,
+        [previous, current],
+        {},
+        {},
+        100,
+    )
+    assert withdrawn == [window.identity]
+    assert retries == [["current", START.isoformat(), END.isoformat(), END.isoformat()]]

@@ -1157,9 +1157,7 @@ class Publisher:
             atomic_json(journal, state)
         self.failpoint("prepared")
         evidence = {}
-        dependencies = independent_dependencies(
-            self.root, snapshot, telemetry=evidence, head=previous
-        )
+        dependencies = independent_dependencies(self.root, snapshot, head=previous)
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
         withdrawn_scores = getattr(rows, "withdrawn_scores", ())
@@ -1591,9 +1589,7 @@ class Publisher:
             atomic_json(journal, state)
         self.failpoint("prepared")
         evidence = {}
-        dependencies = independent_dependencies(
-            self.root, snapshot, telemetry=evidence, head=previous
-        )
+        dependencies = independent_dependencies(self.root, snapshot, head=previous)
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
         withdrawn_scores = getattr(rows, "withdrawn_scores", ())
@@ -1953,14 +1949,29 @@ def _validate_scopes(rows, scopes):
             raise IntegrityError("Output row falls outside its declared replacement scope")
 
 
-def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
-    """A Gold pointer can refer only to evidence already copied and verified locally."""
-    if (
-        not hasattr(snapshot, "document")
-        or snapshot.document.get("schema_id") != "quality-independent-input-v1"
-    ):
+def _independent_pin(snapshot):
+    return [
+        {
+            "kind": "independent-input",
+            "input_versions": {},
+            "evidence_id": snapshot.publication_id,
+            "lane": snapshot.document["lane"],
+        }
+    ]
+
+
+def _is_independent_input(snapshot) -> bool:
+    return (
+        hasattr(snapshot, "document")
+        and snapshot.document.get("schema_id") == "quality-independent-input-v1"
+    )
+
+
+def install_independent_evidence(root, snapshot, *, telemetry=None, head=None):
+    """Copy and accredit input evidence before calculation or publication."""
+    if not _is_independent_input(snapshot):
         return []
-    from .evidence import MAX_MANIFEST_BYTES, Evidence, evidence_files
+    from .evidence import MAX_MANIFEST_BYTES, Evidence, checked_file, evidence_files
     from .evidence_storage import publish_reference
     from .fragment_index import FragmentIndex
 
@@ -2001,32 +2012,39 @@ def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
             )
 
     def copy_tree(ref, prior=None):
-        from .evidence import checked_file
-
-        if ref["hash"] in verified_trees:
-            return
-        marker = within(target, f"index/ack/{ref['hash']}.json")
-        if marker.is_file() and read_json(marker) != ref:
-            raise IntegrityError("Gold fragment accreditation differs")
-        # A store without a publication pointer has never run collection.
-        if prior == ref or (not has_head and within(target, ref["uri"]).is_file()):
-            checked_file(target, ref)
-            verified_trees.add(ref["hash"])
+        pending = [(ref, prior, False)]
+        while pending:
+            node, previous, expanded = pending.pop()
+            if node["hash"] in verified_trees:
+                continue
+            marker = within(target, f"index/ack/{node['hash']}.json")
+            if marker.is_file() and read_json(marker) != node:
+                raise IntegrityError("Gold fragment accreditation differs")
+            # A store without a publication pointer has never run collection.
+            if previous == node or (not has_head and within(target, node["uri"]).is_file()):
+                checked_file(target, node)
+                verified_trees.add(node["hash"])
+                if telemetry is not None:
+                    telemetry["accredited_subtrees"] += 1
+                continue
+            if not expanded:
+                pending.append((node, previous, True))
+                prior_page = published_index.page(previous) if previous else {}
+                page = snapshot.index.page(node)
+                children = page.get("children", {})
+                prior_children = prior_page.get("children", {})
+                for key, child in reversed(list(children.items())):
+                    pending.append((child, prior_children.get(key), False))
+                continue
+            # A detached page may survive a bounded collection pass after a child is
+            # removed. Only the current published tree proves descendants are live.
+            page = snapshot.index.page(node)
+            for part in page.get("parts", []):
+                copy(part)
+            copy(node)
+            verified_trees.add(node["hash"])
             if telemetry is not None:
-                telemetry["accredited_subtrees"] += 1
-            return
-        # A detached page may survive a bounded collection pass after a child is
-        # removed. Only the current published tree proves descendants are live.
-        prior_page = published_index.page(prior) if prior else {}
-        page = snapshot.index.page(ref)
-        for key, child in page.get("children", {}).items():
-            copy_tree(child, prior_page.get("children", {}).get(key))
-        for part in page.get("parts", []):
-            copy(part)
-        copy(ref)
-        verified_trees.add(ref["hash"])
-        if telemetry is not None:
-            telemetry["new_tree_pages"] += 1
+                telemetry["new_tree_pages"] += 1
 
     prior_tables = {}
     verified_trees: set[str] = set()
@@ -2063,13 +2081,32 @@ def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
         )
     else:
         immutable_json(target / manifest_name, snapshot.wire_document, max_bytes=MAX_MANIFEST_BYTES)
-    # Validate the installed manifest and descriptor pages once, including hardlinks.
     Evidence.open(target, snapshot.publication_id)
-    return [
-        {
-            "kind": "independent-input",
-            "input_versions": {},
-            "evidence_id": snapshot.publication_id,
-            "lane": snapshot.document["lane"],
-        }
-    ]
+    return _independent_pin(snapshot)
+
+
+def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
+    """A Gold pointer can refer only to evidence already copied and verified locally."""
+    del telemetry
+    if not _is_independent_input(snapshot):
+        return []
+    from .evidence import Evidence
+
+    target = root / "evidence"
+    if head is None and (root / "current.json").is_file():
+        _, head = envelope(root)
+    if head:
+        for dependency in head.get("dependencies", []):
+            if (
+                dependency.get("kind") == "independent-input"
+                and dependency["evidence_id"] == snapshot.publication_id
+            ):
+                Evidence.read_manifest(target, snapshot.publication_id)
+                return [dependency]
+    try:
+        Evidence.read_manifest(target, snapshot.publication_id)
+    except FileNotFoundError as exc:
+        raise IntegrityError(
+            "Gold pointer can refer only to evidence already copied and verified locally"
+        ) from exc
+    return _independent_pin(snapshot)

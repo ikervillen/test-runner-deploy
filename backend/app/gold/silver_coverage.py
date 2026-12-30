@@ -66,10 +66,10 @@ def revised_components(
         try:
             baseline = [fingerprint(before_index, before[family], slot) for slot in slots]
         except (OSError, ValueError, IntegrityError):
-            # Missing old evidence cannot prove a revision or invalidate current Silver.
+            # Missing old evidence cannot prove the accepted Silver window is unchanged.
             if warnings is not None:
                 warnings[family] = warnings.get(family, 0) + 1
-            return False
+            return True
         return any(
             old != fingerprint(after_index, after[family], slot)
             for slot, old in zip(slots, baseline, strict=True)

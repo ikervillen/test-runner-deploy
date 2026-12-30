@@ -141,7 +141,7 @@ def test_window_fingerprint_ignores_other_hours_and_origins(tmp_path):
         "ZC"
     }
     warnings = {}
-    assert not revised_components(
+    assert revised_components(
         {family: first},
         {family: corrected},
         FragmentIndex(tmp_path / "archived"),
@@ -150,7 +150,7 @@ def test_window_fingerprint_ignores_other_hours_and_origins(tmp_path):
         hour,
         600,
         warnings=warnings,
-    )
+    ) == {"ZC"}
     assert warnings == {family: 1}
 
 

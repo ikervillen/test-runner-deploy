@@ -126,14 +126,14 @@ def test_tree_publishes_children_before_using_page_as_ack(tmp_path, monkeypatch)
     with monkeypatch.context() as patch:
         patch.setattr(evidence_storage, "publish_reference", fail_on_fragment)
         with pytest.raises(RuntimeError, match="interrupted"):
-            publications.independent_dependencies(output, evidence)
+            publications.install_independent_evidence(output, evidence)
     target = output / "evidence"
     assert not (target / ref["uri"]).exists()
     first, replay = {}, {}
-    publications.independent_dependencies(output, evidence, telemetry=first)
+    publications.install_independent_evidence(output, evidence, telemetry=first)
     assert first["new_tree_pages"] == 17
     assert not (target / "index" / "ack").exists()
-    publications.independent_dependencies(output, evidence, telemetry=replay)
+    publications.install_independent_evidence(output, evidence, telemetry=replay)
     assert replay["accredited_subtrees"] == 1
     assert replay["new_tree_pages"] == 0
     assert (target / uri).read_bytes() == fragment

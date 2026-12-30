@@ -3,7 +3,7 @@ import pytest
 from app.gold.common import IntegrityError, digest
 from app.gold.evidence import Evidence
 from app.gold.fragment_index import DEPTH, FragmentIndex
-from app.gold.publications import independent_dependencies
+from app.gold.publications import independent_dependencies, install_independent_evidence
 
 
 def _leaves(index, size):
@@ -60,7 +60,7 @@ def test_publication_retries_after_interruption_without_certifying_partial_tree(
 
     monkeypatch.setattr(evidence_storage, "publish_reference", interrupted)
     with pytest.raises(OSError, match="interrupted"):
-        independent_dependencies(target, snapshot(root))
+        install_independent_evidence(target, snapshot(root))
     assert not (target / "evidence" / "index" / "ack" / f"{root['hash']}.json").exists()
 
     copied = []
@@ -70,25 +70,25 @@ def test_publication_retries_after_interruption_without_certifying_partial_tree(
         return real_copy(source, target, ref)
 
     monkeypatch.setattr(evidence_storage, "publish_reference", count)
-    independent_dependencies(target, snapshot(root))
+    install_independent_evidence(target, snapshot(root))
     assert len([x for x in copied if x.endswith(".parquet")]) >= 30
 
     copied.clear()
     edited = FragmentIndex(source).updated(root, {("AV21", 32): part(32)})
     snap = snapshot(edited)
     assert snap.index.pages_read == 0
-    independent_dependencies(target, snap)
+    install_independent_evidence(target, snap)
     assert len([x for x in copied if x.endswith(".parquet")]) == 1
     assert len(copied) <= DEPTH + 2
     reloaded = Evidence.open(target / "evidence", snap.publication_id)
     assert reloaded.index.pages_read == 0
     assert reloaded.index.find(edited, ("AV21", 32)) == part(32)
+    assert independent_dependencies(target, snap)[0]["evidence_id"] == snap.publication_id
 
-    # Verified pages are the acknowledgement. A leftover corrupt ack must still fail closed.
+    # A leftover corrupt ack must still fail closed on the next install.
     ack = target / "evidence" / "index" / "ack"
-    assert not ack.exists()
     marker = ack / f"{edited['hash']}.json"
-    marker.parent.mkdir(parents=True)
+    marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("{}")
     with pytest.raises(IntegrityError, match="accreditation"):
-        independent_dependencies(target, snap)
+        install_independent_evidence(target, snap)

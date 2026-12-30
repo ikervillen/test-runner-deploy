@@ -143,7 +143,7 @@ def test_large_manifest_reopens_and_republishes_without_moving_an_invalid_pointe
 ):
     from app.gold import evidence
     from app.gold.common import IntegrityError, read_json
-    from app.gold.publications import independent_dependencies
+    from app.gold.publications import independent_dependencies, install_independent_evidence
 
     root = tmp_path / "inputs"
     published = tmp_path / "published"
@@ -156,6 +156,7 @@ def test_large_manifest_reopens_and_republishes_without_moving_an_invalid_pointe
     assert Evidence.open(root).publication_id == snapshot.publication_id
     assert save(root, document, {}).publication_id == snapshot.publication_id
     for _ in range(2):
+        install_independent_evidence(published, snapshot)
         dependencies = independent_dependencies(published, snapshot)
         assert dependencies[0]["evidence_id"] == snapshot.publication_id
 

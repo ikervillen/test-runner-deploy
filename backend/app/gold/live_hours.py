@@ -86,6 +86,59 @@ def mp9_interval(composition, hour):
     return sorted(relevant)
 
 
+def _position(production):
+    return (
+        production.get("origen_fenix") or production.get("linea"),
+        production.get("id_maquina_fenix"),
+    )
+
+
+def mp9_ownership_changes(visible, productions, previous_composition, composition, budget):
+    """Reassign published hours from current MP9 owners, without old Gold evidence."""
+    field = ds.field
+    scores = visible.rows(
+        "quality_scores",
+        columns=["id_resultado", "id_produccion", "inicio", "fin", "corte", "vigente"],
+        expression=field("tipo_ventana").cast("string") == "HOUR",
+        file_pruning_predicate=[("tipo_ventana", "=", "HOUR")],
+        max_rows=budget,
+    )
+    by_id = {row["id_produccion"]: row for row in productions}
+    owners_at = {}
+    withdrawn, retries = [], []
+    for score in scores:
+        if score.get("vigente") is False:
+            continue
+        start, end = score["inicio"], score["fin"]
+        published_id = score["id_produccion"]
+        published = by_id.get(published_id)
+        key = (start, end)
+        if key not in owners_at:
+            owners_at[key] = canonical_hour(productions, start, end)[0]
+        owners = owners_at[key]
+        current = owners.get(published_id)
+        if current is None and published is not None:
+            current = next(
+                (owner for owner in owners.values() if _position(owner) == _position(published)),
+                None,
+            )
+            withdrawn.append(score["id_resultado"])
+        owner = current or published
+        if owner is None:
+            continue
+        chunk = _clip(owner, start, end, end)
+        if chunk is None:
+            continue
+        window = Window(owner["id_produccion"], "HOUR", start, end, chunk.cutoff)
+        identity = owner["id_produccion"]
+        interval_changed = previous_composition and mp9_interval(
+            previous_composition.get(identity, {}), window
+        ) != mp9_interval(composition.get(identity, {}), window)
+        if published_id not in owners or interval_changed:
+            retries.append([identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()])
+    return withdrawn, retries
+
+
 def recover_closures(
     previous,
     coverage,

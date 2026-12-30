@@ -55,6 +55,7 @@ from .publications import (
     Snapshot,
     commit_scope,
     has_publication,
+    install_independent_evidence,
 )
 from .schemas import KEYS, SCHEMAS, check_row
 from .scoring import (
@@ -1974,12 +1975,19 @@ def build(
             from .live_hours import AR_COVERAGE_PENDING
             from .scoring import without_ar
 
-            invalidations = snapshot.document.get("ar_invalidations", ())
-            published.withdrawn_scores = tuple(row[0] for row in invalidations)
+            owner_invalidations = tuple(snapshot.document.get("owner_invalidations", ()))
+            invalidations = tuple(
+                row
+                for row in snapshot.document.get("ar_invalidations", ())
+                if row[0] not in owner_invalidations
+            )
+            published.withdrawn_scores = tuple(
+                dict.fromkeys((*owner_invalidations, *(row[0] for row in invalidations)))
+            )
             if previous is not None and invalidations:
                 import pyarrow.dataset as ds
 
-                ids = list(published.withdrawn_scores)
+                ids = [row[0] for row in invalidations]
                 prior = {
                     name: previous.rows(
                         name,
@@ -2605,6 +2613,7 @@ def _run(
         )
         with hold:
             snap = confirmed_input or Snapshot.open(input_root)
+            install_independent_evidence(output_root, snap)
             code_id = digest(
                 [
                     source_fingerprint(__name__),

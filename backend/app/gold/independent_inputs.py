@@ -25,7 +25,6 @@ from .evidence import (
     registry,
     save,
 )
-from .fragment_index import FragmentIndex
 from .lanes import hour_holding
 from .metrics import Window
 from .producer import FAMILIES, _apply_horizon, _apply_live, auxiliary
@@ -955,6 +954,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     RECOVERY_MIN,
                     ar_revisions,
                     mp9_interval,
+                    mp9_ownership_changes,
                     priority_band,
                     reason_names,
                     recover_closures,
@@ -982,48 +982,30 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 if recovery is not previous:
                     _overlay_progress(storage, recovery)
 
-                @cache
-                def fragment_reader(root):
-                    return (
-                        previous.index
-                        if previous and root == previous.root
-                        else FragmentIndex(root)
-                    )
-
-                @cache
-                def prior_input(identity):
-                    for root in (storage.gold / "inputs", published / "evidence"):
-                        try:
-                            prior = (
-                                previous.document
-                                if previous is not None and identity == previous.publication_id
-                                else Evidence.open(root, identity, families=SLOT_FAMILIES).document
-                            )
-                        except (FileNotFoundError, IntegrityError):
-                            continue
-                        return {
-                            "coverage_rule": prior.get("coverage_rule"),
-                            "coverage": prior.get("coverage", ()),
-                            "ar_pin": prior.get("ar_pin"),
-                            "ar_categories": digest(prior.get("ar_categories")),
-                            "ar_attribution_rule": prior.get("ar_attribution_rule"),
-                            "mia_attribution_rule": prior.get("mia_attribution_rule"),
-                            "score_rule": prior.get("score_rule"),
-                            "owners": prior.get("bundle", {}).get("catalog_composition", {}),
-                            "composition": digest(
-                                prior.get("bundle", {}).get("catalog_composition")
-                            ),
-                            "registry": digest(prior.get("registry")),
-                            "silver_refs": prior.get("silver_refs", {}),
-                            "source_vector": prior.get("source_vector", []),
-                            "index": fragment_reader(root),
-                            "roots": {
-                                ref["name"]: ref["parts_root"]
-                                for ref in prior.get("tables", ())
-                                if ref["name"] in SLOT_FAMILIES and "parts_root" in ref
-                            },
-                        }
-                    return {}
+                basis = recovery if recovery is not None else previous
+                before = {}
+                if basis is not None:
+                    prior = basis.document
+                    before = {
+                        "coverage_rule": prior.get("coverage_rule"),
+                        "coverage": prior.get("coverage", ()),
+                        "ar_pin": prior.get("ar_pin"),
+                        "ar_categories": digest(prior.get("ar_categories")),
+                        "ar_attribution_rule": prior.get("ar_attribution_rule"),
+                        "mia_attribution_rule": prior.get("mia_attribution_rule"),
+                        "score_rule": prior.get("score_rule"),
+                        "owners": prior.get("bundle", {}).get("catalog_composition", {}),
+                        "composition": digest(prior.get("bundle", {}).get("catalog_composition")),
+                        "registry": digest(prior.get("registry")),
+                        "silver_refs": prior.get("silver_refs", {}),
+                        "source_vector": prior.get("source_vector", []),
+                        "index": basis.index,
+                        "roots": {
+                            ref["name"]: ref["parts_root"]
+                            for ref in prior.get("tables", ())
+                            if ref["name"] in SLOT_FAMILIES and "parts_root" in ref
+                        },
+                    }
 
                 current_roots = {
                     family: ref["parts_root"]
@@ -1033,8 +1015,6 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 revision_warnings: dict[str, int] = {}
 
                 def observed_changes(scope, production, hour):
-                    identity = scope.get("evidence_reference")
-                    before = prior_input(identity) if identity else {}
                     origin = production["origen_fenix"]
                     inherited = {}
                     slots = required_slots(hour.start, hour.cutoff, policy.window_seconds)
@@ -1069,35 +1049,45 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             hour.start, hour.cutoff, origin=origin, inherited=inherited
                         )
                     owner = production["id_produccion"]
+                    affected = set()
                     if before and mp9_interval(
                         before["owners"].get(owner, {}), hour
                     ) != mp9_interval(composition.get(owner, {}), hour):
-                        return {"MIA", "AR", "ZC"}
-                    if not before.get("roots"):
-                        return set()
-                    return revised_components(
-                        before["roots"],
-                        current_roots,
-                        before["index"],
-                        previous.index,
-                        production["origen_fenix"],
-                        hour,
-                        policy.window_seconds,
-                        warnings=revision_warnings,
-                    )
+                        affected.update(("MIA", "AR", "ZC"))
+                    if before.get("roots") and previous is not None:
+                        affected.update(
+                            revised_components(
+                                before["roots"],
+                                current_roots,
+                                before["index"],
+                                previous.index,
+                                origin,
+                                hour,
+                                policy.window_seconds,
+                                warnings=revision_warnings,
+                            )
+                        )
+                    elif before:
+                        for component, families in (
+                            ("MIA", ("LISTA_RECH", "LISTA_DEFECTOS")),
+                            ("ZC", ("CONT_ZC",)),
+                        ):
+                            if any(
+                                before.get("silver_refs", {}).get(family) != silver_refs.get(family)
+                                for family in families
+                            ):
+                                affected.add(component)
+                    return affected
 
                 def ar_observed(hour):
                     revision = doc.get("ar_scope_changes", {}).get(hour.identity)
                     return bool(revision and revision["after"] != digest([]))
 
                 registry_hash = digest(accepted_registry)
-                composition_hash = digest(composition)
                 categories_hash = digest(ar_categories)
 
                 def dependency_changed(scope, component):
                     reasons = reason_names(scope.get("reason_code"))
-                    identity = scope.get("evidence_reference")
-                    before = prior_input(identity) if identity else {}
                     if before and before["coverage_rule"] != COVERAGE_RULE:
                         return True
                     if before and before["score_rule"] != SCORE_RULE:
@@ -1108,6 +1098,10 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         and before["mia_attribution_rule"] != mia_attribution_rule
                     ):
                         return True
+                    owner = scope.get("id_produccion")
+                    owner_changed = bool(before) and before["owners"].get(owner) != composition.get(
+                        owner
+                    )
                     prior_vector = before.get("source_vector") or []
                     prior_auxiliary = (
                         prior_vector[2][0]
@@ -1116,12 +1110,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         and prior_vector[2]
                         else None
                     )
-                    composition_changed = (
-                        before.get("composition") != composition_hash
-                        or prior_auxiliary != auxiliary_version[0]
-                        or before.get("registry") != registry_hash
-                    )
-                    if component in {"AR", "ZC"} and composition_changed:
+                    if owner_changed or (before and before.get("registry") != registry_hash):
+                        return True
+                    if component in {"AR", "ZC"} and prior_auxiliary != auxiliary_version[0]:
                         return True
                     if component == "AR":
                         if scope["period_end"] <= horizon and reasons & {
@@ -1129,7 +1120,7 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             "ASSIGNED_CAPACITY_PENDING",
                         }:
                             return True
-                        return (
+                        return bool(before) and (
                             before.get("ar_pin") != doc.get("ar_pin")
                             or before.get("ar_categories") != categories_hash
                             or before.get("ar_attribution_rule") != ar_attribution_rule
@@ -1143,7 +1134,6 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                             before.get("silver_refs", {}).get(f) != silver_refs.get(f)
                             for f in families
                         )
-                        or before.get("registry") != registry_hash
                         or (
                             component == "MIA"
                             and scope["period_end"] <= horizon
@@ -1295,6 +1285,14 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         tables["SIP_MAQUINA_MOLDEO"].to_pylist(),
                         starts,
                     )
+                    previous_composition = before.get("owners", {})
+                    owner_invalidations, mp9_retries = mp9_ownership_changes(
+                        visible,
+                        owners,
+                        previous_composition,
+                        composition,
+                        policy.read_max_rows,
+                    )
                     probes = {}
 
                     def eligible_hours(interval, after, stats):
@@ -1380,7 +1378,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     doc["recovery_scan"] = True
                 else:
                     priority = _newest_closures(retries)
-                doc["retry_closures"] = priority
+                    owner_invalidations, mp9_retries = [], []
+                doc["retry_closures"] = _newest_closures([*priority, *mp9_retries])
+                doc["owner_invalidations"] = owner_invalidations
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
                     waiting
@@ -1664,6 +1664,9 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     )
     if progress:
         evidence.document.update(progress)
+    from .publications import install_independent_evidence
+
+    install_independent_evidence(storage.gold / "published", evidence)
     release_stale_inputs(storage)
     return evidence
 
