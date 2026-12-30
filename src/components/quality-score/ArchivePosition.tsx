@@ -381,7 +381,10 @@ export function ArchivePosition({
                               onClick={() => setResult({ hour: h.start, row })}
                             >
                               {row.total_penalty === null
-                                ? "Ver parcial"
+                                ? row.partial_subtotal != null
+                                  ? "Parcial · " +
+                                    number.format(row.partial_subtotal)
+                                  : "Ver parcial"
                                 : number.format(row.total_penalty)}
                             </button>
                           ) : (

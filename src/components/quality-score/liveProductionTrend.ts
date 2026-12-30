@@ -28,6 +28,16 @@ export function activeProduction(
     : undefined;
 }
 
+export function inHour(hour: Hour, row: LiveResult) {
+  return (
+    hour.state !== "open" ||
+    (!!row.cutoff &&
+      row.start >= hour.start &&
+      row.cutoff > row.start &&
+      row.cutoff <= hour.end)
+  );
+}
+
 export function productionPoints(
   archive: LiveArchive | null,
   hours: Hour[],
@@ -41,13 +51,13 @@ export function productionPoints(
       .map((shift) => [shift.start, { ...shift, hours: [...shift.hours] }]),
   );
   for (const hour of hours) {
-    if (hour.state !== "closed" || hour.end <= from) continue;
+    if (hour.state === "before_t0" || hour.end <= from) continue;
     const shift = plantShift(hour.start);
     const entry = shifts.get(shift.start) ?? shift;
     // The latest Live hour replaces the archived hour even after a withdrawal.
     entry.hours = [
       ...entry.hours.filter((old) => old.start !== hour.start),
-      hour,
+      { ...hour, results: hour.results.filter((row) => inHour(hour, row)) },
     ];
     shifts.set(shift.start, entry);
   }
@@ -112,6 +122,8 @@ export function adjacentScore(
   current: LiveResult,
 ) {
   return (
+    previous.total_penalty !== null &&
+    current.total_penalty !== null &&
     previousHour.end === hour.start &&
     previous.cutoff === current.start &&
     previous.production === current.production &&

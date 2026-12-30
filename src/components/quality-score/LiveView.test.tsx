@@ -190,7 +190,10 @@ it("shows the open subtotal separately from official scores and pins detail", as
   expect(screen.getAllByText("Histórico acumulado no disponible")).toHaveLength(
     7,
   );
-  expect(document.querySelectorAll("circle[data-result]")).toHaveLength(1);
+  expect(document.querySelectorAll("circle[data-result]")).toHaveLength(2);
+  expect(
+    document.querySelector('circle[data-result="open-result"]'),
+  ).toHaveAttribute("data-state", "partial");
   expect(screen.getAllByText("En curso")).toHaveLength(6);
   expect(screen.queryByText(/999/)).not.toBeInTheDocument();
   const table = screen.getByRole("table", {

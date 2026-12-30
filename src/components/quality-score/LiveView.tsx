@@ -29,6 +29,7 @@ import {
   adjacentScore,
   changeLabel,
   hourMarker,
+  inHour,
   productionPoints,
   useProductionArchive,
 } from "./liveProductionTrend";
@@ -104,6 +105,8 @@ const classification = (row: LiveResult) => {
     : ["Sin clasificación", "#55645f"];
 };
 
+const plotted = (row: LiveResult) => row.total_penalty ?? row.partial_subtotal;
+
 function HourlyTrend({
   hours,
   rows,
@@ -125,10 +128,8 @@ function HourlyTrend({
   const top = chartTop;
   const bottom = chartBottom;
   const step = (right - left) / Math.max(hours.length, 1);
-  const points = hours.map((hour, index) =>
-    hour.state === "closed"
-      ? rows[index].filter((row) => row.total_penalty !== null)
-      : [],
+  const points = rows.map((entries) =>
+    entries.filter((row) => plotted(row) != null),
   );
   const latest = points
     .flat()
@@ -253,7 +254,7 @@ function HourlyTrend({
         {points.map((entries, i) =>
           entries.map((row, j) => {
             const cx = x(i) + (j - (entries.length - 1) / 2) * 8;
-            const cy = y(row.total_penalty!);
+            const cy = y(plotted(row)!);
             const highlighted = selected
               ? selected === row.result_id
               : row === latest;
@@ -275,6 +276,7 @@ function HourlyTrend({
                 )}
                 <circle
                   data-result={row.result_id ?? undefined}
+                  data-state={row.state}
                   cx={cx}
                   cy={cy}
                   r={highlighted ? 5.2 : 3.7}
@@ -283,8 +285,9 @@ function HourlyTrend({
                   strokeWidth="1.5"
                 />
                 <title>
-                  {stamp(hours[i].end)} · {row.production} ·{" "}
-                  {number.format(row.total_penalty!)}
+                  {stamp(row.cutoff ?? hours[i].end)} · {row.production} ·{" "}
+                  {row.total_penalty === null ? "Parcial · " : ""}
+                  {number.format(plotted(row)!)}
                 </title>
               </g>
             );
@@ -505,9 +508,9 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
     Math.max(
       0,
       ...(view?.hours.flatMap((hour) =>
-        hour.state === "closed"
-          ? hour.results.map((row) => row.total_penalty ?? 0)
-          : [],
+        hour.results
+          .filter((row) => inHour(hour, row))
+          .map((row) => plotted(row) ?? 0),
       ) ?? []),
       ...positionTrends.flatMap((points) =>
         points.map((point) => point.value ?? 0),
@@ -638,8 +641,7 @@ export function LiveView({ historyOnly = false }: { historyOnly?: boolean }) {
               (row) =>
                 row.line === line &&
                 row.machine === machine &&
-                (hour.state !== "open" ||
-                  (row.total_penalty === null && row.partial_subtotal != null)),
+                inHour(hour, row),
             ),
           );
           const markers = view.hours.map((hour, i) =>

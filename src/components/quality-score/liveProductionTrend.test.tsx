@@ -102,11 +102,11 @@ it("keeps all eight Live hours, distinguishing gaps and certified handovers with
     hour("11:00", "12:00", [row("new", "X", "11:00", "11:30", 6)]),
     hour("12:00", "13:00", [row("new", "X", "12:00", "13:00", 5)]),
     hour("13:00", "14:00", [row("new", "X", "13:00", "14:00", 4)]),
-    hour("14:00", "15:00", [row("new", "X", "14:00", "15:00", 99)], "open"),
+    hour("14:00", "15:00", [row("new", "X", "14:00", "14:10", 99)], "open"),
   ];
   const view: LiveScores = {
     publication_id: "live",
-    published_at: t("14:04"),
+    published_at: t("14:10"),
     stale: false,
     mia_provisional: false,
     hours,
@@ -129,8 +129,8 @@ it("keeps all eight Live hours, distinguishing gaps and certified handovers with
   const a = within(screen.getByRole("region", { name: "AV31A" }));
   const chart = a.getByRole("img", { name: /Evoluci.n horaria/ });
   expect(chart.querySelectorAll("rect")).toHaveLength(8);
-  expect(chart.querySelectorAll("circle[data-result]")).toHaveLength(6);
-  expect(chart.querySelectorAll('line[stroke-width="2.3"]')).toHaveLength(2);
+  expect(chart.querySelectorAll("circle[data-result]")).toHaveLength(7);
+  expect(chart.querySelectorAll('line[stroke-width="2.3"]')).toHaveLength(3);
   expect(chart.querySelector('rect[fill="#fff8dc"]')).toHaveTextContent(
     "Sin datos publicados",
   );
