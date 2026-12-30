@@ -769,6 +769,7 @@ def test_mp9_owner_change_withdraws_the_previous_score_without_old_evidence():
     window = Window("previous", "HOUR", START, END, END)
     snapshot = FixtureSnapshot(
         {
+            "productions": [previous, current],
             "quality_scores": [
                 dict(
                     id_resultado=window.identity,
@@ -779,14 +780,20 @@ def test_mp9_owner_change_withdraws_the_previous_score_without_old_evidence():
                     corte=END,
                     vigente=True,
                 )
-            ]
+            ],
         }
     )
-    withdrawn, retries = mp9_ownership_changes(
+    previous_composition = {
+        "previous": {"root": dict(ID=1, ID_MODELO=2, ID_MAQUINA=31, FECHA_ON=START, FECHA_OFF=END)}
+    }
+    composition = {
+        "current": {"root": dict(ID=1, ID_MODELO=2, ID_MAQUINA=31, FECHA_ON=START, FECHA_OFF=None)}
+    }
+    withdrawn, retries, _ = mp9_ownership_changes(
         snapshot,
-        [previous, current],
-        {},
-        {},
+        [current],
+        previous_composition,
+        composition,
         100,
     )
     assert withdrawn == [window.identity]

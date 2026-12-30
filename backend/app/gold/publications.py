@@ -1157,7 +1157,9 @@ class Publisher:
             atomic_json(journal, state)
         self.failpoint("prepared")
         evidence = {}
-        dependencies = independent_dependencies(self.root, snapshot, head=previous)
+        dependencies = independent_dependencies(
+            self.root, snapshot, telemetry=evidence, head=previous
+        )
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
         withdrawn_scores = getattr(rows, "withdrawn_scores", ())
@@ -1589,7 +1591,9 @@ class Publisher:
             atomic_json(journal, state)
         self.failpoint("prepared")
         evidence = {}
-        dependencies = independent_dependencies(self.root, snapshot, head=previous)
+        dependencies = independent_dependencies(
+            self.root, snapshot, telemetry=evidence, head=previous
+        )
         prior_refs = {r["name"]: r for r in previous["tables"]} if previous else {}
         writes = {}
         withdrawn_scores = getattr(rows, "withdrawn_scores", ())
@@ -2011,6 +2015,24 @@ def install_independent_evidence(root, snapshot, *, telemetry=None, head=None):
                 None if size is None else telemetry["new_physical_bytes"] + size
             )
 
+    def copy_item(item):
+        if not isinstance(item, dict):
+            return
+        if item.get("parts_root"):
+            copy_tree(item["parts_root"])
+            return
+        if "family_roots" in item:
+            for node in item["family_roots"].values():
+                if node:
+                    copy_tree(node)
+            return
+        if "uri" in item:
+            copy(item)
+        for part in item.get("parts", ()):
+            copy_item(part)
+        for page in item.get("parts_pages", ()):
+            copy(page)
+
     def copy_tree(ref, prior=None):
         pending = [(ref, prior, False)]
         while pending:
@@ -2070,7 +2092,7 @@ def install_independent_evidence(root, snapshot, *, telemetry=None, head=None):
                     copy_tree(node, prior_ref.get("family_roots", {}).get(family))
         else:
             for item in evidence_files(ref):
-                copy(item)
+                copy_item(item)
     for ref in snapshot.wire_document["tables"]:
         for page in ref.get("parts_pages", []):
             publish_reference(snapshot.root, target, page)
@@ -2087,7 +2109,6 @@ def install_independent_evidence(root, snapshot, *, telemetry=None, head=None):
 
 def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
     """A Gold pointer can refer only to evidence already copied and verified locally."""
-    del telemetry
     if not _is_independent_input(snapshot):
         return []
     from .evidence import Evidence
@@ -2105,8 +2126,6 @@ def independent_dependencies(root, snapshot, *, telemetry=None, head=None):
                 return [dependency]
     try:
         Evidence.read_manifest(target, snapshot.publication_id)
-    except FileNotFoundError as exc:
-        raise IntegrityError(
-            "Gold pointer can refer only to evidence already copied and verified locally"
-        ) from exc
+    except FileNotFoundError:
+        return install_independent_evidence(root, snapshot, telemetry=telemetry, head=head)
     return _independent_pin(snapshot)

@@ -93,37 +93,107 @@ def _position(production):
     )
 
 
-def mp9_ownership_changes(visible, productions, previous_composition, composition, budget):
-    """Reassign published hours from current MP9 owners, without old Gold evidence."""
+def _composition_bounds(previous_composition, composition, changed):
+    from .context import stamp
+
+    stamps = []
+    open_ended = False
+    for identity in changed:
+        for source in (previous_composition.get(identity, {}), composition.get(identity, {})):
+            for row in (source.get("root"), *source.get("zf", ())):
+                if not row or not row.get("FECHA_ON"):
+                    continue
+                stamps.append(stamp(row["FECHA_ON"]))
+                if row.get("FECHA_OFF"):
+                    stamps.append(stamp(row["FECHA_OFF"]))
+                else:
+                    open_ended = True
+    if not stamps:
+        return None
+    start = hour_holding(min(stamps))[0]
+    end = None if open_ended else hour_holding(max(stamps))[0] + timedelta(hours=1)
+    return start, end
+
+
+def mp9_ownership_changes(
+    visible,
+    productions,
+    previous_composition,
+    composition,
+    budget,
+    *,
+    after=None,
+    until=None,
+):
+    """Reassign only hours touched by a catalog/MP9 change, paging if needed."""
+    changed = {
+        identity
+        for identity in set(previous_composition) | set(composition)
+        if previous_composition.get(identity) != composition.get(identity)
+    }
+    if not previous_composition or not changed:
+        return [], [], None
     field = ds.field
+    bounds = _composition_bounds(previous_composition, composition, changed)
+    start = datetime.fromisoformat(after) if after else (bounds[0] if bounds else None)
+    stop = bounds[1] if bounds and bounds[1] is not None else until
+    if start is not None:
+        slice_end = start + timedelta(hours=4)
+        if stop is not None:
+            slice_end = min(slice_end, stop)
+    else:
+        slice_end = stop
+    filters = [field("tipo_ventana").cast("string") == "HOUR"]
+    pruning = [("tipo_ventana", "=", "HOUR")]
+    if start is not None:
+        filters.append(field("inicio") >= start)
+        pruning.append(("inicio", ">=", start))
+    if slice_end is not None:
+        filters.append(field("inicio") < slice_end)
+        pruning.append(("inicio", "<", slice_end))
+    expression = filters[0]
+    for item in filters[1:]:
+        expression = expression & item
     scores = visible.rows(
         "quality_scores",
         columns=["id_resultado", "id_produccion", "inicio", "fin", "corte", "vigente"],
-        expression=field("tipo_ventana").cast("string") == "HOUR",
-        file_pruning_predicate=[("tipo_ventana", "=", "HOUR")],
+        expression=expression,
+        file_pruning_predicate=pruning,
         max_rows=budget,
     )
-    by_id = {row["id_produccion"]: row for row in productions}
+    identities = sorted({score["id_produccion"] for score in scores})
+    published = {}
+    if identities:
+        published = {
+            row["id_produccion"]: row
+            for row in visible.rows(
+                "productions",
+                expression=field("id_produccion").cast("string").isin(identities),
+                file_pruning_predicate=[("id_produccion", "in", identities)],
+                max_rows=budget,
+            )
+        }
     owners_at = {}
     withdrawn, retries = [], []
-    for score in scores:
+    for score in sorted(scores, key=lambda row: (row["inicio"], row["id_produccion"])):
         if score.get("vigente") is False:
             continue
         start, end = score["inicio"], score["fin"]
         published_id = score["id_produccion"]
-        published = by_id.get(published_id)
         key = (start, end)
         if key not in owners_at:
             owners_at[key] = canonical_hour(productions, start, end)[0]
         owners = owners_at[key]
+        located = published.get(published_id)
         current = owners.get(published_id)
-        if current is None and published is not None:
+        if current is None and located is not None:
             current = next(
-                (owner for owner in owners.values() if _position(owner) == _position(published)),
+                (owner for owner in owners.values() if _position(owner) == _position(located)),
                 None,
             )
+        if current is None or current["id_produccion"] != published_id:
             withdrawn.append(score["id_resultado"])
-        owner = current or published
+        owner = current
         if owner is None:
             continue
         chunk = _clip(owner, start, end, end)
@@ -131,12 +201,15 @@ def mp9_ownership_changes(visible, productions, previous_composition, compositio
             continue
         window = Window(owner["id_produccion"], "HOUR", start, end, chunk.cutoff)
         identity = owner["id_produccion"]
-        interval_changed = previous_composition and mp9_interval(
+        interval_changed = mp9_interval(
             previous_composition.get(identity, {}), window
         ) != mp9_interval(composition.get(identity, {}), window)
-        if published_id not in owners or interval_changed:
+        if published_id != identity or interval_changed:
             retries.append([identity, start.isoformat(), end.isoformat(), chunk.cutoff.isoformat()])
-    return withdrawn, retries
+    next_after = None
+    if slice_end is not None and (stop is None or slice_end < stop):
+        next_after = slice_end.isoformat()
+    return withdrawn, retries, next_after
 
 
 def recover_closures(

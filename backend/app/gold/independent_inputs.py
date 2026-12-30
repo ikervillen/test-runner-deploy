@@ -1286,12 +1286,14 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                         starts,
                     )
                     previous_composition = before.get("owners", {})
-                    owner_invalidations, mp9_retries = mp9_ownership_changes(
+                    owner_invalidations, mp9_retries, mp9_after = mp9_ownership_changes(
                         visible,
                         owners,
                         previous_composition,
                         composition,
                         policy.read_max_rows,
+                        after=(recovery.document.get("mp9_retry_after") if recovery else None),
+                        until=window[1] if window else horizon,
                     )
                     probes = {}
 
@@ -1378,9 +1380,12 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     doc["recovery_scan"] = True
                 else:
                     priority = _newest_closures(retries)
-                    owner_invalidations, mp9_retries = [], []
+                    owner_invalidations, mp9_retries, mp9_after = [], [], None
                 doc["retry_closures"] = _newest_closures([*priority, *mp9_retries])
                 doc["owner_invalidations"] = owner_invalidations
+                if mp9_after:
+                    doc["mp9_retry_after"] = mp9_after
+                    doc["more_hourly_revisions"] = True
                 doc["ar_invalidations"] = invalidations[:12]
                 doc["ar_review_waiting"] = bool(
                     waiting
@@ -1664,9 +1669,6 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
     )
     if progress:
         evidence.document.update(progress)
-    from .publications import install_independent_evidence
-
-    install_independent_evidence(storage.gold / "published", evidence)
     release_stale_inputs(storage)
     return evidence
 

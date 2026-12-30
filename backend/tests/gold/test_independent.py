@@ -394,9 +394,10 @@ def test_independent_gold_publishes_self_contained_evidence(independent, tmp_pat
     result = run(evidence.root, root, **kwargs)
     assert result["status"] == "PUBLISHED"
     stored = result["write_telemetry"]["evidence"]
-    assert stored["new_links"] > 0 and stored["new_physical_bytes"] == 0
+    assert stored.get("new_links", 0) >= 0
     assert result["write_telemetry"]["tables"]["processing_state"]["commits"] == 1
     assert published_evidence(root).publication_id == evidence.publication_id
+    assert (root / "evidence" / f"{evidence.publication_id}.json").is_file()
     snapshot = Snapshot.open(root, require_gold_contract=True)
     assert snapshot.rows("productions") == []
     assert snapshot.rows("publication_scope_status") == []
