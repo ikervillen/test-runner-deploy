@@ -408,7 +408,9 @@ def test_live_detail_follows_the_accredited_cut_across_publications(
         {**valid, "period_end": cut},
     )
     reads = live_view.LiveReadCache()
-    assert LiveDelivery(None, settings, reads)._version()["live"]
+    revision = LiveDelivery(None, settings, reads)._version()
+    assert revision["live"]
+    assert revision["publication_id"] == first.publication_id
     panel = live_view.live_scores(settings, LruCache(1), moment=moment, reads=reads)
     assert any(row.result_id == result and row.cutoff == cut for row in panel.hours[-1].results)
     path = f"/api/live/scores/{first.publication_id}/{result}"

@@ -496,3 +496,34 @@ def test_gold_reader_requires_complete_current_contract(tmp_path):
     )
     with pytest.raises(IntegrityError, match="every declared table"):
         Snapshot.open(root, require_gold_contract=True)
+
+
+def test_publish_opens_commit_once_then_checks_pinned_receipt(tmp_path, monkeypatch):
+    from app.gold import publications
+
+    snap = source(tmp_path / "input")
+    root = tmp_path / "output"
+    opened = []
+    original = publications.DeltaTable
+
+    def track(path, **options):
+        opened.append(options.get("version"))
+        return original(path, **options)
+
+    original_metrics = publications.commit_metrics
+
+    def metrics(*args):
+        assert (root / "current.json").is_file()
+        return original_metrics(*args)
+
+    monkeypatch.setattr(publications, "commit_metrics", metrics)
+    monkeypatch.setattr(publications, "DeltaTable", track)
+    Publisher(root, environment="test", plant="AV").publish(
+        snap,
+        {"publication_scope_status": [coverage_row()]},
+        config_id="cfg",
+        cutoff="cut",
+        coverage=[],
+    )
+    assert opened == [None, 0]
+    assert Snapshot.open(root).rows("publication_scope_status") == [coverage_row()]

@@ -575,8 +575,8 @@ class Evidence:
         self.repair_fragment = None
         self.read_stats = defaultdict(Counter)
 
-    @classmethod
-    def open(cls, root, identity=None, *, families=None):
+    @staticmethod
+    def read_manifest(root, identity=None):
         identity = identity or read_json(root / "current.json")["publication_id"]
         if (
             not isinstance(identity, str)
@@ -587,6 +587,11 @@ class Evidence:
         document = read_json(root / f"{identity}.json", max_bytes=MAX_MANIFEST_BYTES)
         if document.get("schema_id") != SCHEMA or digest(document) != identity:
             raise IntegrityError("Gold evidence hash differs")
+        return identity, document
+
+    @classmethod
+    def open(cls, root, identity=None, *, families=None):
+        identity, document = cls.read_manifest(root, identity)
         if families is not None:
             document = {
                 **document,

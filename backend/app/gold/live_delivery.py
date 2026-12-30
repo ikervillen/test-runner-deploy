@@ -210,6 +210,7 @@ class LiveDelivery:
         )
         policy = stamps(f"score-policy/{name}" for name in ("head.json", "effective.json"))
         return {
+            "publication_id": snapshot.publication_id,
             "configuration": digest(policy),
             "live": digest(
                 [

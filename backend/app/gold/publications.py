@@ -568,6 +568,11 @@ def reference(
     accepted business data merely by finding the highest Delta version.
     """
     table = DeltaTable(str(within(root, relative)), version=version)
+    return _receipt(root, name, relative, table, operation_id, operation_field)
+
+
+def _receipt(root, name, relative, table, operation_id, operation_field="gold_operation_id"):
+    version = table.version()
     receipt = {
         "operation_id": operation_id,
         "table_id": table.metadata().id,
@@ -604,23 +609,18 @@ def promote_cas(root: Path, our_refs: list[dict], *, lock_timeout: float = 60, *
         with portalocker.Lock(root / "writer.lock", timeout=min(5, remaining)):
             kwargs.pop("generation", None)
             kwargs.pop("previous", None)
-            if not (root / "current.json").exists():
-                return promote(
-                    root,
-                    list(our.values()),
-                    generation=1,
-                    previous=None,
-                    dependencies=declared_dependencies,
-                    **kwargs,
-                )
-            pointer, manifest = envelope(root)
-            latest = {ref["name"]: ref for ref in manifest["tables"]}
-            merged = dict(latest)
+            pointer = None
+            merged = {}
+            if (root / "current.json").exists():
+                pointer, manifest = envelope(root)
+                merged = {ref["name"]: ref for ref in manifest["tables"]}
             for name, ref in our.items():
                 target = within(root, ref["uri"])
-                if (target / "_delta_log").exists() and _delta_open(
-                    str(target), table=name
-                ).version() != ref["delta_version"]:
+                if (
+                    pointer
+                    and (target / "_delta_log").exists()
+                    and _delta_open(str(target), table=name).version() != ref["delta_version"]
+                ):
                     raise CommitConflict(name)
                 merged[name] = ref
             from .contracts import CONTRACTS
@@ -639,8 +639,8 @@ def promote_cas(root: Path, our_refs: list[dict], *, lock_timeout: float = 60, *
             return promote(
                 root,
                 list(merged.values()),
-                generation=pointer["generation"] + 1,
-                previous=pointer["publication_id"],
+                generation=pointer["generation"] + 1 if pointer else 1,
+                previous=pointer["publication_id"] if pointer else None,
                 dependencies=dependencies + [d for d in declared_dependencies if d.get("kind")],
                 **kwargs,
             )
@@ -1177,6 +1177,7 @@ class Publisher:
             )
             ref = state["receipts"].get(name)
             if ref is None:
+                after = None
                 current = (
                     _delta_open(str(target), table=name)
                     if (target / "_delta_log").exists()
@@ -1222,6 +1223,7 @@ class Publisher:
                     )
                     timings["compare_ms"] = round((time.perf_counter() - compare_start) * 1000, 2)
                 if last.get("gold_operation_id") == operation:
+                    after = current
                     if last.get("gold_content_hash") != scoped_hash:
                         raise IntegrityError("Existing commit has different transformation content")
                 elif (
@@ -1366,16 +1368,14 @@ class Publisher:
                             ref = prior_refs[name]
                     self.failpoint(f"commit:{name}")
                 if ref is None:
-                    current = _delta_open(str(target), table=name)
-                    ref = reference(self.root, name, rel, current.version(), operation)
+                    if after is None:
+                        after = _delta_open(str(target), table=name)
+                    ref = _receipt(self.root, name, rel, after, operation)
                 state["receipts"][name] = ref
                 atomic_json(journal, state)
-            writes[name] = {
-                **commit_metrics(target, ref, prior_refs.get(name), operation),
-                **timings,
-                "strategy": strategy,
-                "table_ms": round((time.perf_counter() - table_start) * 1000, 2),
-            }
+            timings["strategy"] = strategy
+            timings["table_ms"] = round((time.perf_counter() - table_start) * 1000, 2)
+            writes[name] = (target, prior_refs.get(name), timings)
             prior_refs[name] = ref
         if (
             existing_state is None
@@ -1383,72 +1383,31 @@ class Publisher:
             and pointer is not None
             and previous is not None
             and previous["coverage"] == coverage
-            and all(write["commits"] == 0 for write in writes.values())
+            and all(prior_refs[name]["operation_id"] != operation for name in writes)
         ):
             journal.unlink()
             return {
                 "status": "UNCHANGED",
                 "publication_id": pointer["publication_id"],
                 "write_telemetry": publication_metrics(
-                    writes,
+                    _write_metrics(writes, prior_refs, operation),
                     {},
                     round((time.perf_counter() - began) * 1000, 2),
                     validation_ms=validation_ms,
                 ),
             }
-        state["state"] = "VERIFIED"
-        atomic_json(journal, state)
-        self._verify_receipts(prior_refs.values())
-        self.failpoint("verified")
-        evidence = {}
-        manifest = promote_cas(
-            self.root,
-            list(prior_refs.values()),
-            environment=self.environment,
-            plant=self.plant,
-            input_id=snapshot.publication_id,
-            operation_id=operation,
-            generation=pointer["generation"] + 1 if pointer else 1,
-            previous=pointer["publication_id"] if pointer else None,
-            coverage=coverage,
-            dependencies=[
-                {
-                    "table": name,
-                    "input_versions": {
-                        parent: prior_refs[parent]["delta_version"]
-                        for parent in CONTRACTS[name].parents
-                        if parent in prior_refs
-                    },
-                }
-                for name in sorted(prior_refs)
-            ]
-            + independent_dependencies(self.root, snapshot, telemetry=evidence),
-            contract=expected_contract,
+        return self._finish(
+            snapshot,
+            prior_refs,
+            state,
+            journal,
+            operation,
+            coverage,
+            expected_contract,
+            writes,
+            began,
+            validation_ms,
         )
-        self.failpoint("promoted")
-        state["state"] = "ACKNOWLEDGED"
-        atomic_json(journal, state)
-        _capture_live_archive(self.root)
-        return {
-            "status": "PUBLISHED",
-            "publication_id": manifest["publication_id"],
-            "tables": len(prior_refs),
-            "write_telemetry": publication_metrics(
-                writes,
-                evidence,
-                round((time.perf_counter() - began) * 1000, 2),
-                validation_ms=validation_ms,
-            ),
-            **(
-                {
-                    "publication_scope_status_write": legacy_scope_metrics(
-                        writes["publication_scope_status"]
-                    )
-                }
-                if "publication_scope_status" in writes
-                else {}
-            ),
-        }
 
     def _publish(
         self,
@@ -1679,6 +1638,7 @@ class Publisher:
             )
             ref = state["receipts"].get(name)
             if ref is None:
+                after = None
                 current = (
                     _delta_open(str(target), table=name)
                     if (target / "_delta_log").exists()
@@ -1698,6 +1658,7 @@ class Publisher:
                             "Output changed outside the pending confirmed operation"
                         )
                 if last.get("gold_operation_id") == operation:
+                    after = current
                     if last.get("gold_content_hash") != scoped_hash:
                         raise IntegrityError("Existing commit has different transformation content")
                 elif last.get("gold_content_hash") == scoped_hash:
@@ -1841,19 +1802,43 @@ class Publisher:
                             ref = prior_refs[name]
                     self.failpoint(f"commit:{name}")
                 if ref is None:
-                    current = _delta_open(str(target), table=name)
-                    ref = reference(self.root, name, rel, current.version(), operation)
+                    if after is None:
+                        after = _delta_open(str(target), table=name)
+                    ref = _receipt(self.root, name, rel, after, operation)
                 state["receipts"][name] = ref
                 atomic_json(journal, state)
-            writes[name] = {
-                **commit_metrics(target, ref, prior_refs.get(name), operation),
-                **timings,
-                "strategy": strategy,
-                "table_ms": round((time.perf_counter() - table_start) * 1000, 2),
-            }
+            timings["strategy"] = strategy
+            timings["table_ms"] = round((time.perf_counter() - table_start) * 1000, 2)
+            writes[name] = (target, prior_refs.get(name), timings)
             prior_refs[name] = ref
-        state["state"] = "VERIFIED"
-        atomic_json(journal, state)
+        return self._finish(
+            snapshot,
+            prior_refs,
+            state,
+            journal,
+            operation,
+            coverage,
+            expected_contract,
+            writes,
+            began,
+            validation_ms,
+        )
+
+    def _finish(
+        self,
+        snapshot,
+        prior_refs,
+        state,
+        journal,
+        operation,
+        coverage,
+        expected_contract,
+        writes,
+        began,
+        validation_ms,
+    ):
+        # Each receipt is already durable. A retry verifies those receipts again
+        # until the atomic pointer swap, without a second intermediate journal.
         self._verify_receipts(prior_refs.values())
         self.failpoint("verified")
         evidence = {}
@@ -1864,38 +1849,43 @@ class Publisher:
             plant=self.plant,
             input_id=snapshot.publication_id,
             operation_id=operation,
-            generation=pointer["generation"] + 1 if pointer else 1,
-            previous=pointer["publication_id"] if pointer else None,
             coverage=coverage,
-            dependencies=[
-                {
-                    "table": name,
-                    "input_versions": {
-                        parent: prior_refs[parent]["delta_version"]
-                        for parent in CONTRACTS[name].parents
-                        if parent in prior_refs
-                    },
-                }
-                for name in sorted(prior_refs)
-            ]
-            + independent_dependencies(self.root, snapshot, telemetry=evidence),
+            dependencies=independent_dependencies(self.root, snapshot, telemetry=evidence),
             contract=expected_contract,
         )
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        # Delta log reads and allocation stats are telemetry, never a publication barrier.
+        metrics = _write_metrics(writes, prior_refs, operation)
         _capture_live_archive(self.root)
         return {
             "status": "PUBLISHED",
             "publication_id": manifest["publication_id"],
             "tables": len(prior_refs),
             "write_telemetry": publication_metrics(
-                writes,
+                metrics,
                 evidence,
                 round((time.perf_counter() - began) * 1000, 2),
                 validation_ms=validation_ms,
             ),
+            **(
+                {
+                    "publication_scope_status_write": legacy_scope_metrics(
+                        metrics["publication_scope_status"]
+                    )
+                }
+                if "publication_scope_status" in writes
+                else {}
+            ),
         }
+
+
+def _write_metrics(writes, refs, operation):
+    return {
+        name: {**commit_metrics(target, refs[name], previous, operation), **timings}
+        for name, (target, previous, timings) in writes.items()
+    }
 
 
 def _capture_live_archive(root) -> None:
@@ -1957,7 +1947,7 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         or snapshot.document.get("schema_id") != "quality-independent-input-v1"
     ):
         return []
-    from .evidence import MAX_MANIFEST_BYTES, SCHEMA, Evidence, evidence_files
+    from .evidence import MAX_MANIFEST_BYTES, Evidence, evidence_files
     from .evidence_storage import publish_reference
     from .fragment_index import FragmentIndex
 
@@ -2032,8 +2022,8 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         _, head = envelope(root)
         for dependency in head.get("dependencies", []):
             if dependency.get("kind") == "independent-input":
-                prior = Evidence.open(target, dependency["evidence_id"])
-                prior_tables = {ref["name"]: ref for ref in prior.document["tables"]}
+                _, prior = Evidence.read_manifest(target, dependency["evidence_id"])
+                prior_tables = {ref["name"]: ref for ref in prior["tables"]}
                 break
     for ref in snapshot.document["tables"]:
         prior_ref = prior_tables.get(ref["name"], {})
@@ -2056,9 +2046,8 @@ def independent_dependencies(root, snapshot, *, telemetry=None):
         )
     else:
         immutable_json(target / manifest_name, snapshot.wire_document, max_bytes=MAX_MANIFEST_BYTES)
-    copied = Evidence.open(target, snapshot.publication_id)
-    if copied.document["schema_id"] != SCHEMA:
-        raise IntegrityError("Gold copied evidence schema differs")
+    # Validate the installed manifest and descriptor pages once, including hardlinks.
+    Evidence.open(target, snapshot.publication_id)
     return [
         {
             "kind": "independent-input",
