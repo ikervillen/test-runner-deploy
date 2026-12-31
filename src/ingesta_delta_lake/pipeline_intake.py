@@ -191,11 +191,12 @@ class Intake:
         return recovered
 
     def publish_captures(self, exchange, *, limit):
-        from .exchange_storage import publish_bronze_segments
+        from .exchange_storage import publish_bronze_segments, recover_bronze_publication
 
         root = exchange / "bronze"
         root.mkdir(parents=True, exist_ok=True)
         identity = json.loads(self.setting("identity"))["identity"]
+        recovered = recover_bronze_publication(root, self)
         cursor = int(self.setting("published_capture_sequence") or 0)
         if (root / "current.json").exists():
             previous = json.loads((root / "current.json").read_text())
@@ -207,10 +208,11 @@ class Intake:
         if rows:
             publish_bronze_segments(root, identity, self.lane, rows)
             self.set("published_capture_sequence", str(rows[-1]["rowid"]))
+        recover_bronze_publication(root, self)
         from .pipeline_bronze import PARAM_FAMILY, sync_family_index
 
         sync_family_index(root, self, PARAM_FAMILY)
-        return len(rows)
+        return recovered + len(rows)
 
     def failure(self, path, reason):
         identity, stamp = digest([str(path), reason]), now()

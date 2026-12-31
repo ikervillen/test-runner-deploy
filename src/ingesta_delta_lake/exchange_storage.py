@@ -108,7 +108,7 @@ def publish_bronze_segments(root, identity, lane, rows):
     last = None
     for row in rows:
         document = bronze_document(identity, lane, row)
-        start, _ = bronze_block(root, document["sequence"])
+        _, start = bronze_block(root, document["sequence"])
         grouped.setdefault(start, []).append(document)
         last = document
     for start, documents in grouped.items():
@@ -117,8 +117,44 @@ def publish_bronze_segments(root, identity, lane, rows):
         root / "current.json",
         {key: last[key] for key in ("schema_id", "identity", "lane", "sequence", "capture_id")},
     )
-    intent.unlink(missing_ok=True)
     return last
+
+
+def recover_bronze_publication(root, intake):
+    """Resume or close a Bronze publication interrupted after its intent was recorded."""
+    intent_path = root / "publish-intent.json"
+    if not intent_path.is_file():
+        return 0
+    intent = json.loads(intent_path.read_text(encoding="utf-8"))
+    identity = json.loads(intake.setting("identity"))["identity"]
+    if intent.get("identity") != identity or intent.get("lane") != intake.lane:
+        raise IntegrityError("Bronze publication intent belongs to another producer")
+    through = intent.get("through")
+    if type(through) is not int or through < 1:
+        raise IntegrityError("Bronze publication intent is invalid")
+    cursor = int(intake.setting("published_capture_sequence") or 0)
+    pointer = root / "current.json"
+    published = (
+        json.loads(pointer.read_text(encoding="utf-8"))["sequence"] if pointer.is_file() else 0
+    )
+    if cursor >= through and published >= through:
+        intent_path.unlink(missing_ok=True)
+        return 0
+    rows = intake.db.execute(
+        "SELECT rowid,* FROM inputs WHERE rowid>? AND rowid<=? ORDER BY rowid",
+        (cursor, through),
+    ).fetchall()
+    if rows:
+        publish_bronze_segments(root, identity, intake.lane, rows)
+        intake.set("published_capture_sequence", str(rows[-1]["rowid"]))
+    published = (
+        json.loads(pointer.read_text(encoding="utf-8"))["sequence"] if pointer.is_file() else 0
+    )
+    cursor = int(intake.setting("published_capture_sequence") or 0)
+    if cursor >= through and published >= through:
+        intent_path.unlink(missing_ok=True)
+        return len(rows)
+    raise IntegrityError("Bronze publication intent could not be recovered")
 
 
 def bronze_document(identity, lane, row):

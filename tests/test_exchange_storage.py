@@ -8,7 +8,12 @@ import pytest
 
 from ingesta_delta_lake import pipeline_publications
 from ingesta_delta_lake.common import digest
-from ingesta_delta_lake.exchange_storage import BRONZE_BLOCK, compact_bronze, compact_silver
+from ingesta_delta_lake.exchange_storage import (
+    BRONZE_BLOCK,
+    bronze_document,
+    compact_bronze,
+    compact_silver,
+)
 from ingesta_delta_lake.pipeline_bronze import BronzeFeed
 from ingesta_delta_lake.pipeline_intake import Intake
 from ingesta_delta_lake.pipeline_publications import SilverSnapshot, immutable_json
@@ -109,7 +114,16 @@ def test_bronze_restores_a_missing_exchange_descriptor_from_its_owner(tmp_path):
         feed = BronzeFeed(SimpleNamespace(exchange=exchange, bronze=bronze))
         before = list(feed.captures(after=0, limit=BRONZE_BLOCK + 1))
         root = exchange / "bronze"
-        assert not (root / "entries").exists() or not list((root / "entries").glob("*.json"))
+        entries = root / "entries"
+        entries.mkdir()
+        for row in intake.db.execute("SELECT rowid,* FROM inputs ORDER BY rowid"):
+            atomic_json(entries / f"{row['rowid']}.json", bronze_document("producer", "live", row))
+        for pack in (root / "packs").glob("*.json.gz"):
+            pack.unlink()
+        (entries / "5.json").unlink()
+        assert compact_bronze(root, intake, before=time() + 1, through=BRONZE_BLOCK) > 0
         assert compact_bronze(root, intake, before=time() + 1, through=BRONZE_BLOCK) == 0
         assert list(feed.captures(after=0, limit=BRONZE_BLOCK + 1)) == before
+        assert not (entries / "5.json").exists()
+        assert len(list(entries.glob("*.json"))) == 1
         assert feed.read(before[4], max_file_bytes=128) == raw.read_bytes()

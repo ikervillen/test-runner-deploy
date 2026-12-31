@@ -3,11 +3,13 @@ import json
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from time import time
 
 import pytest
 from test_pipeline_runtime import pipeline_config as pipeline_config
 
 from ingesta_delta_lake.common import IntegrityError
+from ingesta_delta_lake.exchange_storage import BRONZE_BLOCK, bronze_document, compact_bronze
 from ingesta_delta_lake.pipeline_bronze import BronzeFeed
 from ingesta_delta_lake.pipeline_coverage import journal_rows
 from ingesta_delta_lake.pipeline_intake import Intake
@@ -235,3 +237,128 @@ def test_bronze_family_index_returns_only_parameter_revisions(config, pipeline_c
     assert feed.family_through("MP9_PARAM_MODELO") == feed.sequence
     assert [capture.family for capture in captures] == ["MP9_PARAM_MODELO", "MP9_PARAM_MODELO"]
     assert captures[0].sequence < captures[1].sequence <= feed.sequence
+
+
+def test_bronze_publication_resumes_an_interrupted_intent(config, pipeline_config, monkeypatch):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    path = config.sources[0][1] / "SIP_MODELO.csv"
+    path.write_text("2;3082/360;1;\n")
+    original = capture(worker.source, "AV21", path, None)
+    root = worker.storage.exchange / "bronze"
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        intake.remember("SIP_MODELO", original)
+        real = atomic_json
+
+        def interrupt(target, value):
+            if Path(target).name == "current.json" and Path(target).parent == root:
+                raise OSError("interrupted publication")
+            return real(target, value)
+
+        monkeypatch.setattr("ingesta_delta_lake.runtime.atomic_json", interrupt)
+        with pytest.raises(OSError, match="interrupted publication"):
+            intake.publish_captures(worker.storage.exchange, limit=1)
+        assert (root / "publish-intent.json").is_file()
+        assert not (root / "current.json").exists()
+    monkeypatch.undo()
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        assert intake.publish_captures(worker.storage.exchange, limit=1) == 1
+        assert not (root / "publish-intent.json").exists()
+    published = list(BronzeFeed(worker.storage).captures(after=0, limit=1))
+    assert len(published) == 1 and published[0].snapshot.sha256 == original.sha256
+
+
+def test_bronze_reader_loads_each_compressed_block_once(config, pipeline_config, monkeypatch):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        for item in range(BRONZE_BLOCK):
+            path = folder / f"{item}.csv"
+            path.write_text(f"2;3082/360;{item};\n")
+            intake.remember("SIP_MODELO", capture(worker.source, "AV21", path, None))
+        intake.publish_captures(worker.storage.exchange, limit=BRONZE_BLOCK)
+    loads = []
+    real = __import__(
+        "ingesta_delta_lake.pipeline_bronze", fromlist=["load_bronze_pack"]
+    ).load_bronze_pack
+
+    def counted(root, sequence):
+        loads.append(sequence)
+        return real(root, sequence)
+
+    monkeypatch.setattr("ingesta_delta_lake.pipeline_bronze.load_bronze_pack", counted)
+    published = list(BronzeFeed(worker.storage).captures(after=0, limit=BRONZE_BLOCK))
+    assert len(published) == BRONZE_BLOCK
+    assert loads == [1]
+
+
+def test_bronze_family_index_advances_without_rewriting_when_no_parameters_arrive(
+    config, pipeline_config
+):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    index = worker.storage.exchange / "bronze" / "by-family" / "MP9_PARAM_MODELO.json"
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        path = folder / "01_MP9_PARAM_MODELO.csv"
+        path.write_bytes(b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                path,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        before = index.read_bytes()
+        other = folder / "backlog.csv"
+        other.write_bytes(b"1;01/11/2026 06:00:00;1;0;0;0;\n")
+        intake.remember("CONT_GEN", capture(worker.source, "AV21", other, None))
+        intake.publish_captures(worker.storage.exchange, limit=1)
+    feed = BronzeFeed(worker.storage)
+    assert index.read_bytes() == before
+    assert feed.family_through("MP9_PARAM_MODELO") == feed.sequence == 2
+    assert [capture.sequence for capture in feed.family_captures("MP9_PARAM_MODELO", after=0)] == [
+        1
+    ]
+
+
+def test_bronze_reader_keeps_legacy_entries_and_new_packs_during_retirement(
+    config, pipeline_config
+):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        for item in range(BRONZE_BLOCK + 1):
+            path = folder / f"{item}.csv"
+            path.write_text(f"2;3082/360;{item};\n")
+            intake.remember("SIP_MODELO", capture(worker.source, "AV21", path, None))
+        intake.publish_captures(worker.storage.exchange, limit=BRONZE_BLOCK + 1)
+        root = worker.storage.exchange / "bronze"
+        entries = root / "entries"
+        entries.mkdir()
+        identity = json.loads(intake.setting("identity"))["identity"]
+        for row in intake.db.execute("SELECT rowid,* FROM inputs ORDER BY rowid"):
+            atomic_json(entries / f"{row['rowid']}.json", bronze_document(identity, "live", row))
+        feed = BronzeFeed(worker.storage)
+        before = list(feed.captures(after=0, limit=BRONZE_BLOCK + 1))
+        assert compact_bronze(root, intake, before=time() + 1, through=BRONZE_BLOCK) > 0
+        after = list(BronzeFeed(worker.storage).captures(after=0, limit=BRONZE_BLOCK + 1))
+    assert after == before
+    assert not (entries / "1.json").exists()
+    assert (entries / f"{BRONZE_BLOCK + 1}.json").is_file()

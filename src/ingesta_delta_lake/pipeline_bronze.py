@@ -6,13 +6,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .common import IntegrityError, digest
-from .exchange_storage import load_bronze_pack
+from .exchange_storage import bronze_block, load_bronze_pack
 from .pipeline_policy import LANES
 from .runtime import atomic_json
 from .sources import Snapshot, _read_limited, capture_identity
 
 PARAM_FAMILY = "MP9_PARAM_MODELO"
 FAMILY_INDEX_SCHEMA = "fenix-bronze-family-v1"
+FAMILY_THROUGH_SCHEMA = "fenix-bronze-family-through-v1"
 
 
 @dataclass(frozen=True)
@@ -51,10 +52,10 @@ class BronzeFeed:
                 entry = self.root / "entries" / f"{sequence}.json"
                 if entry.is_file():
                     return json.loads(entry.read_text())
-            start, records = load_bronze_pack(self.root, sequence)
+            _, start = bronze_block(self.root, sequence)
             if start != packed_start:
-                packed_start, packed = start, records
-            index = sequence - start
+                packed_start, packed = load_bronze_pack(self.root, sequence)
+            index = sequence - packed_start
             if index >= len(packed):
                 raise IntegrityError("Compacted Bronze Exchange block is incomplete")
             return packed[index]
@@ -68,7 +69,15 @@ class BronzeFeed:
             return None
         value = json.loads(path.read_text())
         self._family_index(family, value)
-        return value["through"]
+        through = value["through"]
+        accredited = _family_through_pointer(
+            self.root, family, self.identity, self.lane, self.sequence
+        )
+        if accredited is not None:
+            through = max(through, accredited)
+        if through > self.sequence:
+            raise IntegrityError("Invalid Bronze family index")
+        return through
 
     def family_captures(self, family, *, after, through=None):
         if type(after) is not int or after < 0:
@@ -139,8 +148,39 @@ class BronzeFeed:
         return data
 
 
+def _family_through_pointer(root, family, identity, lane, sequence):
+    path = root / "by-family" / f"{family}.through.json"
+    if not path.is_file():
+        return None
+    value = json.loads(path.read_text())
+    if (
+        value.get("schema_id") != FAMILY_THROUGH_SCHEMA
+        or value.get("identity") != identity
+        or value.get("lane") != lane
+        or value.get("family") != family
+        or type(value.get("through")) is not int
+        or value["through"] < 0
+        or value["through"] > sequence
+    ):
+        raise IntegrityError("Invalid Bronze family index")
+    return value["through"]
+
+
+def _write_family_through(root, published, family):
+    atomic_json(
+        root / "by-family" / f"{family}.through.json",
+        {
+            "schema_id": FAMILY_THROUGH_SCHEMA,
+            "identity": published["identity"],
+            "lane": published["lane"],
+            "family": family,
+            "through": published["sequence"],
+        },
+    )
+
+
 def sync_family_index(root, intake, family):
-    """Append new family captures; rewrite the index only when the feed advances."""
+    """Append new family captures; advance the accredited cursor without rewriting otherwise."""
     from .exchange_storage import bronze_document
 
     pointer = root / "current.json"
@@ -149,14 +189,7 @@ def sync_family_index(root, intake, family):
     published = json.loads(pointer.read_text())
     path = root / "by-family" / f"{family}.json"
     previous = json.loads(path.read_text()) if path.is_file() else None
-    if (
-        previous
-        and previous.get("identity") == published["identity"]
-        and previous.get("lane") == published["lane"]
-        and previous.get("through") == published["sequence"]
-    ):
-        return 0
-    after = 0
+    accredited = 0
     captures = []
     if (
         previous
@@ -166,22 +199,34 @@ def sync_family_index(root, intake, family):
         and previous["through"] <= published["sequence"]
         and isinstance(previous.get("captures"), list)
     ):
-        after = previous["through"]
+        accredited = previous["through"]
         captures = list(previous["captures"])
+    pointed = _family_through_pointer(
+        root, family, published["identity"], published["lane"], published["sequence"]
+    )
+    if pointed is not None:
+        accredited = max(accredited, pointed)
+    if previous and accredited == published["sequence"]:
+        return 0
     rows = intake.db.execute(
         "SELECT rowid, input_id, family, descriptor FROM inputs "
         "WHERE family=? AND rowid>? AND rowid<=? ORDER BY rowid",
-        (family, after, published["sequence"]),
+        (family, accredited, published["sequence"]),
     )
-    captures.extend(bronze_document(published["identity"], published["lane"], row) for row in rows)
-    document = {
-        "schema_id": FAMILY_INDEX_SCHEMA,
-        "identity": published["identity"],
-        "lane": published["lane"],
-        "family": family,
-        "through": published["sequence"],
-        "captures": captures,
-    }
+    added = [bronze_document(published["identity"], published["lane"], row) for row in rows]
     path.parent.mkdir(exist_ok=True)
-    atomic_json(path, document)
-    return len(captures) - len(previous["captures"] if previous and after else [])
+    if previous is None or added:
+        captures.extend(added)
+        atomic_json(
+            path,
+            {
+                "schema_id": FAMILY_INDEX_SCHEMA,
+                "identity": published["identity"],
+                "lane": published["lane"],
+                "family": family,
+                "through": published["sequence"],
+                "captures": captures,
+            },
+        )
+    _write_family_through(root, published, family)
+    return len(added)
