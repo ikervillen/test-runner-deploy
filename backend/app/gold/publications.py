@@ -54,6 +54,100 @@ RETENTION = {
     "delta.logRetentionDuration": "interval 7 days",
     "delta.deletedFileRetentionDuration": "interval 7 days",
 }
+PENDING_INDEX = "pending-operations.json"
+
+
+def _operations_stamp(folder):
+    files = list(folder.glob("*.json")) if folder.is_dir() else []
+    latest = max((path.stat().st_mtime_ns for path in files), default=0)
+    return {"count": len(files), "mtime_ns": latest}
+
+
+def remember_pending(root, operation_id, state):
+    """Keep a compact pending-operation index beside the publication pointer."""
+    path = root / PENDING_INDEX
+    identities = []
+    if path.is_file():
+        try:
+            identities = list(read_json(path).get("operation_ids", []))
+        except (OSError, ValueError, IntegrityError):
+            identities = []
+    identities = [item for item in identities if item != operation_id]
+    if state != "ACKNOWLEDGED":
+        identities.append(operation_id)
+    atomic_json(
+        path,
+        {
+            "schema_id": "gold-pending-operations-v1",
+            "operation_ids": sorted(set(identities)),
+            "stamp": _operations_stamp(root / "operations"),
+        },
+    )
+
+
+def pending_journals(root):
+    """Return pending journals from the compact index, rebuilding it if inconsistent."""
+    folder = root / "operations"
+    index = root / PENDING_INDEX
+    stamp = _operations_stamp(folder)
+    if index.is_file() and folder.is_dir():
+        try:
+            record = read_json(index)
+            identities = record["operation_ids"]
+            paths = [folder / f"{identity}.json" for identity in identities]
+            if record.get("stamp") == stamp and all(path.is_file() for path in paths):
+                return paths
+        except (OSError, ValueError, KeyError, TypeError, IntegrityError):
+            pass
+    paths = sorted(folder.glob("*.json")) if folder.is_dir() else []
+    pending = []
+    for path in paths:
+        if read_json(path).get("state") != "ACKNOWLEDGED":
+            pending.append(path.stem)
+    if folder.is_dir() or pending:
+        atomic_json(
+            root / PENDING_INDEX,
+            {
+                "schema_id": "gold-pending-operations-v1",
+                "operation_ids": pending,
+                "stamp": _operations_stamp(folder),
+            },
+        )
+    return [folder / f"{identity}.json" for identity in pending]
+
+
+def _begin_preparation(root, operation, input_id, base_id, cutoff):
+    """Record the operation before revision replay so a crash is recoverable."""
+    folder = root / "operations"
+    folder.mkdir(parents=True, exist_ok=True)
+    journal = folder / f"{operation}.json"
+    if journal.is_file():
+        state = read_json(journal)
+        if state.get("state") == "PREPARING" and (
+            state.get("input_publication_id") != input_id
+            or state.get("base_publication_id") != base_id
+        ):
+            raise IntegrityError("Prepared operation inputs or base publication changed")
+        return
+    pending = [
+        path
+        for path in folder.glob("*.json")
+        if path != journal and read_json(path).get("state") != "ACKNOWLEDGED"
+    ]
+    if pending:
+        raise IntegrityError("Recover the pending operation before publishing another input")
+    atomic_json(
+        journal,
+        {
+            "operation_id": operation,
+            "input_publication_id": input_id,
+            "base_publication_id": base_id,
+            "cutoff": cutoff,
+            "state": "PREPARING",
+            "receipts": {},
+        },
+    )
+    remember_pending(root, operation, "PREPARING")
 
 
 def _packed_update(tables, legacy, industrial, pack):
@@ -979,6 +1073,14 @@ class Publisher:
         operation = digest(["gold-v1", snapshot.publication_id, config_id, cutoff, scope])
         pointer_path = self.root / "current.json"
         pointer, previous = envelope(self.root) if pointer_path.exists() else (None, None)
+        if not pointer or pointer["publication_id"] != operation:
+            _begin_preparation(
+                self.root,
+                operation,
+                snapshot.publication_id,
+                previous["publication_id"] if previous else None,
+                cutoff,
+            )
         if previous and (
             previous["environment"] != self.environment or previous["plant"] != self.plant
         ):
@@ -1045,6 +1147,8 @@ class Publisher:
         live = getattr(snapshot, "document", {}).get("lane") == "live"
         journal = self.root / "operations" / f"{operation}.json"
         existing_state = read_json(journal) if journal.is_file() else None
+        if existing_state and existing_state.get("state") == "PREPARING":
+            existing_state = None
         previous_journal = (
             self.root / "operations" / f"{previous['publication_id']}.json"
             if live and previous
@@ -1119,6 +1223,7 @@ class Publisher:
                 if state["state"] != "ACKNOWLEDGED":
                     state["state"] = "ACKNOWLEDGED"
                     atomic_json(journal, state)
+                    remember_pending(self.root, operation, "ACKNOWLEDGED")
             return {"status": "UNCHANGED", "publication_id": operation}
         if existing_state is not None:
             state = existing_state
@@ -1134,8 +1239,8 @@ class Publisher:
                 raise IntegrityError("Operation was already published and has been superseded")
             pending = [
                 p
-                for p in (self.root / "operations").glob("*.json")
-                if read_json(p)["state"] != "ACKNOWLEDGED"
+                for p in pending_journals(self.root)
+                if p != journal or read_json(p).get("state") != "PREPARING"
             ]
             if pending and hours is None and fact_bounds is None:
                 raise IntegrityError(
@@ -1155,6 +1260,7 @@ class Publisher:
                     reuse_score_basis=reuse_basis,
                 )
             atomic_json(journal, state)
+            remember_pending(self.root, operation, "PREPARED")
         self.failpoint("prepared")
         evidence = {}
         dependencies = independent_dependencies(
@@ -1452,6 +1558,14 @@ class Publisher:
         operation = digest(["gold-v1", snapshot.publication_id, config_id, cutoff, scopes])
         pointer_path = self.root / "current.json"
         pointer, previous = envelope(self.root) if pointer_path.exists() else (None, None)
+        if not pointer or pointer["publication_id"] != operation:
+            _begin_preparation(
+                self.root,
+                operation,
+                snapshot.publication_id,
+                previous["publication_id"] if previous else None,
+                cutoff,
+            )
         if previous and (
             previous["environment"] != self.environment or previous["plant"] != self.plant
         ):
@@ -1529,10 +1643,24 @@ class Publisher:
                         )
                     )
             if "processing_state" in rows and "processing_state" in prior_by_name:
-                old_scopes = {
-                    r["scope_id"]: r
-                    for r in Snapshot(self.root, previous).rows("publication_scope_status")
-                }
+                scope_ids = sorted(
+                    {
+                        row.get("scope_id")
+                        for row in rows["processing_state"]
+                        if row.get("base_kind") == "publication_scope_status"
+                        and row.get("scope_id")
+                    }
+                )
+                old_scopes = {}
+                if scope_ids:
+                    old_scopes = {
+                        r["scope_id"]: r
+                        for r in Snapshot(self.root, previous, _scoped=True).rows(
+                            "publication_scope_status",
+                            expression=ds.field("scope_id").cast("string").isin(scope_ids),
+                            file_pruning_predicate=[("scope_id", "in", scope_ids)],
+                        )
+                    }
                 for row in rows["processing_state"]:
                     if row.get("base_kind") != "publication_scope_status":
                         continue
@@ -1558,11 +1686,20 @@ class Publisher:
                     raise IntegrityError("Repeated operation produced different data")
                 state["state"] = "ACKNOWLEDGED"
                 atomic_json(journal, state)
+                remember_pending(self.root, operation, "ACKNOWLEDGED")
             return {"status": "UNCHANGED", "publication_id": operation}
         journal = self.root / "operations" / f"{operation}.json"
         if journal.exists():
             state = read_json(journal)
-            if state["table_hashes"] != hashes:
+            if state.get("state") == "PREPARING":
+                if state.get("base_publication_id") != (
+                    previous["publication_id"] if previous else None
+                ):
+                    raise IntegrityError("Preparation base publication changed")
+                state.update(state="PREPARED", table_hashes=hashes, receipts={})
+                atomic_json(journal, state)
+                remember_pending(self.root, operation, "PREPARED")
+            elif state["table_hashes"] != hashes:
                 raise IntegrityError("Recovery inputs or transformation changed")
             if state["state"] == "ACKNOWLEDGED":
                 raise IntegrityError(
@@ -1574,8 +1711,8 @@ class Publisher:
                 raise IntegrityError("Operation was already published and has been superseded")
             pending = [
                 p
-                for p in (self.root / "operations").glob("*.json")
-                if read_json(p)["state"] != "ACKNOWLEDGED"
+                for p in pending_journals(self.root)
+                if p != journal or read_json(p).get("state") != "PREPARING"
             ]
             if pending and not (hours or fact_bounds):
                 raise IntegrityError(
@@ -1589,6 +1726,7 @@ class Publisher:
                 "receipts": {},
             }
             atomic_json(journal, state)
+            remember_pending(self.root, operation, "PREPARED")
         self.failpoint("prepared")
         evidence = {}
         dependencies = independent_dependencies(
@@ -1869,6 +2007,7 @@ class Publisher:
         self.failpoint("promoted")
         state["state"] = "ACKNOWLEDGED"
         atomic_json(journal, state)
+        remember_pending(self.root, operation, "ACKNOWLEDGED")
         # Delta log reads and allocation stats are telemetry, never a publication barrier.
         metrics = _write_metrics(writes, prior_refs, operation)
         _capture_live_archive(self.root)

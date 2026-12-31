@@ -1356,9 +1356,32 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                     )
                     priority = _newest_closures([*candidates, *retries])
                     recent["selected"] = len(priority)
-                    recent["deferred"] = 0
-                    budget += len(priority)
+                    recent["deferred"] = max(0, len(priority) - budget)
+                    if len(priority) > budget:
+                        priority = priority[:budget]
+                        doc["more_hourly_revisions"] = True
                     recovery_stats["budget"] = budget
+                    previous_cut = (
+                        _source_horizon(previous.manifest["coverage"])
+                        if previous is not None
+                        else None
+                    )
+                    live_first = bool(
+                        window
+                        and previous_cut is not None
+                        and horizon - previous_cut
+                        > timedelta(seconds=max(policy.window_seconds * 6, 1800))
+                    )
+                    if live_first:
+                        current = [
+                            row for row in priority if datetime.fromisoformat(row[1]) >= window[0]
+                        ]
+                        if len(current) < len(priority):
+                            doc["deferred_closures"] = len(priority) - len(current)
+                            priority = current
+                            doc["more_hourly_revisions"] = True
+                            doc["live_priority"] = "P1"
+                        bounds = None
                     reserved = RECOVERY_MIN if first_hour < recent_start else 0
                     if bounds and bounds[1] > recent_start:
                         state.pop("after", None)
@@ -1400,7 +1423,11 @@ def export(pipelines, lane, config, *, ar_categories=None, score_config_id=None)
                 else:
                     priority = _newest_closures(retries)
                     owner_invalidations, mp9_retries, mp9_after = [], [], None
-                doc["retry_closures"] = _newest_closures([*priority, *mp9_retries])
+                merged = _newest_closures([*priority, *mp9_retries])
+                if window and len(merged) > budget:
+                    merged = merged[:budget]
+                    doc["more_hourly_revisions"] = True
+                doc["retry_closures"] = merged
                 doc["owner_invalidations"] = owner_invalidations
                 if mp9_after:
                     doc["mp9_retry_after"] = mp9_after

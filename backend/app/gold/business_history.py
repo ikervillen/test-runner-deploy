@@ -133,6 +133,79 @@ def _rows_for(snapshot, name, rows):
     }
 
 
+LAST_REVISION_STATS: dict = {}
+
+
+def _packages(root, source, scores, scopes, *, components=None, details=None, telemetry=None):
+    """Read each required table once, then assemble and replay one package per score."""
+    scores = list(scores)
+    if not scores:
+        return {}
+    identities = {score["id_resultado"] for score in scores}
+    stats = telemetry if telemetry is not None else {}
+    stats["basis_loads"] = stats.get("basis_loads", 0) + 1
+    loaded = {}
+    pinned_scores = [{**score, "basis_publication_id": None} for score in scores]
+    for identity, tables, refs in _basis_tables(
+        root,
+        source,
+        pinned_scores,
+        components_by_result=components,
+    ):
+        loaded[identity] = (dict(tables), refs)
+    if details is None:
+        details = {}
+        for name in DETAILS:
+            if name == "quality_score_components" and components is not None:
+                details[name] = components
+                continue
+            stats["detail_queries"] = stats.get("detail_queries", 0) + 1
+            details[name] = _groups(
+                source,
+                name,
+                "id_resultado",
+                identities,
+                detail_components=components,
+            )
+    configs = {}
+    packages = {}
+    for score in scores:
+        identity = score["id_resultado"]
+        tables, refs = loaded[identity]
+        for name in DETAILS:
+            tables[name] = details.get(name, {}).get(identity, [])
+        scope = scopes.get(identity)
+        official = has_official_total(score["formula_version"]) and score["tipo_ventana"] == "HOUR"
+        if official:
+            if scope is None or scope["period_end"] != score["corte"]:
+                raise IntegrityError(f"Missing original scope for {identity}")
+            config_id = score["config_id"]
+            if config_id not in configs:
+                configs[config_id] = configuration(root, config_id)
+                stats["config_loads"] = stats.get("config_loads", 0) + 1
+            else:
+                stats["config_reuses"] = stats.get("config_reuses", 0) + 1
+            stats["replays"] = stats.get("replays", 0) + 1
+            replay(
+                {
+                    "score": score,
+                    "scope": scope,
+                    "tables": tables,
+                    "reference": refs,
+                    "config": configs[config_id],
+                    "publication": source.publication_id,
+                }
+            )
+        elif score.get("config_id"):
+            config_id = score["config_id"]
+            if config_id not in configs:
+                configs[config_id] = configuration(root, config_id)
+                stats["config_loads"] = stats.get("config_loads", 0) + 1
+        packages[identity] = {**tables, **refs}
+    stats["packages"] = stats.get("packages", 0) + len(packages)
+    return packages
+
+
 def _package(root, source, score, scope, *, components=None, verify_aggregate=False):
     identity = score["id_resultado"]
     _, tables, reference_rows = next(
@@ -193,6 +266,23 @@ def _stage_period(root, head, start, end, floor, check, after=None):
     checked = 0
     recovered = []
     last = after
+    prepared = {}
+    head_scores = [
+        score
+        for score in scores
+        if score["corte"] > floor
+        and score.get("vigente") is not False
+        and (not after or [score["inicio"].isoformat(), score["id_resultado"]] > after)
+        and (
+            not score.get("basis_publication_id")
+            or score.get("basis_publication_id") == head.publication_id
+        )
+    ]
+    if head_scores:
+        try:
+            prepared = _packages(root, head, head_scores, scopes)
+        except MissingDeltaData:
+            prepared = {}
     for score in sorted(scores, key=lambda row: (row["inicio"], row["id_resultado"])):
         key = [score["inicio"].isoformat(), score["id_resultado"]]
         if after and key <= after:
@@ -214,7 +304,9 @@ def _stage_period(root, head, start, end, floor, check, after=None):
                 source = sources[pin]
             scope = scopes.get(score["id_resultado"])
             try:
-                package = _package(root, source, score, scope)
+                package = prepared.get(score["id_resultado"])
+                if package is None or source is not head:
+                    package = _package(root, source, score, scope)
             except MissingDeltaData as missing:
                 if source is head:
                     raise
@@ -340,8 +432,9 @@ def previous_revisions(root, head, old_scores, rows, cutoff):
     for row in rows.get("score_components", ()):
         if row["id_resultado"] in closed:
             incoming_parts[row["id_resultado"]].append({field: row[field] for field in part_fields})
-    revisions = []
     fields = ("corte", "config_id", "reference_id", "total_penalty", "formula_version", "estado")
+    changed = []
+    unchanged = 0
     for key, score in closed.items():
         latest = incoming.get(key)
         if (
@@ -349,15 +442,48 @@ def previous_revisions(root, head, old_scores, rows, cutoff):
             and all(score.get(field) == latest.get(field) for field in fields)
             and (sorted(parts.get(key, ()), key=digest) == sorted(incoming_parts[key], key=digest))
         ):
+            unchanged += 1
             continue
-        scope_rows = _groups(head, "publication_scope_status", "scope_id", {key})
+        changed.append((key, score))
+    started = monotonic()
+    stats = {
+        "candidates": len(closed),
+        "unchanged": unchanged,
+        "revised": 0,
+        "withdrawn": 0,
+        "component_queries": 1,
+        "scope_queries": 0,
+        "seconds": 0.0,
+    }
+    if not changed:
+        stats["seconds"] = round(monotonic() - started, 3)
+        LAST_REVISION_STATS.clear()
+        LAST_REVISION_STATS.update(stats)
+        return []
+    keys = {key for key, _ in changed}
+    stats["scope_queries"] = 1
+    scope_rows = _groups(head, "publication_scope_status", "scope_id", keys)
+    scopes = {}
+    for key, _score in changed:
         if len(scope_rows.get(key, [])) != 1:
             raise IntegrityError(f"Cannot preserve former official scope: {key}")
-        scope = scope_rows[key][0]
-        package = _package(root, head, score, scope)
-        original = {key: value for key, value in score.items() if key != "basis_publication_id"}
+        scopes[key] = scope_rows[key][0]
+    packages = _packages(
+        root,
+        head,
+        [score for _, score in changed],
+        scopes,
+        components={key: parts.get(key, []) for key in keys},
+        telemetry=stats,
+    )
+    revisions = []
+    for key, score in changed:
+        latest = incoming.get(key)
+        scope = scopes[key]
+        package = packages[key]
+        original = {name: value for name, value in score.items() if name != "basis_publication_id"}
         semantic = {
-            "score": {key: value for key, value in original.items() if key != "fecha_calculo"},
+            "score": {name: value for name, value in original.items() if name != "fecha_calculo"},
             "scope": scope,
             "tables": {
                 name: sorted((_canonical_row(row) for row in values), key=digest)
@@ -376,6 +502,10 @@ def previous_revisions(root, head, old_scores, rows, cutoff):
                 }
             )
         )
+        stats["withdrawn" if latest is None else "revised"] += 1
+    stats["seconds"] = round(monotonic() - started, 3)
+    LAST_REVISION_STATS.clear()
+    LAST_REVISION_STATS.update(stats)
     return revisions
 
 

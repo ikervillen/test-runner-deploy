@@ -2798,6 +2798,18 @@ def _run(
                             ),
                         )
                         atomic_json(state_path, state)
+                        plan_root = output_root.parent / "checkpoint"
+                        plan_root.mkdir(parents=True, exist_ok=True)
+                        atomic_json(
+                            plan_root / "live-plan.json",
+                            {
+                                "operation_id": publication_id,
+                                "base_publication_id": previous_id,
+                                "input_publication_id": snap.publication_id,
+                                "cutoff": cutoff.isoformat(),
+                                "phase": "PREPARING",
+                            },
+                        )
                     if "quality_scores" not in getattr(tables, "spilled", ()):
                         for row in tables["quality_scores"]:
                             if row.get("basis_publication_id") is None:
@@ -2854,6 +2866,9 @@ def _run(
                             if _attempt == 4:
                                 raise
                     state.update(status="ACKNOWLEDGED", publication_id=result["publication_id"])
+                    plan_path = output_root.parent / "checkpoint" / "live-plan.json"
+                    if plan_path.exists():
+                        plan_path.unlink()
                     state["incremental"] = statistics
                     atomic_json(state_path, state)
                     _remember_ar(output_root, statistics)

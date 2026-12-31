@@ -170,10 +170,20 @@ class Worker:
 
         output = self.root / "published"
         pending = []
-        for path in sorted((output / "operations").glob("*.json")):
+        from .publications import pending_journals
+
+        for path in pending_journals(output):
             if path in self.acknowledged:
                 continue
             operation = read_json(path)
+            if operation.get("state") == "PREPARING":
+                if operation.get("receipts"):
+                    raise IntegrityError("Preparation journal recorded writes before hashes")
+                path.unlink()
+                from .publications import remember_pending
+
+                remember_pending(output, operation["operation_id"], "ACKNOWLEDGED")
+                continue
             if operation.get("kind") == OPERATION and operation["state"] != "ACKNOWLEDGED":
                 with portalocker.Lock(output / "live.priority.lock", timeout=0):
                     resume(output, path, operation)
@@ -273,9 +283,11 @@ class Worker:
 
     def cycle(self):
         started = monotonic()
+        self._progress("RECOVERING_COMMIT" if self.lane == "live" else "STARTING")
         with memory_stage("recover_publication"):
             recovered = self.recover_publication() if self.lane == "live" else None
         began_export = monotonic()
+        self._progress("LIVE_SYNCING")
         with memory_stage("export"):
             evidence = export(
                 self.pipelines,
@@ -288,6 +300,7 @@ class Worker:
             )
         began_publish = monotonic()
         confirmed_cut = cutoff(evidence)
+        self._progress("LIVE_SYNCING", export_seconds=round(began_publish - began_export, 3))
         result = self.publish(
             evidence,
             self.historical_reference(),
@@ -338,6 +351,20 @@ class Worker:
             calculation_and_publish_seconds=round(monotonic() - began_publish, 3),
         )
         self.last_cycle_seconds = monotonic() - started
+        from .business_history import LAST_REVISION_STATS
+
+        result["revision_recovery"] = dict(LAST_REVISION_STATS)
+        result["pending_recovery"] = bool(
+            evidence.document.get("more_hourly_revisions")
+            or evidence.document.get("deferred_closures")
+        )
+        result["operational_phase"] = (
+            "HISTORY_RECOVERING"
+            if result["pending_recovery"]
+            else "LIVE_READY"
+            if result.get("status") in {"PUBLISHED", "UNCHANGED"}
+            else "DEGRADED"
+        )
         return result
 
     def maintain_storage(self, result):
@@ -348,24 +375,33 @@ class Worker:
         if self.lane != "live" or live_epoch() is None or monotonic() < self.maintenance_due:
             return
         remaining = self.policy.latency_seconds - self.last_cycle_seconds
-        if self.stop.is_set() or remaining <= 5:
+        if self.stop.is_set():
             return
+        # A long Live cycle must still retire accredited leftovers. Keep the
+        # reserved slice short so the next score is not delayed by history.
+        reserved = 2.0 if remaining <= 5 else min(5.0, remaining)
         self.maintenance_due = monotonic() + 30
         published = self.root / "published"
         started = monotonic()
         try:
-            status = advance(published, seconds=min(20, remaining / 2), protected_clear=True)
+            status = advance(
+                published,
+                seconds=min(20, reserved if remaining <= 5 else remaining / 2),
+                protected_clear=True,
+            )
             result["storage_history"] = status
         except Exception as exc:
             result["storage_history"] = {"status": "DEFERRED", "reason": str(exc)}
         left = remaining - (monotonic() - started)
+        if remaining <= 5:
+            left = reserved
         if self.stop.is_set() or left <= 0:
             return
         try:
             cycle, slot = divmod(self.maintenance_phase, 5)
             result["storage_maintenance"] = maintain_live(
                 self.root,
-                seconds=min(2, self.policy.poll_seconds, left),
+                seconds=min(2, self.policy.poll_seconds, reserved if remaining <= 5 else left),
                 phase="auxiliary" if slot == 4 else 4 * cycle + slot,
                 acknowledged=self.acknowledged,
                 history_pending=result["storage_history"]["status"]
@@ -394,6 +430,15 @@ class Worker:
             if result["status"] == "FAILED":
                 raise IntegrityError("Gold owner reports a failed cycle") from None
             return result
+
+    def _progress(self, phase, **extra):
+        path = self.root / "checkpoint" / "health.json"
+        current = read_json(path) if path.exists() else {"status": "STARTING", "lane": self.lane}
+        confirmed = current.get("status") in {"PUBLISHED", "UNCHANGED", "FAILED"}
+        current.update(lane=self.lane, phase=phase, **extra)
+        if not confirmed:
+            current["status"] = "STARTING" if self.lane == "live" else phase
+        atomic_json(path, current)
 
     @staticmethod
     def _heartbeat(status, last_success=0):
