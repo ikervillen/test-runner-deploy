@@ -191,13 +191,10 @@ class Intake:
         return recovered
 
     def publish_captures(self, exchange, *, limit):
-        from .exchange_storage import bronze_document
-        from .pipeline_publications import immutable_json
-        from .runtime import atomic_json
+        from .exchange_storage import publish_bronze_segments
 
         root = exchange / "bronze"
-        entries = root / "entries"
-        entries.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True)
         identity = json.loads(self.setting("identity"))["identity"]
         cursor = int(self.setting("published_capture_sequence") or 0)
         if (root / "current.json").exists():
@@ -207,14 +204,9 @@ class Intake:
         rows = self.db.execute(
             "SELECT rowid,* FROM inputs WHERE rowid>? ORDER BY rowid LIMIT ?", (cursor, limit)
         ).fetchall()
-        for row in rows:
-            value = bronze_document(identity, self.lane, row)
-            immutable_json(entries / (str(row["rowid"]) + ".json"), value)
-            atomic_json(
-                root / "current.json",
-                {k: value[k] for k in ("schema_id", "identity", "lane", "sequence", "capture_id")},
-            )
-            self.set("published_capture_sequence", str(row["rowid"]))
+        if rows:
+            publish_bronze_segments(root, identity, self.lane, rows)
+            self.set("published_capture_sequence", str(rows[-1]["rowid"]))
         from .pipeline_bronze import PARAM_FAMILY, sync_family_index
 
         sync_family_index(root, self, PARAM_FAMILY)

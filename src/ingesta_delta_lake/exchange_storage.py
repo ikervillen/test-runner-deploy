@@ -30,6 +30,97 @@ def open_document(path):
         return gzip.open(compacted_path(path), "rt", encoding="utf-8")
 
 
+def write_bronze_pack(root, start, records):
+    """Replace one sequence block, including a partial block that is still open."""
+    target, block = bronze_block(root, start)
+    if block != start:
+        raise IntegrityError("Bronze segment does not start on its block")
+    if any(path.is_symlink() for path in (root, target.parent, target)):
+        raise IntegrityError("Unsafe Bronze Exchange path")
+    target.parent.mkdir(exist_ok=True)
+    temporary = target.with_suffix(".tmp")
+    payload = json.dumps(records, ensure_ascii=False).encode("utf-8")
+    with temporary.open("wb") as stream:
+        with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as compressed:
+            compressed.write(payload)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, target)
+    _sync_directory(target.parent)
+    return target
+
+
+def load_bronze_pack(root, sequence):
+    path, start = bronze_block(root, sequence)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        records = json.load(stream)
+    return start, records
+
+
+def bronze_block_records(root, start, updates):
+    """Build a dense block so a sequence stays addressable after a partial publish."""
+    by_sequence = {}
+    try:
+        _, existing = load_bronze_pack(root, start)
+    except FileNotFoundError:
+        existing = []
+    for item in existing:
+        by_sequence[item["sequence"]] = item
+    for document in updates:
+        previous = by_sequence.get(document["sequence"])
+        if previous is not None and previous != document:
+            raise IntegrityError("Bronze segment differs from its publication")
+        by_sequence[document["sequence"]] = document
+    if not by_sequence:
+        raise IntegrityError("Bronze segment is empty")
+    records = []
+    for sequence in range(start, max(by_sequence) + 1):
+        if sequence in by_sequence:
+            records.append(by_sequence[sequence])
+            continue
+        entry = root / "entries" / f"{sequence}.json"
+        if entry.is_file():
+            records.append(json.loads(entry.read_text(encoding="utf-8")))
+            continue
+        raise IntegrityError("Bronze segment is missing a published capture")
+    return records
+
+
+def publish_bronze_segments(root, identity, lane, rows):
+    """Publish a confirmed batch as indexed segments and move the pointer once."""
+    if not rows:
+        return None
+    from .runtime import atomic_json
+
+    intent = root / "publish-intent.json"
+    atomic_json(
+        intent,
+        {
+            "from": rows[0]["rowid"],
+            "through": rows[-1]["rowid"],
+            "identity": identity,
+            "lane": lane,
+        },
+    )
+    grouped = {}
+    last = None
+    for row in rows:
+        document = bronze_document(identity, lane, row)
+        start, _ = bronze_block(root, document["sequence"])
+        grouped.setdefault(start, []).append(document)
+        last = document
+    for start, documents in grouped.items():
+        write_bronze_pack(root, start, bronze_block_records(root, start, documents))
+    atomic_json(
+        root / "current.json",
+        {key: last[key] for key in ("schema_id", "identity", "lane", "sequence", "capture_id")},
+    )
+    intent.unlink(missing_ok=True)
+    return last
+
+
 def bronze_document(identity, lane, row):
     payload = {
         "schema_id": "fenix-bronze-capture-v1",
@@ -174,16 +265,9 @@ def compact_bronze(root, intake, *, before, through):
         records = [bronze_document(published["identity"], published["lane"], row) for row in rows]
         _verify_bronze_block(records, first, published)
         _same_bronze_entries(paths, records)
-        target.parent.mkdir(exist_ok=True)
-        temporary = target.with_suffix(".tmp")
-        with temporary.open("wb") as stream:
-            with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0) as compressed:
-                compressed.write(json.dumps(records, ensure_ascii=False).encode("utf-8"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        extra = _span(temporary.stat())
-        os.replace(temporary, target)
-        _sync_directory(target.parent)
+        before_span = _span(target.stat()) if target.is_file() else 0
+        write_bronze_pack(root, first, records)
+        extra = max(0, _span(target.stat()) - before_span)
     with gzip.open(target, "rt", encoding="utf-8") as stream:
         records = json.load(stream)
     _verify_bronze_block(records, first, published)

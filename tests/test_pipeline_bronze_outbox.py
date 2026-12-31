@@ -85,21 +85,22 @@ def test_interrupted_capture_recovers_before_mutable_fenix_alias_is_read_again(
         ).fetchone()
         assert json.loads(row[0]) == original.descriptor()
         assert not list((worker.storage.checkpoint / "capture-intents").glob("*.json"))
-    entries = worker.storage.exchange / "bronze" / "entries"
-    payloads = [json.loads(p.read_text()) for p in sorted(entries.glob("*.json"))]
-    assert len(payloads) == 2
-    assert payloads[0]["snapshot"] == original.descriptor()
-    assert Path(payloads[0]["snapshot"]["bronze_path"]).read_text() == "2;3082/360;1;\n"
     feed = BronzeFeed(worker.storage)
-    first = list(feed.captures(after=0, limit=1))
+    published = list(feed.captures(after=0, limit=2))
+    assert len(published) == 2
+    assert published[0].snapshot.descriptor() == original.descriptor()
+    assert Path(published[0].snapshot.bronze_path).read_text() == "2;3082/360;1;\n"
+    first = published[:1]
     assert (
         len(first) == 1
         and feed.read(first[0], max_file_bytes=1024) == Path(original.bronze_path).read_bytes()
     )
     assert len(list(feed.captures(after=first[0].sequence, limit=1))) == 1
-    value = payloads[1]
-    value["family"] = "foreign"
-    (entries / "2.json").write_text(json.dumps(value))
+    from ingesta_delta_lake.exchange_storage import load_bronze_pack, write_bronze_pack
+
+    _, records = load_bronze_pack(worker.storage.exchange / "bronze", 2)
+    records[1] = {**records[1], "family": "foreign"}
+    write_bronze_pack(worker.storage.exchange / "bronze", 1, records)
     with pytest.raises(IntegrityError, match="envelope"):
         list(feed.captures(after=1, limit=1))
 
@@ -171,7 +172,8 @@ def test_bronze_publication_replays_lost_checkpoint_without_duplicate_envelopes(
         assert intake.publish_captures(worker.storage.exchange, limit=1) == 1
         assert intake.publish_captures(worker.storage.exchange, limit=1) == 0
     root = worker.storage.exchange / "bronze"
-    assert len(list((root / "entries").glob("*.json"))) == 1
+    published = list(BronzeFeed(worker.storage).captures(after=0, limit=1))
+    assert len(published) == 1 and published[0].sequence == 1
     assert json.loads((root / "current.json").read_text())["sequence"] == 1
 
 

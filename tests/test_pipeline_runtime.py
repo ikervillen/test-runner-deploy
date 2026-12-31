@@ -12,6 +12,7 @@ from deltalake import DeltaTable
 
 from ingesta_delta_lake.common import IntegrityError
 from ingesta_delta_lake.contracts import CONTRACTS
+from ingesta_delta_lake.pipeline_bronze import BronzeFeed
 from ingesta_delta_lake.pipeline_intake import Intake, discover_lanes
 from ingesta_delta_lake.pipeline_policy import STORES, IndependentPipelines, Window
 from ingesta_delta_lake.pipeline_publications import SilverSnapshot
@@ -169,7 +170,7 @@ def test_mia_contract_upgrade_publishes_on_existing_live_generation(
 
     identity_marker = old.marker.read_bytes()
     exchange = old.storage.exchange / "bronze"
-    first = (exchange / "entries/1.json").read_bytes()
+    first = list(BronzeFeed(old.storage).captures(after=0, limit=1))[0]
     prior_silver = SilverSnapshot.open(old.storage)
     with closing(Intake(old.source.intake_path, lane="live", identity=old.identity)) as intake:
         old_receipts = [tuple(row) for row in intake.db.execute("SELECT * FROM receipts")]
@@ -202,10 +203,11 @@ def test_mia_contract_upgrade_publishes_on_existing_live_generation(
 
     assert upgraded.identity == old.identity
     assert upgraded.marker.read_bytes() == identity_marker
-    assert (exchange / "entries/1.json").read_bytes() == first
+    published = list(BronzeFeed(upgraded.storage).captures(after=0, limit=2))
+    assert published[0] == first
     bronze = json.loads((exchange / "current.json").read_bytes())
     assert bronze["identity"] == old.identity and bronze["sequence"] == 2
-    assert json.loads((exchange / "entries/2.json").read_bytes())["family"] == family
+    assert published[1].family == family
     silver = SilverSnapshot.open(upgraded.storage)
     assert silver.manifest["identity"] == old.identity
     assert silver.manifest["tables"]["SIP_MODELO"] == prior_silver.manifest["tables"]["SIP_MODELO"]
