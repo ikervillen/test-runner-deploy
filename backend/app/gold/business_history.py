@@ -155,6 +155,9 @@ def _packages(root, source, scores, scopes, *, components=None, details=None, te
         loaded[identity] = (dict(tables), refs)
     if details is None:
         details = {}
+        restored = (
+            None if components is None else [row for rows in components.values() for row in rows]
+        )
         for name in DETAILS:
             if name == "quality_score_components" and components is not None:
                 details[name] = components
@@ -165,7 +168,7 @@ def _packages(root, source, scores, scopes, *, components=None, details=None, te
                 name,
                 "id_resultado",
                 identities,
-                detail_components=components,
+                detail_components=restored,
             )
     configs = {}
     packages = {}

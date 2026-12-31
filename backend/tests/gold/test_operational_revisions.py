@@ -290,9 +290,10 @@ def test_grouped_packages_restore_detail_components(monkeypatch):
         for identity in scores
     }
     seen = []
+    restored = [row for rows in parts.values() for row in rows]
 
     def grouped(snapshot, name, key, values, *, detail_components=None, **_kwargs):
-        seen.append((name, detail_components is parts or detail_components == parts))
+        seen.append(detail_components == restored)
         return {identity: [] for identity in values}
 
     def basis(_root, _source, selected, *, components_by_result=None):
@@ -311,7 +312,7 @@ def test_grouped_packages_restore_detail_components(monkeypatch):
         components=parts,
     )
     assert seen
-    assert all(flag for _name, flag in seen)
+    assert all(seen)
 
 
 def test_publish_records_preparation_before_revision_replay(tmp_path, monkeypatch):
