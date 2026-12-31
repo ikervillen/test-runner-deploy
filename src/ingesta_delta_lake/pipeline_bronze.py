@@ -67,32 +67,22 @@ class BronzeFeed:
             yield self._published(sequence, remember(sequence))
 
     def family_through(self, family):
-        path = self.root / "by-family" / f"{family}.json"
-        if not path.is_file():
+        publication = self._family_publication(family)
+        if publication is None:
             return None
-        value = json.loads(path.read_text())
-        self._family_index(family, value)
-        through = value["through"]
-        accredited = _family_through_pointer(
-            self.root, family, self.identity, self.lane, self.sequence, opened=True
-        )
-        if accredited is not None:
-            through = max(through, accredited)
-        return min(through, self.sequence)
+        return min(publication["through"], self.sequence)
 
     def family_captures(self, family, *, after, through=None):
         if type(after) is not int or after < 0:
             raise IntegrityError("Bronze feed requires an explicit cursor and positive limit")
-        path = self.root / "by-family" / f"{family}.json"
-        if not path.is_file():
-            return
-        value = json.loads(path.read_text())
-        self._family_index(family, value)
+        publication = self._family_publication(family)
+        if publication is None:
+            raise IntegrityError("Bronze family index is unavailable")
         limit = self.sequence if through is None else through
         if type(limit) is not int or limit < after:
             raise IntegrityError("Bronze feed requires an explicit cursor and positive limit")
-        ceiling = min(limit, self.sequence)
-        for item in value["captures"]:
+        ceiling = min(limit, self.sequence, publication["through"])
+        for item in publication["captures"]:
             sequence = item.get("sequence")
             if type(sequence) is not int or not after < sequence <= ceiling:
                 continue
@@ -100,6 +90,29 @@ class BronzeFeed:
             if capture.family != family:
                 raise IntegrityError("Bronze family index differs from its publication")
             yield capture
+        current = self._family_publication(family)
+        if current is None or current["stamp"] != publication["stamp"]:
+            raise IntegrityError("Bronze family index changed during the read")
+
+    def _family_publication(self, family):
+        path = self.root / "by-family" / f"{family}.json"
+        if not path.is_file():
+            return None
+        value = json.loads(path.read_text())
+        self._family_index(family, value)
+        stamp = _family_stamp(value["captures"])
+        pointer = _family_through_pointer(
+            self.root, family, self.identity, self.lane, self.sequence, opened=True
+        )
+        if pointer is None:
+            return {"through": value["through"], "captures": value["captures"], "stamp": stamp}
+        if pointer.get("count") != len(value["captures"]) or pointer.get("stamp") != stamp:
+            return None
+        return {
+            "through": max(value["through"], pointer["through"]),
+            "captures": value["captures"],
+            "stamp": stamp,
+        }
 
     def _family_index(self, family, value):
         if (
@@ -149,6 +162,10 @@ class BronzeFeed:
         return data
 
 
+def _family_stamp(captures):
+    return digest([item.get("sequence") for item in captures])
+
+
 def _family_through_pointer(root, family, identity, lane, sequence, *, opened=False):
     path = root / "by-family" / f"{family}.through.json"
     if not path.is_file():
@@ -164,10 +181,10 @@ def _family_through_pointer(root, family, identity, lane, sequence, *, opened=Fa
         or (not opened and value["through"] > sequence)
     ):
         raise IntegrityError("Invalid Bronze family index")
-    return value["through"]
+    return value
 
 
-def _write_family_through(root, published, family):
+def _write_family_through(root, published, family, captures):
     atomic_json(
         root / "by-family" / f"{family}.through.json",
         {
@@ -176,6 +193,8 @@ def _write_family_through(root, published, family):
             "lane": published["lane"],
             "family": family,
             "through": published["sequence"],
+            "count": len(captures),
+            "stamp": _family_stamp(captures),
         },
     )
 
@@ -190,7 +209,6 @@ def sync_family_index(root, intake, family):
     published = json.loads(pointer.read_text())
     path = root / "by-family" / f"{family}.json"
     previous = json.loads(path.read_text()) if path.is_file() else None
-    accredited = 0
     captures = []
     valid = (
         previous
@@ -202,20 +220,17 @@ def sync_family_index(root, intake, family):
         and isinstance(previous.get("captures"), list)
     )
     if valid:
-        accredited = previous["through"]
         captures = list(previous["captures"])
     pointed = _family_through_pointer(
         root, family, published["identity"], published["lane"], published["sequence"]
     )
-    expected = [
-        row[0]
-        for row in intake.db.execute(
-            "SELECT rowid FROM inputs WHERE family=? AND rowid<=? ORDER BY rowid",
-            (family, published["sequence"]),
-        )
-    ]
-    present = [item.get("sequence") for item in captures]
-    if not valid or present != [sequence for sequence in expected if sequence <= accredited]:
+    stamped = (
+        pointed
+        and type(pointed.get("count")) is int
+        and pointed.get("stamp") == _family_stamp(captures)
+        and pointed["count"] == len(captures)
+    )
+    if not valid or not stamped:
         captures = [
             bronze_document(published["identity"], published["lane"], row)
             for row in intake.db.execute(
@@ -236,10 +251,9 @@ def sync_family_index(root, intake, family):
                 "captures": captures,
             },
         )
-        _write_family_through(root, published, family)
+        _write_family_through(root, published, family, captures)
         return len(captures)
-    if pointed is not None:
-        accredited = max(accredited, pointed)
+    accredited = pointed["through"]
     if accredited == published["sequence"]:
         return 0
     rows = intake.db.execute(
@@ -262,5 +276,5 @@ def sync_family_index(root, intake, family):
                 "captures": captures,
             },
         )
-    _write_family_through(root, published, family)
+    _write_family_through(root, published, family, captures)
     return len(added)

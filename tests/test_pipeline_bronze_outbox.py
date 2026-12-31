@@ -479,3 +479,111 @@ def test_bronze_reader_keeps_the_generation_it_opened_when_the_family_cursor_adv
     assert [capture.sequence for capture in feed.family_captures("MP9_PARAM_MODELO", after=0)] == [
         1
     ]
+
+
+def test_bronze_family_index_rebuilds_when_an_older_index_is_restored(config, pipeline_config):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    index = worker.storage.exchange / "bronze" / "by-family" / "MP9_PARAM_MODELO.json"
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        path = folder / "01_MP9_PARAM_MODELO.csv"
+        path.write_bytes(b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                path,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        stale = index.read_bytes()
+        for item in range(2, 66):
+            other = folder / f"{item}.csv"
+            other.write_text(f"2;3082/360;{item};\n")
+            intake.remember("SIP_MODELO", capture(worker.source, "AV21", other, None))
+        intake.publish_captures(worker.storage.exchange, limit=64)
+        later = folder / "02_MP9_PARAM_MODELO.csv"
+        later.write_bytes(b"1;9;01/11/2026 06:00;01/11/2026 14:00;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                later,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        index.write_bytes(stale)
+        feed = BronzeFeed(worker.storage)
+        assert feed.family_through("MP9_PARAM_MODELO") is None
+        intake.publish_captures(worker.storage.exchange, limit=1)
+    feed = BronzeFeed(worker.storage)
+    assert feed.family_through("MP9_PARAM_MODELO") == 66
+    assert [capture.sequence for capture in feed.family_captures("MP9_PARAM_MODELO", after=0)] == [
+        1,
+        66,
+    ]
+
+
+def test_bronze_reader_does_not_accredit_a_cursor_if_the_index_disappears(config, pipeline_config):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    index = worker.storage.exchange / "bronze" / "by-family" / "MP9_PARAM_MODELO.json"
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        path = folder / "01_MP9_PARAM_MODELO.csv"
+        path.write_bytes(b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                path,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        for item in range(2, 66):
+            other = folder / f"{item}.csv"
+            other.write_text(f"2;3082/360;{item};\n")
+            intake.remember("SIP_MODELO", capture(worker.source, "AV21", other, None))
+        intake.publish_captures(worker.storage.exchange, limit=64)
+        later = folder / "02_MP9_PARAM_MODELO.csv"
+        later.write_bytes(b"1;9;01/11/2026 06:00;01/11/2026 14:00;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                later,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+    feed = BronzeFeed(worker.storage)
+    indexed = feed.family_through("MP9_PARAM_MODELO")
+    assert indexed == 66
+    index.unlink()
+    with pytest.raises(IntegrityError, match="unavailable"):
+        list(feed.family_captures("MP9_PARAM_MODELO", after=0, through=indexed))
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        intake.publish_captures(worker.storage.exchange, limit=1)
+    feed = BronzeFeed(worker.storage)
+    assert [capture.sequence for capture in feed.family_captures("MP9_PARAM_MODELO", after=0)] == [
+        1,
+        66,
+    ]
