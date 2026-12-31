@@ -362,3 +362,120 @@ def test_bronze_reader_keeps_legacy_entries_and_new_packs_during_retirement(
     assert after == before
     assert not (entries / "1.json").exists()
     assert (entries / f"{BRONZE_BLOCK + 1}.json").is_file()
+
+
+def test_bronze_family_index_rebuilds_from_intake_when_the_index_is_lost(config, pipeline_config):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    index = worker.storage.exchange / "bronze" / "by-family" / "MP9_PARAM_MODELO.json"
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        path = folder / "01_MP9_PARAM_MODELO.csv"
+        path.write_bytes(b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                path,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        index.unlink()
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        rebuilt = [item["sequence"] for item in json.loads(index.read_text())["captures"]]
+        assert rebuilt == [1]
+        for item in range(2, 66):
+            other = folder / f"{item}.csv"
+            other.write_text(f"2;3082/360;{item};\n")
+            intake.remember("SIP_MODELO", capture(worker.source, "AV21", other, None))
+        intake.publish_captures(worker.storage.exchange, limit=64)
+        later = folder / "02_MP9_PARAM_MODELO.csv"
+        later.write_bytes(b"1;9;01/11/2026 06:00;01/11/2026 14:00;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                later,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+    feed = BronzeFeed(worker.storage)
+    assert [capture.sequence for capture in feed.family_captures("MP9_PARAM_MODELO", after=0)] == [
+        1,
+        66,
+    ]
+
+
+def test_bronze_reader_falls_back_to_the_pack_when_a_legacy_entry_disappears(
+    config, pipeline_config, monkeypatch
+):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        path = folder / "SIP_MODELO.csv"
+        path.write_text("2;3082/360;1;\n")
+        intake.remember("SIP_MODELO", capture(worker.source, "AV21", path, None))
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        root = worker.storage.exchange / "bronze"
+        entries = root / "entries"
+        entries.mkdir()
+        identity = json.loads(intake.setting("identity"))["identity"]
+        row = intake.db.execute("SELECT rowid,* FROM inputs WHERE rowid=1").fetchone()
+        atomic_json(entries / "1.json", bronze_document(identity, "live", row))
+    original = Path.read_text
+
+    def disappear(self, *args, **kwargs):
+        if self.name == "1.json" and self.parent.name == "entries" and self.exists():
+            self.unlink()
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", disappear)
+    published = list(BronzeFeed(worker.storage).captures(after=0, limit=1))
+    assert len(published) == 1 and published[0].sequence == 1
+    assert not (entries / "1.json").exists()
+    assert (root / "packs" / "1.json.gz").is_file()
+
+
+def test_bronze_reader_keeps_the_generation_it_opened_when_the_family_cursor_advances(
+    config, pipeline_config
+):
+    worker = PipelineWorker(pipeline_config, "live", config)
+    worker.prepare()
+    folder = config.sources[0][1]
+    with closing(
+        Intake(worker.source.intake_path, lane="live", identity=worker.identity)
+    ) as intake:
+        path = folder / "01_MP9_PARAM_MODELO.csv"
+        path.write_bytes(b"1;9;01/11/2026 06:00;NULL;8;0;0;0;0;\n")
+        intake.remember(
+            "MP9_PARAM_MODELO",
+            capture(
+                replace(worker.source, family="MP9_PARAM_MODELO", stable_wait_seconds=0.001),
+                "AV21",
+                path,
+                None,
+                settle=False,
+            ),
+        )
+        intake.publish_captures(worker.storage.exchange, limit=1)
+        feed = BronzeFeed(worker.storage)
+        other = folder / "backlog.csv"
+        other.write_bytes(b"1;01/11/2026 06:00:00;1;0;0;0;\n")
+        intake.remember("CONT_GEN", capture(worker.source, "AV21", other, None))
+        intake.publish_captures(worker.storage.exchange, limit=1)
+    assert feed.sequence == 1
+    assert feed.family_through("MP9_PARAM_MODELO") == 1
+    assert [capture.sequence for capture in feed.family_captures("MP9_PARAM_MODELO", after=0)] == [
+        1
+    ]
